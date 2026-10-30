@@ -17,7 +17,8 @@
 - **下一轮（阶段 B）**：2–3 本新书（无 gold、无用户提示）的 BCA 自主修复验证；B2 汉语语义学怪图/错字符
   专项（局部重 OCR/bbox 裁图/多模态读译）；B3 自主度统计与沉淀。
 - 残余/挂账：O1 p2 整页肖像图三格式全丢（Stage1 版面检测范围，新发现）；heading_coverage p217 FP；
-  jp close-only 38 low；C-R2 通用 CJK fallback 待开发者批准。未 commit（AGENTS）。
+  jp close-only 38 low；C-R2 通用 CJK fallback 待开发者批准。
+- 提交：阶段 A 收口 **fdca30b**（A1 工具 + A2/A3 修复/文档；工作树 clean；验收包/output 按 .gitignore 不入库）。
 
 # HANDOFF — 入口（更新于 2026-10-31 第 6 场收尾；阶段 A1 交付后补充）
 
