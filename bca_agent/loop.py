@@ -300,6 +300,63 @@ def run_case(ctx, case, apply=False):
                         "内容不丢不变量失败（检出真实丢失），已回滚",
                         content_check=result.get("content_check"))
 
+        if case.get("format_check", True) and "check_format_consistency" in TOOLS:
+            present = [fmt for fmt in ("epub", "md", "tex")
+                       if (ctx.workdir / fmt).is_dir()]
+            if len(present) >= 2:
+                cross = _call(ctx, journal, budget, "check_format_consistency",
+                              {"formats": present}, note="三格式一致性")
+                if cross.get("ok"):
+                    detail = {}
+                    raw_formats = cross.get("formats") or {}
+                    for fmt in present:
+                        item = raw_formats.get(fmt) or {}
+                        detail[fmt] = {
+                            "error": item.get("error"),
+                            "missing_blocks_total": item.get("missing_blocks_total"),
+                            "missing_titles_total": item.get("missing_titles_total"),
+                        }
+                    # v0 口径：只把"关键不一致"当回滚条件——脚注缺失、封面不一致、
+                    # 某格式读失败。文本/标题覆盖率受各格式固有表示差异影响
+                    # （front matter 英文页、TOC 行、表格渲图等），记入 detail 供 BCA
+                    # 判断，不自动回滚（与判卷器"失败方向=不误杀"同构）。
+                    foot = cross.get("footnotes") or {}
+                    fn_missing = {}
+                    for fmt in present:
+                        item = foot.get(fmt)
+                        fn_missing[fmt] = (item or {}).get("missing_total") \
+                            if isinstance(item, dict) else None
+                    cover_ok = (cross.get("cover") or {}).get("consistent", True)
+                    errors = {fmt: detail[fmt].get("error") for fmt in present}
+                    critical_problems = []
+                    if not cover_ok:
+                        critical_problems.append("cover_inconsistent")
+                    if any(v is not None and v != 0 for v in fn_missing.values()):
+                        critical_problems.append("footnote_missing:" + repr(fn_missing))
+                    if any(errors.values()):
+                        critical_problems.append("format_error:" + repr(errors))
+                    result["format_check"] = {
+                        "consistent": cross.get("consistent"),
+                        "critical_ok": not critical_problems,
+                        "critical_problems": critical_problems,
+                        "formats": present,
+                        "footnotes": foot,
+                        "cover": cross.get("cover"),
+                        "detail": detail,
+                    }
+                    if critical_problems:
+                        rollback = _rollback(ctx, journal, budget, snapshot,
+                                             "三格式关键不一致")
+                        result["rollback"] = rollback
+                        return _escalate(ctx, journal, result,
+                                         "三格式关键一致性不变量失败（脚注/封面/读失败），已回滚",
+                                         format_check=result.get("format_check"))
+                else:
+                    journal.write("format_check_error",
+                                  error=cross.get("error"))
+            else:
+                journal.write("format_check_skipped", formats=present)
+
         post = _call(ctx, journal, budget, "diagnose",
                      {"source_text_policy": case.get("source_text_policy",
                                                     "conservative")},

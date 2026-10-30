@@ -16,7 +16,7 @@
 diagnose(改前) → strategy.detect(取证) → dry_run 预演
    → backup(写前快照) → apply(工具) → diff_report
    → render_epub → refresh_exports(可选)
-   → compare_epub_text(内容不丢不变量) → diagnose(改后，新增嫌疑检查)
+   → compare_epub_text(内容不丢不变量) → check_format_consistency(三格式一致)
    → verify(exam 改前/改后，可选) → ACCEPT / ROLLBACK+ESCALATE
 ```
 
