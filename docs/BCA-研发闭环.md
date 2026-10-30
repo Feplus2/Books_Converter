@@ -56,11 +56,10 @@
 - 只写单书 workspace + run_dir；backup/审计；改前 dry_run；
 - 产出修复报告 + 自验证据（守恒/不回归/亲读）。
 
-**生产态 BCA**：
-- 文件系统 jail：单书 workdir/run_dir/用户指定输出可写；repo/exam/gold/用户库只读；
-- exec 白名单（python 渲染器、xelatex 等）；网络仅模型端点白名单；
-- 用户明确发起的库级操作才可受控越出单书 jail（备份+审计）；
-- 开发期 DSH 的 danger-full-access 不是产品态权限模型。
+**生产态 BCA（后置；当前不执行）**：
+- ⚠️ 产品化（Agent 架构、沙盒/权限、协议、GUI）等 **A/B/C 全部在 DSH 环境跑通后**由开发者发起专门讨论再启动；当前阶段只执行"发现者/修复者隔离 + 只读纪律"，不引入新变量。
+- 届时契约：文件系统 jail（单书 workdir/run_dir/用户指定输出可写；repo/exam/gold/用户库只读）；exec 白名单（python 渲染器、xelatex 等）；网络仅模型端点白名单；用户明确发起的库级操作才可受控越出单书 jail（备份+审计）；开发期 DSH 的 danger-full-access 不是产品态权限模型。
+- 用户产品交付格式：EPUB/MD/TeX 可选；**PDF 仅为开发者验收检查件**（DSH 从 TeX 渲染给开发者看），不是产品必须交付格式。
 
 ## 5. 缺陷生命周期（两条链路共用）
 

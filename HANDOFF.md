@@ -3,9 +3,9 @@
 **第 6 场已收尾并 commit（主提交 `36bc8db`，工作树 clean；交接/交付文档随其后一小提交入库，见 git log -2）**：
 - 规则层 R1–R5 + P2-B/P1-B' 收口并**冻结**（方向 §13；FIXLOG 077）；verifier 独立复核 **ACCEPT 50/50 required PASS**（_regress/agent-runs/bca-live-006/verify/ROUND6_RULES_VERDICT.md）。
 - **BCA 产品态验证（伊豆の踊子）执行完成，待开发者验收**：验收包 `output/BCA验收-第六场-规则层与BCA验证-2026-10-31/` —— **先看 PDF**：`伊豆の踊子-修复后.pdf`（TeX 两遍 xelatex，237 页）；EPUB/md 对照；`00-验收说明.md` + FINDINGS/RUNLOG + ROUND6 verdict。
-- **新验收约定**：交付包必须含 TeX→PDF（工具台 §15.1）；PDF 字体告警如实写说明（本轮「○」「页」缺字形，非内容丢失，留产品化收口）。
+- **新验收约定**：DSH→开发者验收包含 TeX→PDF（工具台 §15.1）；**产品交付给用户仍是 EPUB/MD/TeX 可选，不强制 PDF**；PDF 字体告警如实写说明（本轮「○」「页」缺字形，非内容丢失）。
 - **看图放大**：用 render_page(bbox+dpi+binarize) 局部放大，**不新增工具**（工具台 §15.2）。
-- **待办/backlog**：code_block 能力已实现、数据侧批量使用待开发者定；产品化沙盒边界（方向 §14.1，"把铁笼焊死"）；模型/协议/端点图片回传与 CherryStudio 参考（§14.3）；下一轮候选：脚注映射 / exam 可读性 prop / 压轴《圣殿》/ 产品化沙盒。
+- **待办/backlog**：code_block 能力已实现、数据侧批量使用待开发者定；产品化（Agent 架构/沙盒/协议/GUI）**整体后置**——A/B/C 全部在 DSH 跑通后由开发者发起专门讨论再启动（方向 §14 只作记录，不执行）；下一轮候选：脚注映射 / exam 可读性 prop / 压轴《圣殿》沙盒。
 - **下一轮入口（新对话先读这份）**：**docs/BCA-路线图-2026-10-31.md**（全景五阶段 + 待拍板项 + 第一件事）+ docs/BCA-研发闭环.md（SOP）+ docs/BCA-交接-2026-10-30.md §12.7–§12.9；证据 `_regress/agent-runs/bca-live-006/{verify,evidence}`、`_regress/agent-runs/bca-prod-001/{FINDINGS,RUNLOG,evidence}`、`output/BCA验收-第六场-规则层与BCA验证-2026-10-31/AUDIT-独立巡检-2026-10-31.md`。
 - **2026-10-31 验收反馈修复轮（FIXLOG 078）**：伊豆の踊子正文三类结构问题（独立章节编号/跨页断句/日文断引）已修一半并新增 3 个 BCA 巡检项；v2 PDF（231 页）在验收包；残留 87 段引号不平衡、缺「一」「三」编号、字体缺字形；后续 BCA 产品态运行须隔离上下文+只读沙盒（交接 §12.7）。
 - **研发闭环 SOP（2026-10-31 开发者批准）：`docs/BCA-研发闭环.md`** —— 规则/检查项/工具/BCA 四层分诊；规则预算 ≤5/轮；检查项与工具准入以「重复 ≥2 次」为门槛（工具最终看实际，不设数量目标）；发现者/修复者隔离契约；缺陷生命周期与验收门槛。
