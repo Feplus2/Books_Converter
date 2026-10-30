@@ -2311,7 +2311,7 @@
     `^{数字1-3/单字母/圈码/*†‡}` 转 `<sup>`；非白名单、数学区、转义 $ 混排切分存疑 → 不改。
     **只转 <sup>，不造悬空 noteref。**
 - **回归**：exam 的 2 条 epub_residue 期望清零；md/tex/EPUB nav 抽样亲读；补单测（白名单/数学区/混排）。
-- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 BCA 第二场取证升级（未修）**：产物层无安全入口，建议源码 _display_title 补丁；见 bca-live-002/ESCALATIONS.md。
+- **状态**：**已修复并验证（2026-10-30 第三阶段源码修复，stage3-render-consistency）**：新增共享 `_display_title()`（`$^{①}$`→①、白名单裸 `^{26}`→26、剥 HTML；数学区/转义混排原样）供 EPUB `<title>`/nav/ncx 与 md/tex 标题共用（P3a）；`_convert_latex_sup` 扩裸上标白名单（P3b）。回归：`tests/test_stage3_render_consistency.py` 18 例 + 真书 baci/defend（EPUB epub_residue 1→0 / 2→0，无新增嫌疑、召回不变）。产物层取证见 bca-live-002/ESCALATIONS.md。
 
 ## 病例 068｜Born a Crime / Stage1-2 入口 — EPUB 残留转义美元 `\$`
 
@@ -2343,4 +2343,4 @@
 - **修补点（候选，改动面大于 P3，需用户批准）**：EPUB 前后页也走 popo 渲染器（与导出对齐），
   或至少把前后页 page_footnote 收集后按章末渲染；必须带正反例测试（噪音页眉仍丢、真注文保留）。
 - **回归**：三本书 EPUB 全文搜注文、与 md 对照；exam epub_residue 不应新增；亲读前页。
-- **状态**：2026-10-29 只读调查新发现（`_regress/_scratch/rc-epub/` 取证），**挂账，待用户批准后修**；**2026-10-30 BCA 第二场取证升级（未修）**：当前工具集无入口/不应硬塞，建议源码补前后页 page_footnote 渲染；见 bca-live-002/ESCALATIONS.md。
+- **状态**：**已修复并验证（2026-10-30 第三阶段源码修复，stage3-render-consistency）**：`_render_pages_html` 不再丢弃前后页 `page_footnote`，收集后按注文渲染（编号+注文，不造 noteref/悬空链接）；baci 7 条、defend 9 条（含 p288 后记）在 EPUB 全部恢复，与 md/tex 内容一致。回归：`tests/test_stage3_render_consistency.py` + baci/born/defend 真书（qc_book：baci 既有 1 红不增加、born/defend 绿）；产物层取证见 bca-live-002/ESCALATIONS.md。

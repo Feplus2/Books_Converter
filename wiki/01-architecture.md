@@ -63,6 +63,26 @@ PDF ──▶ Stage 1 解析引擎（云端 OCR/版面分析）
 它们与交付副本字节相同，且每跑必从引擎缓存/PDF 重建，重跑不依赖）。
 任一格式导出/交付失败则不清理（失败方向 = 不动作）。
 
+### Stage 3 渲染一致性（2026-10-30 收拢）
+
+正文单元本就同源：`stage3_export.build_units` 直接复用 `stage3_epub._render_popo_body`。
+但此前有三处各干各的，导致「同书 EPUB 与 md/tex 说法不一」：
+
+1. **前后页**：EPUB 走 `_render_pages_html` 并把 `page_footnote` 当噪音丢弃（P5，FIXLOG 069）；
+   导出层前后页走 popo 单元渲染器 → md/tex 有注文、EPUB 没有。现在 `_render_pages_html`
+   收集并渲染页脚注（编号+注文，**不造 noteref/悬空链接**），与 md/tex 内容对齐。
+2. **标题显示**：EPUB 的 `<title>`/nav/ncx 与 md/tex 标题曾用 raw title，正文 h2 却已清洗
+   （P3a/P3b，FIXLOG 067）。现在共享 `stage3_epub._display_title()`：`$^{①}$`→①、
+   白名单裸 `^{26}`→26、剥 HTML；数学区、非白名单、转义 $ 混排原样（失败方向=不动）。
+   `_convert_latex_sup` 同步支持裸上标白名单（P3b）。
+3. **封面**：`ensure_cover_asset()` 统一「已有根 cover.jpg → 旧 md/tex images → PDF 首页提取」，
+   EPUB 渲染与 md/tex 导出共用同一 `<work_dir>/cover.jpg` 契约。
+
+校验：`tests/test_stage3_render_consistency.py` + BCA 工具 `check_format_consistency`
+（EPUB/md/tex 文本/标题/脚注/封面对照）。注意：三格式序列化仍有固有差异
+（front matter 英文页、TOC 行、表格渲图等），全量 `consistent=false` 只作 review 信号；
+`bca_agent` 只把「脚注缺失/封面不一致/格式读失败」当关键不变量回滚。
+
 ## LLM 调用约定
 
 所有 chat.completions 调用必须经 `llm_thinking.chat_create` 包装（5 处：

@@ -10,6 +10,10 @@
 | `test_stage2_toc.py` | 目录页码重配、页码救援放弃条件、运行头收敛等（病例 001/003 系） |
 | `test_stage3_merge.py` | 段落合并信号制（病例 018） |
 | `test_stage3_promote.py` | 孤公式显示升级 |
+| `test_stage3_export.py` | md/tex 导出：单元/公式/命名/双出/封面（病例 061/062） |
+| `test_stage3_footnote.py` | 脚注锚定/悬空链接防护 |
+| `test_stage3_annotation.py` | 渲染标注（图注/表注/页脚注归属） |
+| `test_stage3_render_consistency.py` | 渲染层一致性：`_display_title`(P3a)、裸上标白名单(P3b)、前后页 page_footnote(P5)、封面就位 |
 | `test_stage4_translate.py` | 翻译批响应全覆盖校验（病例 020） |
 
 跑法：`.venv/Scripts/python.exe tests/<文件>`（或 `pytest tests/`）。

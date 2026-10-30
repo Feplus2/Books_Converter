@@ -302,3 +302,56 @@
 2. 若继续产品线：接通用 Agent 循环（模型读 tool 目录 + journal + 状态自己规划），
    或先做 GUI「AI 检修」固定策略入口 + 打包；
 3. 再选第三本书（defend/saint/minfa）验证跨书泛化，但不建议在本轮同时铺开。
+
+---
+
+## 8. 第三场实测：stage3 渲染层收拢（2026-10-30，分支 stage3-render-consistency）
+
+> 用户批准「收拢渲染层」+ 允许本地 commit（不 push）。本场把「三种格式说法不一」的根修掉，
+> 并把三格式一致性变成 BCA 循环的不变量。
+
+### 8.1 修了什么（源码）
+
+| 问题 | 修复 | 验证 |
+|---|---|---|
+| P3a：EPUB `<title>`/nav/ncx 残留 `$^{①}$` | 新增共享 `_display_title()`：`$^{①}$`→①、白名单裸 `^{26}`→26、剥 HTML；EPUB 标题与 md/tex 标题共用 | baci EPUB residue 1→0；md/tex 标题清零 |
+| P3b：defend 正文裸 `^{26}` 残留 | `_convert_latex_sup` 扩展：数学区外按白名单转 `<sup>`（数学区/非白名单/转义混排不动） | defend residue 2→0 |
+| P5：EPUB 前后页 page_footnote 整块丢失 | `_render_pages_html` 收集并渲染页脚注（编号+注文；**不造 noteref/悬空链接**） | baci 7 条、defend 9 条（含 p288）恢复，与 md/tex 一致 |
+| md/tex 丢封面行 | 新增 `ensure_cover_asset()`：已有根封面→旧 md/tex images→PDF 首页提取；EPUB/导出共用 | 三格式封面一致 |
+
+另修判卷器假阳性（单独提交）：`exam.compare` 对「同一嫌疑因分章重编号换文件」做 moved 容错（`prop_moved`），
+bca-live-002 的 baci P2 从 raw REGRESSION 变为 IMPROVED。
+
+### 8.2 新增工具与不变量
+
+- `check_format_consistency`（bca/format_tools.py，只读）：EPUB/md/tex 三格式对照
+  （popo 块文本覆盖、标题、脚注、封面），27 个工具之一；20 个测试。
+- `compare_epub_text` 增加 `display_change` 归因：`^{26}`→`<sup>26</sup>` 这类只改显示形态的缺段
+  用 difflib≥0.90 配对，不再误报 real_loss（defend 实测）。
+- `bca_agent` 循环在 render+refresh 后新增「三格式关键不变量」：**脚注缺失/封面不一致/格式读失败**才回滚；
+  全量文本/标题覆盖率因各格式固有表示差异，只记 detail 供 BCA 判断（判卷器同构的失败方向）。
+
+### 8.3 真实书回归（bca-live-003）
+
+| 书 | 改前 | 改后（新渲染层重渲染） |
+|---|---|---|
+| baci（P1+P2 修复态） | 71/71，residue 1（P3a） | 71/71，residue **0**，compare IMPROVED，前页 7 条注文恢复 |
+| born（P4 修复态） | 24/24，residue 0 | 24/24，residue 0，NO_CHANGE |
+| defend（基线） | 15/15，residue 2（P3b） | 15/15，residue **0**，compare IMPROVED，前后页 9 条注文恢复 |
+
+三本均：内容不丢（EPUB 增加=补回注文；md/tex 差异仅为显示形态替换）、封面三格式一致、
+nav/validate 合法、qc_book 不新增红牌（baci 既有 1 红保持、born/defend 绿）。
+
+### 8.4 教训（写给下一场）
+
+- **判卷器也是工具**：moved 容错这次修在 exam，说明「判卷器自身也要被验收」；
+- **格式一致性不是 BCA 的事，是渲染层的事**：BCA 只修块表/结构，不应逐格式打补丁；
+- **失败方向=不动作**在渲染层同样适用：标题清洗/裸上标只对白名单动作，拿不准原样保留；
+- 三格式一致性工具的全量 `consistent` 含固有表示差异，关键不变量要另行校准（脚注/封面/读失败）。
+
+### 8.5 下一场建议
+
+1. 规则层修复（P1/P2/P4 的 convert/stage2 根因）是否开（需用户批准语义改动）；
+2. 产品化：GUI「AI 检修」入口 / Agent 循环接模型 / 打包；
+3. 第三本书之后继续扩书验证（saint/minfa）与三格式抽检。
+
