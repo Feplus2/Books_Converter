@@ -81,6 +81,10 @@ describe("migrate 序列化（zoom 持久化 + 旧字段）", () => {
     expect(b.defaults.mode).toBe("rule");
     expect(b.defaults.ruleEngine).toBe("paddleocr");
     expect(b.defaults.postModel).toBe("deepseek/x");
+    // 旧 engine 字段带 unlimited_ocr 时也要原样保留（不落回 mineru）
+    const c = migrate({ defaults: { engine: "unlimited_ocr" } } as never);
+    expect(c.defaults.mode).toBe("rule");
+    expect(c.defaults.ruleEngine).toBe("unlimited_ocr");
   });
 
   it("空输入 → 全默认（含 zoom 1、强制 OCR 默认开）", () => {

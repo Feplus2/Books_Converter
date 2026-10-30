@@ -52,7 +52,12 @@ export function buildReconvertOptions(src: ReconvertSource, s: Settings): Reconv
     }
   } else {
     o.mode = "rule";
-    o.ruleEngine = src.engine === "paddleocr" ? "paddleocr" : "mineru";
+    o.ruleEngine =
+      src.engine === "paddleocr"
+        ? "paddleocr"
+        : src.engine === "unlimited_ocr"
+          ? "unlimited_ocr"
+          : "mineru";
   }
   return { options: o, modelFallback };
 }

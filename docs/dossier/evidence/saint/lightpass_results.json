@@ -1,0 +1,304 @@
+{
+ "A": [
+  {
+   "toc_n": 0,
+   "toc_entries": [],
+   "front": [
+    {
+     "type": "cover",
+     "label": "封面",
+     "page_start": 1,
+     "page_end": 1,
+     "keep": false
+    },
+    {
+     "type": "copyright",
+     "label": "版权页",
+     "page_start": 2,
+     "page_end": 3,
+     "keep": true
+    },
+    {
+     "type": "toc",
+     "label": "目录",
+     "page_start": 4,
+     "page_end": 7,
+     "keep": false
+    },
+    {
+     "type": "preface",
+     "label": "前言",
+     "page_start": 8,
+     "page_end": 15,
+     "keep": true
+    }
+   ],
+   "back": [
+    {
+     "type": "afterword",
+     "label": "后记：漫漫十年为“一谏”",
+     "page_start": 364,
+     "page_end": 370,
+     "keep": true
+    }
+   ],
+   "meta": {
+    "title": "圣殿：1959—1961：信阳大饥荒沉思录",
+    "authors": [
+     "张向持"
+    ],
+    "translator": null,
+    "publisher": "线装书局",
+    "language": "zh"
+   },
+   "raw_len": 655,
+   "raw_head": "{\n  \"metadata\": {\n    \"title\": \"圣殿：1959—1961：信阳大饥荒沉思录\",\n    \"authors\": [\"张向持\"],\n    \"translator\": null,\n    \"publisher\": \"线装书局\",\n    \"language\": \"zh\"\n  },\n  \"front_matter\": [\n    {\"type\": \"cover\", \"label\": \"封面\", \"page_start\": 1, \"page_end\": 1, \"keep\": false},\n    {\"type\": \"copyright\", \"label\": \"版权页\""
+  },
+  {
+   "toc_n": 0,
+   "toc_entries": [],
+   "front": [
+    {
+     "type": "cover",
+     "label": "封面",
+     "page_start": 1,
+     "page_end": 1,
+     "keep": false
+    },
+    {
+     "type": "copyright",
+     "label": "版权页",
+     "page_start": 2,
+     "page_end": 3,
+     "keep": true
+    },
+    {
+     "type": "toc",
+     "label": "目录",
+     "page_start": 4,
+     "page_end": 7,
+     "keep": false
+    },
+    {
+     "type": "preface",
+     "label": "前言",
+     "page_start": 8,
+     "page_end": 15,
+     "keep": true
+    }
+   ],
+   "back": [
+    {
+     "type": "afterword",
+     "label": "后记：漫漫十年为“一谏”",
+     "page_start": 364,
+     "page_end": 370,
+     "keep": true
+    }
+   ],
+   "meta": {
+    "title": "圣殿：1959-1961：信阳大饥荒沉思录",
+    "authors": [
+     "张向持"
+    ],
+    "translator": null,
+    "publisher": "线装书局",
+    "language": "zh"
+   },
+   "raw_len": 655,
+   "raw_head": "{\n  \"metadata\": {\n    \"title\": \"圣殿：1959-1961：信阳大饥荒沉思录\",\n    \"authors\": [\"张向持\"],\n    \"translator\": null,\n    \"publisher\": \"线装书局\",\n    \"language\": \"zh\"\n  },\n  \"front_matter\": [\n    {\"type\": \"cover\", \"label\": \"封面\", \"page_start\": 1, \"page_end\": 1, \"keep\": false},\n    {\"type\": \"copyright\", \"label\": \"版权页\""
+  }
+ ],
+ "B": [
+  {
+   "toc_n": 29,
+   "toc_entries": [
+    {
+     "text": "序篇 追逐梦想",
+     "level": 1,
+     "page": 1
+    },
+    {
+     "text": "大难临头",
+     "level": 1,
+     "page": 79
+    },
+    {
+     "text": "大河有水小河干——许世友密送军粮救乡亲",
+     "level": 2,
+     "page": 81
+    },
+    {
+     "text": "“命根”与“心泉”——“饿死不杀牛”震荡大别山",
+     "level": 2,
+     "page": 92
+    },
+    {
+     "text": "“百里大堰”藏玄机——杨守绩巧立名目救饥民",
+     "level": 2,
+     "page": 103
+    },
+    {
+     "text": "“劈山”之愿——灾区开展“三反”活动",
+     "level": 2,
+     "page": 116
+    },
+    {
+     "text": "宜将冰泪化春水——地委默许“粮种换人种”",
+     "level": 2,
+     "page": 126
+    },
+    {
+     "text": "纤夫之责——国库“借粮”放粥",
+     "level": 2,
+     "page": 144
+    }
+   ],
+   "front": [
+    {
+     "type": "cover",
+     "label": "封面",
+     "page_start": 1,
+     "page_end": 1,
+     "keep": false
+    },
+    {
+     "type": "copyright",
+     "label": "版权页",
+     "page_start": 2,
+     "page_end": 3,
+     "keep": true
+    },
+    {
+     "type": "toc",
+     "label": "目录",
+     "page_start": 4,
+     "page_end": 7,
+     "keep": false
+    },
+    {
+     "type": "preface",
+     "label": "前言",
+     "page_start": 8,
+     "page_end": 14,
+     "keep": true
+    }
+   ],
+   "back": [
+    {
+     "type": "afterword",
+     "label": "后记：漫漫十年为“一谏”",
+     "page_start": 364,
+     "page_end": 370,
+     "keep": true
+    }
+   ],
+   "meta": {
+    "title": "圣殿：1959-1961：信阳大饥荒沉思录",
+    "authors": [
+     "张向持"
+    ],
+    "translator": null,
+    "publisher": "线装书局",
+    "language": "zh"
+   },
+   "raw_len": 2394,
+   "raw_head": "{\n  \"metadata\": {\n    \"title\": \"圣殿：1959-1961：信阳大饥荒沉思录\",\n    \"authors\": [\"张向持\"],\n    \"translator\": null,\n    \"publisher\": \"线装书局\",\n    \"language\": \"zh\"\n  },\n  \"front_matter\": [\n    {\"type\": \"cover\", \"label\": \"封面\", \"page_start\": 1, \"page_end\": 1, \"keep\": false},\n    {\"type\": \"copyright\", \"label\": \"版权页\""
+  },
+  {
+   "toc_n": 29,
+   "toc_entries": [
+    {
+     "text": "序篇 追逐梦想",
+     "level": 1,
+     "page": 1
+    },
+    {
+     "text": "大难临头",
+     "level": 1,
+     "page": 79
+    },
+    {
+     "text": "大河有水小河干——许世友密送军粮救乡亲",
+     "level": 2,
+     "page": 81
+    },
+    {
+     "text": "“命根”与“心泉”——“饿死不杀牛”震荡大别山",
+     "level": 2,
+     "page": 92
+    },
+    {
+     "text": "“百里大堰”藏玄机——杨守绩巧立名目救饥民",
+     "level": 2,
+     "page": 103
+    },
+    {
+     "text": "“劈山”之愿——灾区开展“三反”活动",
+     "level": 2,
+     "page": 116
+    },
+    {
+     "text": "宜将冰泪化春水——地委默许“粮种换人种”",
+     "level": 2,
+     "page": 126
+    },
+    {
+     "text": "纤夫之责——国库“借粮”放粥",
+     "level": 2,
+     "page": 144
+    }
+   ],
+   "front": [
+    {
+     "type": "cover",
+     "label": "封面",
+     "page_start": 1,
+     "page_end": 1,
+     "keep": false
+    },
+    {
+     "type": "copyright",
+     "label": "版权页",
+     "page_start": 2,
+     "page_end": 3,
+     "keep": true
+    },
+    {
+     "type": "toc",
+     "label": "目录",
+     "page_start": 4,
+     "page_end": 7,
+     "keep": false
+    },
+    {
+     "type": "preface",
+     "label": "前言",
+     "page_start": 8,
+     "page_end": 14,
+     "keep": true
+    }
+   ],
+   "back": [
+    {
+     "type": "afterword",
+     "label": "后记：漫漫十年为“一谏”",
+     "page_start": 364,
+     "page_end": 370,
+     "keep": true
+    }
+   ],
+   "meta": {
+    "title": "圣殿：1959—1961：信阳大饥荒沉思录",
+    "authors": [
+     "张向持"
+    ],
+    "translator": null,
+    "publisher": "线装书局",
+    "language": "zh"
+   },
+   "raw_len": 2394,
+   "raw_head": "{\n  \"metadata\": {\n    \"title\": \"圣殿：1959—1961：信阳大饥荒沉思录\",\n    \"authors\": [\"张向持\"],\n    \"translator\": null,\n    \"publisher\": \"线装书局\",\n    \"language\": \"zh\"\n  },\n  \"front_matter\": [\n    {\"type\": \"cover\", \"label\": \"封面\", \"page_start\": 1, \"page_end\": 1, \"keep\": false},\n    {\"type\": \"copyright\", \"label\": \"版权页\""
+  }
+ ]
+}

@@ -9,7 +9,7 @@ MathML 公式、跨页断段拼接——还可以顺手**翻译成中文**。全
 本地无需 GPU。
 
 ```
-PDF → Stage 1 解析引擎（MinerU 云 / PaddleOCR-VL 云 / VLM 逐页视觉直读）
+PDF → Stage 1 解析引擎（MinerU 云 / PaddleOCR-VL 云 / Unlimited-OCR 云 / VLM 逐页视觉直读）
     → Stage 2 结构重建（标题层级 / 跨页拼接 / 跨页表格 / 图注归属 / 脚注配对）
     → Stage 3 装订导出（EPUB + Markdown + TeX，三格式同构）
     → Stage 4 可选：全书翻译（DeepSeek 分批 + 滚动译名表，any to any）
@@ -30,15 +30,16 @@ Tauri 2 + React 桌面 GUI（旧 tkinter GUI 冻结维护中，见[界面关系]
 
 ![手册页（暗色主题）：三步上手与两种模式怎么选](docs/images/convert-dark.png)
 
-## 三引擎
+## 四引擎
 
 | 引擎 | 形态 | 定位 | 费用 |
 |---|---|---|---|
 | **MinerU** | 云端 OCR + 版面分析 API | 规则族主力：表格密集书最强（跨页表合并、rowspan 修正） | 免费 1000 页/日 |
 | **PaddleOCR-VL** | 云端整页识别 API | 规则族备选：速度快、图注绑定准、每日额度高 | 免费 3000 页/天 |
+| **Unlimited-OCR** | 百度智能云异步任务 API（stage1_unlimited_ocr，提交→轮询→下载 JSON） | 长文档/跨页结构强：整书按片提交（单任务 ≤500 页），版面 + 表格合并 + 标题层级结构化直出 | 限时免费（个人实名 200 页测试资源；后续以官方定价为准） |
 | **VLM** | 多模态大模型逐页直读（`stage1_vlm`：GLM 转写 + 脚注重建 + 同模型图片粗框 + 光栅重裁 + SQLite 断点续跑 + 目录先验） | 结构理解最好：脚注配对/版式语义是一等公民；配专用薄编排 Stage 2（`stage2_vlm`，不再让文本模型重打标视觉模型的判断） | GLM-4.6V-Flash 免费；GLM-5.3-Flash 约 3 元/本（400 页） |
 
-三引擎 Stage 1 产出同一套 MinerU 风格 `content_list` 契约（0–1000 千分位
+各引擎 Stage 1 产出同一套 MinerU 风格 `content_list` 契约（0–1000 千分位
 bbox），下游可选共用；但 Stage 2 分两个编排器——规则引擎走
 `stage2_hybrid`（它处理的就是烂输入，救援规则全在这边），VLM 走
 `stage2_vlm`（薄编排，信任优先 + 校验导向，目录先验直接作锚）。
@@ -127,6 +128,7 @@ cd gui && pnpm install && pnpm tauri dev
 |---|---|---|
 | MinerU Token | https://mineru.net/apiManage/token | 规则族解析引擎（免费 1000 页/日） |
 | PaddleOCR Token | https://ai.baidu.com/ai-doc/AISTUDIO/fml7mozw5 | 备选规则引擎（免费 3000 页/天，选 PaddleOCR 时才需要） |
+| Unlimited-OCR AK/SK | https://console.bce.baidu.com/ai/#/ai/ocr/overview/index | 百度智能云「文档解析（Unlimited-OCR）」异步接口（限时免费，需实名；选该引擎才需要） |
 | LLM/VLM API Key | https://platform.deepseek.com/api_keys 或智谱等 | 结构重建 + 翻译（规则族）；VLM 引擎的逐页转写 |
 
 LLM/VLM 配置兼容**任何 OpenAI 协议端点**（DeepSeek/智谱 z.ai/阿里
@@ -151,6 +153,7 @@ DashScope/Kimi/本地 vLLM），设置页填 Base URL 和 Key 后可测试连接
 python pipeline.py book.pdf                        # 标准转换（默认引擎 MinerU）
 python pipeline.py book.pdf --engine paddleocr     # PaddleOCR-VL 解析
 python pipeline.py book.pdf --engine vlm           # VLM 逐页视觉直读
+python pipeline.py book.pdf --engine unlimited_ocr # Unlimited-OCR 云 API（需 AK/SK）
 python pipeline.py book.pdf --format epub,md,tex   # 三格式同出（默认 epub）
 python pipeline.py book.pdf --md-split             # Markdown 按章拆分
 python pipeline.py book.pdf --tex-fragment         # TeX 只产片段（\input 用）
@@ -220,9 +223,11 @@ VLM 路线里目录先验由视觉模型直接产出（结构化、带层级与�
 
 ## FAQ
 
-**Q：三个解析引擎怎么选？**
+**Q：四个解析引擎怎么选？**
 默认 MinerU：表格密集书最强。PaddleOCR-VL 更快、额度更高、图注更准，
-适合图多表少的书。VLM 结构理解最好（脚注/版式语义直出），成本略高。
+适合图多表少的书。Unlimited-OCR 是百度智能云异步接口（需 AK/SK）：
+长文档/跨页结构强、单任务 ≤500 页（长书自动分片），限时免费但需实名。
+VLM 结构理解最好（脚注/版式语义直出），成本略高。
 引擎缓存各自独立，可随时换引擎重跑（`--engine` + `--skip-mineru`）。
 
 **Q：文字版 PDF 怎么处理？**
@@ -252,6 +257,7 @@ pipeline.py          # 命令行主流程（四级管线编排 + 交付 + 登记
 ocr_provider.py      # Stage 1 引擎注册表（统一 content_list 契约）
 stage1_mineru.py     # MinerU 云 API（页数/字节双天花板物理切片）
 stage1_paddleocr.py  # PaddleOCR-VL 云 API（自适应分片/bbox 归一化）
+stage1_unlimited_ocr.py # Unlimited-OCR 云 API（异步任务/500页·35MB 分片/JSON→契约）
 stage1_vlm.py        # VLM 逐页视觉引擎（转写+脚注重建+图片光栅重裁+SQLite 续跑）
 stage2_hybrid.py     # 规则族结构重建（云端 LLM 四项后处理）
 stage2_vlm.py        # VLM 专用薄编排 Stage 2（信任优先+校验导向）
@@ -285,6 +291,8 @@ popo/                # vendor 自 MinerU-Popo（MIT），候选筛选/建树/表
   本项目默认引擎
 - [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)（百度）—
   PaddleOCR-VL 云端识别服务
+- [Unlimited-OCR](https://github.com/baidu/Unlimited-OCR)（百度）—
+  文心 Unlimited OCR 2 云端文档解析服务
 - [DeepSeek](https://www.deepseek.com/) — 结构重建四项标注与全书翻译
 - [智谱 GLM](https://www.bigmodel.cn/) — VLM 引擎逐页转写（GLM-4.6V /
   GLM-5.3 系列）

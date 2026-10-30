@@ -10,6 +10,8 @@ function base() {
   const s = defaultSettings();
   s.ocr.mineruToken = "mineru-tok";
   s.ocr.paddleocrToken = "paddle-tok";
+  s.ocr.unlimitedOcrAk = "unlimited-ak";
+  s.ocr.unlimitedOcrSk = "unlimited-sk";
   s.providers = [
     {
       id: "zai",
@@ -61,6 +63,20 @@ describe("buildEnv VLM 同源注入", () => {
     expect(env.DEEPSEEK_API_KEY).toBeUndefined();
   });
 
+  it("Unlimited OCR AK/SK → UNLIMITED_OCR_AK / UNLIMITED_OCR_SK", () => {
+    const s = base();
+    const env = buildEnv(s, s.defaults);
+    expect(env.UNLIMITED_OCR_AK).toBe("unlimited-ak");
+    expect(env.UNLIMITED_OCR_SK).toBe("unlimited-sk");
+  });
+
+  it("Unlimited OCR 默认空串 → 仍映射（空值由 .env 兜底，不吞键）", () => {
+    const s = defaultSettings();
+    const env = buildEnv(s, s.defaults);
+    expect(env.UNLIMITED_OCR_AK).toBe("");
+    expect(env.UNLIMITED_OCR_SK).toBe("");
+  });
+
   it("提示音单开关：关闭 → 完成/失败双 env 同 off；开启都不注入", () => {
     const s = base();
     s.sound = false;
@@ -82,6 +98,15 @@ describe("buildCliArgs / engineOf", () => {
     const args = buildCliArgs(o);
     expect(args).toContain("vlm");
     expect(args).not.toContain("--no-ocr");
+  });
+
+  it("engine=unlimited_ocr：OCR_PROVIDER 与 --engine 一致", () => {
+    const s = base();
+    const o = { ...s.defaults, ruleEngine: "unlimited_ocr" as const, outputDir: "F:/out" };
+    expect(engineOf(o)).toBe("unlimited_ocr");
+    expect(buildEnv(s, o).OCR_PROVIDER).toBe("unlimited_ocr");
+    const args = buildCliArgs(o);
+    expect(args[args.indexOf("--engine") + 1]).toBe("unlimited_ocr");
   });
 
   it("规则模式关 OCR → --no-ocr", () => {

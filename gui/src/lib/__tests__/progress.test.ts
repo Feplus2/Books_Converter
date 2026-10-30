@@ -46,9 +46,10 @@ describe("进度事件契约（progress_headless.py 逐字对齐）", () => {
 });
 
 describe("engineName 引擎显示名", () => {
-  it("三引擎映射", () => {
+  it("引擎映射（含 Unlimited OCR）", () => {
     expect(engineName("mineru")).toBe("MinerU");
     expect(engineName("paddleocr")).toBe("PaddleOCR");
+    expect(engineName("unlimited_ocr")).toBe("Unlimited OCR");
     expect(engineName("vlm")).toBe("VLM");
   });
 

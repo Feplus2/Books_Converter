@@ -1,5 +1,5 @@
 /**
- * J2：模型多模态（图片）能力表 —— 纯静态枚举（2026-08-27 定稿，最近更新 2026-09-23）。
+ * J2：模型多模态（图片）能力表 —— 纯静态枚举（2026-08-27 定稿，最近更新 2026-10-25）。
  *
  * 范围（用户裁定）：**能生成文本的聊天模型**——只回答"text-to-text 还是 any-to-text
  * （含图片输入）"；图像/视频生成、语音系不在本表范围。
@@ -34,6 +34,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "gpt-6-astra": true, // 2026-09-03 发布、09-05 起 API 全量开放，官方型号页 Input: Text, image（2026-09-05 核实）
   "gpt-6-sol": true, // 2026-09-22 发布，官方型号页 Input: Text, Image（2026-09-23 核实；Luna 同页同模态）
   "gpt-6-luna": true, // 2026-09-22 发布，官方型号页 Input: Text, Image；effort none~max 六档（2026-09-23 核实）
+  "gpt-6.1-sol": true, // 2026-09-29 发布（GPT-6 Sol 升级版；-pro 变体靠前缀覆盖）：OpenRouter 目录 input_modalities 核实（官方站点当日抓取不可达，留复核挂账）=[file,image,text]（2026-10-14 核实）
   "gpt-5.6-sol": true,
   "gpt-5.6-sol-ultra": true,
   "gpt-5.6-terra": true,
@@ -82,6 +83,8 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "claude-fable-5": true,
   "claude-mythos-5": true,
   "claude-opus-5-5": true, // 2026-09-22 发布（Claude 5.5 系首款）：官方发布页含视觉基准（Chartography），文档口径"现役全系 text+image input"（2026-09-23 核实）
+  "claude-sonnet-5-5": true, // 2026-09-28 发布：OpenRouter 目录 input_modalities 核实（官方站点当日抓取不可达，留复核挂账）=[text,image,file]（2026-10-14 核实；此前靠 claude-sonnet-5 前缀命中）
+  "claude-haiku-5-5": true, // 2026-10-07 发布：OpenRouter 目录 input_modalities 核实（官方站点当日抓取不可达，留复核挂账）=[text,image,file]（2026-10-14 核实）
   "claude-opus-5": true,
   "claude-opus-4.8": true,
   "claude-opus-4.7": true,
@@ -106,6 +109,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "claude-instant-1.2": false, // 远古系
 
   // ---- Google Gemini（2.5/3.x 文本主线全模态输入，OpenRouter 目录逐型号核过 input_modalities）----
+  "gemini-4-argon": true, // 2026-10-14 发布（gemini-4-argon，1M 统一上下文、恒思考 low/medium/high）：官方发布页 + Gemini Interactions SDK 2.1.0 多模态支持 + Roboflow Vision Evals #1（2026-10-20 核实）
   "gemini-3.8-flash": true, // 2026-09-02 GA（官方博客 + Model Card，多模态输入；2026-09-10 核实）
   "gemini-3.7-flash": true,
   "gemini-3.6-flash": true,
@@ -207,6 +211,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
 
   // ---- 月之暗面 Kimi/Moonshot（platform.kimi.com 模型列表；视觉已内嵌进主型号）----
   "kimi-k3": true, // 当前旗舰，原生视觉理解（图片+视频）
+  "kimi-k3.1-pro": true, // 2026-10-25 官方 K3.1 Pro 指南：文本/图片/视频输入，base64 或 ms:// 文件引用
   "kimi-k2.7-code": true,
   "kimi-k2.7-code-highspeed": true, // 2026 Coding 型号，图片+视频
   "kimi-k2.6": true,
@@ -223,6 +228,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
 
   // ---- Mistral（docs.mistral.ai/models；Mistral 3 系全线多模态）----
   "mistral-large-3": true, // 675B MoE（41B 激活），官方定位 "general-purpose multimodal model"
+  "mistral-large-4": true, // 2026-10-06 发布（mistral-large-4-0；后续 4.x 靠前缀覆盖）：OpenRouter 目录 input_modalities 核实（官方站点当日抓取不可达，留复核挂账）=[text,image]（2026-10-14 核实）
   "mistral-medium-3": true,
   "mistral-medium-3.1": true,
   "mistral-medium-3.5": true, // 3.x 系全线 text+image
@@ -240,6 +246,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   // ---- Meta Muse（Meta Superintelligence Labs 2026 自研旗舰；ai.meta.com 官方博客）----
   "muse-spark-1.1": true, // 多模态推理（工具调用/计算机操控/代码/截图 UI 理解）
   "muse-spark": true, // 原始版本（2026-04 首发），同基座
+  "muse-wonder": true, // 2026-10-12 发布：OpenRouter 目录 input_modalities 核实（官方站点当日抓取不可达，留复核挂账）=[text,image,video,file,audio]（2026-10-14 核实）
   "muse-glimmer": true, // 30B 开源本地智能体，多模态（截图/截图调试）
 
   // ---- 小米 MiMo（mimo.mi.com 模型页；V2.5 系 2026-06-30 起全面替代 V2）----
@@ -261,6 +268,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "minimax-m3": true, // 428B MoE，原生多模态（text+image+video→text），2026-05/06 上线
   "minimax-m2.5": true, // OpenRouter 排行 #1 常客（2.45T tokens），多模态
   "minimax-h3": true, // 全模态视频理解（text+image+video+audio），新旗舰
+  "minimax-m3.1-flash": true, // 2026-10-19 发布（匿名代号 Space Bunny）：官方文档明确 1M 上下文 + 多模态（text/image/video 输入）；API id MiniMax-M3.1-Flash（2026-10-20 核实）
   "abab6.5s-chat": false,
   "abab5.5-chat": false, // 旧文本系列（逐步淘汰中，防御存量）
 

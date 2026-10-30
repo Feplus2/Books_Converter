@@ -58,6 +58,7 @@ _BUILTIN = {
     "mineru": ("stage1_mineru_provider", "MinerUProvider"),
     "paddleocr": ("stage1_paddleocr", "PaddleOcrProvider"),
     "vlm": ("stage1_vlm", "VlmProvider"),
+    "unlimited_ocr": ("stage1_unlimited_ocr", "UnlimitedOcrProvider"),
 }
 
 _FACTORIES: dict[str, Callable[[], OcrProvider]] = {}

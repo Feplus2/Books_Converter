@@ -19,7 +19,7 @@ export interface ProviderConfig {
 
 export interface ConvertOptions {
   mode: "rule" | "vlm";
-  ruleEngine: "mineru" | "paddleocr";
+  ruleEngine: "mineru" | "paddleocr" | "unlimited_ocr";
   ocr: boolean; // 仅规则模式有意义
   translate: boolean;
   translateLang: string;
@@ -41,6 +41,10 @@ export interface Settings {
     mineruToken: string;
     paddleocrToken: string;
     paddleocrApiUrl: string;
+    /** 百度智能云 AK（文档解析 Unlimited-OCR，控制台创建应用获取） */
+    unlimitedOcrAk: string;
+    /** 百度智能云 SK */
+    unlimitedOcrSk: string;
   };
   providers: ProviderConfig[];
   defaults: ConvertOptions;
@@ -78,7 +82,13 @@ export function defaultConvertOptions(): ConvertOptions {
 export function defaultSettings(): Settings {
   return {
     version: 2,
-    ocr: { mineruToken: "", paddleocrToken: "", paddleocrApiUrl: DEFAULT_PADDLEOCR_API_URL },
+    ocr: {
+      mineruToken: "",
+      paddleocrToken: "",
+      paddleocrApiUrl: DEFAULT_PADDLEOCR_API_URL,
+      unlimitedOcrAk: "",
+      unlimitedOcrSk: "",
+    },
     providers: [],
     defaults: defaultConvertOptions(),
     appearance: { theme: "system", zoom: 1 },
@@ -88,7 +98,9 @@ export function defaultSettings(): Settings {
 }
 
 /** 选项 → pipeline --engine 值 */
-export function engineOf(o: ConvertOptions): "mineru" | "paddleocr" | "vlm" {
+export function engineOf(
+  o: ConvertOptions,
+): "mineru" | "paddleocr" | "unlimited_ocr" | "vlm" {
   return o.mode === "vlm" ? "vlm" : o.ruleEngine;
 }
 
@@ -138,6 +150,8 @@ export function buildEnv(s: Settings, o: ConvertOptions): Record<string, string>
     MINERU_TOKEN: s.ocr.mineruToken,
     PADDLEOCR_TOKEN: s.ocr.paddleocrToken,
     PADDLEOCR_API_URL: s.ocr.paddleocrApiUrl,
+    UNLIMITED_OCR_AK: s.ocr.unlimitedOcrAk,
+    UNLIMITED_OCR_SK: s.ocr.unlimitedOcrSk,
   };
   // 提示音单开关（病例 059 用户裁定：开=完成+失败都响，关=都静音；
   // CLI 侧的 CONVERT_*_SOUND 独立 env 语义不动，那是 CLI 的事）
@@ -226,7 +240,12 @@ export function migrate(parsed: Partial<Settings> & Record<string, unknown>): Se
     if (d.engine === "vlm") d.mode = "vlm";
     else {
       d.mode = "rule";
-      d.ruleEngine = d.engine === "paddleocr" ? "paddleocr" : "mineru";
+      d.ruleEngine =
+        d.engine === "paddleocr"
+          ? "paddleocr"
+          : d.engine === "unlimited_ocr"
+            ? "unlimited_ocr"
+            : "mineru";
     }
     delete d.engine;
   }

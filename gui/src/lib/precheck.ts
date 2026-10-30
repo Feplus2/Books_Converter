@@ -21,6 +21,13 @@ export function precheckTask(o: ConvertOptions, s: Settings): PrecheckResult {
     if (o.ruleEngine === "paddleocr" && !s.ocr.paddleocrToken.trim()) {
       return { ok: false, missing: S.precheck.paddleocrToken, section: "parse" };
     }
+    // Unlimited OCR 云 API：AK 与 SK 缺一不可（与 Convert 页引擎可选条件同口径）
+    if (
+      o.ruleEngine === "unlimited_ocr" &&
+      (!s.ocr.unlimitedOcrAk.trim() || !s.ocr.unlimitedOcrSk.trim())
+    ) {
+      return { ok: false, missing: S.precheck.unlimitedOcrAkSk, section: "parse" };
+    }
     // 后处理模型：选了才查（未选走 .env 兜底，前端无从校验）
     const post = splitModelRef(o.postModel);
     if (post) {

@@ -1,0 +1,14 @@
+qc_book.py 判决（2026-10-17 复跑，未改任何产物）
+命令: .venv/Scripts/python.exe qc_book.py "D:\My_Library\圣殿\圣殿 1959-1961 信阳大饥荒沉思录 (张向持)"
+输出:
+🟡 圣殿 1959-1961 信阳大饥荒沉思录 (张向持)  [engine=paddleocr]
+    pages: 371
+    cl_blocks: 4223 / cl_real: 3552
+    missing_real: 0
+    toc_entries: 0
+    engine_s2: hybrid
+    titled: 53 / synth_titles: 0 / dup_titles: 0 / empty_chapters: 1
+    footnotes: 6 / formula_artifacts: 0
+    🟡 无目录条目（本书无印刷目录页，结构走形状栈+编号先验）
+    🟡 空章 1 个: ['圣殿']
+退出码: 0（仅黄牌）——注意：判决文案"本书无印刷目录页"是错的，实际 P16-17 有印刷目录。

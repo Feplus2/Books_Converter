@@ -51,7 +51,7 @@ DEEPSEEK_MODEL = _env("DEEPSEEK_MODEL", "deepseek-v4-flash")
 DEFAULT_OUTPUT_DIR = _env("DEFAULT_OUTPUT_DIR", str(Path(__file__).parent / "output"))
 
 # ============================================================
-# OCR 引擎（Stage 1）：mineru / paddleocr / vlm
+# OCR 引擎（Stage 1）：mineru / paddleocr / vlm / unlimited_ocr
 # ============================================================
 OCR_PROVIDER = _env("OCR_PROVIDER", "mineru")
 
@@ -83,6 +83,17 @@ PADDLEOCR_API_URL = _env("PADDLEOCR_API_URL",
 PADDLEOCR_TOKEN = _env("PADDLEOCR_TOKEN")
 PADDLEOCR_MODEL = _env("PADDLEOCR_MODEL", "PaddleOCR-VL-1.6")
 PADDLEOCR_TIMEOUT = int(_env("PADDLEOCR_TIMEOUT", "900"))
+
+# ============================================================
+# Unlimited-OCR 2 云 API 参数（百度智能云「文档解析（Unlimited-OCR）」）
+# 文档: https://cloud.baidu.com/doc/OCR/s/fmr1p39gb
+# AK/SK 从百度智能云控制台创建应用获取；限时免费（个人实名 200 页测试资源）
+# ============================================================
+UNLIMITED_OCR_AK = _env("UNLIMITED_OCR_AK")
+UNLIMITED_OCR_SK = _env("UNLIMITED_OCR_SK")
+UNLIMITED_OCR_API_URL = _env("UNLIMITED_OCR_API_URL", "https://aip.baidubce.com")
+UNLIMITED_OCR_TIMEOUT = int(_env("UNLIMITED_OCR_TIMEOUT", "900"))
+UNLIMITED_OCR_POLL_INTERVAL = float(_env("UNLIMITED_OCR_POLL_INTERVAL", "5"))
 
 # ============================================================
 # 结构分析参数（分块推理的动态分块目标页数）

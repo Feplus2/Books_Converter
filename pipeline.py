@@ -3,7 +3,7 @@ r"""
 Books_Converter — PDF → EPUB 全自动转换管线
 
 用法:
-    python pipeline.py <pdf_path> [--engine mineru|paddleocr] [--output-dir <dir>] [--ocr/--no-ocr] [--headless]
+    python pipeline.py <pdf_path> [--engine mineru|paddleocr|vlm|unlimited_ocr] [--output-dir <dir>] [--ocr/--no-ocr] [--headless]
 
 示例:
     python pipeline.py "D:\books\mybook.pdf"
@@ -42,7 +42,8 @@ from stage3_epub import generate_epub
 from progress_headless import HeadlessProgress, emit_error
 # ProgressWindow（tkinter）改为延迟导入，headless CLI 不打包 tkinter
 
-_ENGINE_DISPLAY = {"mineru": "MinerU", "paddleocr": "PaddleOCR", "vlm": "VLM"}
+_ENGINE_DISPLAY = {"mineru": "MinerU", "paddleocr": "PaddleOCR", "vlm": "VLM",
+                   "unlimited_ocr": "Unlimited OCR"}
 
 # 环境类异常（网络/配额/云端服务）：Stage 1 失败提示按运维口径走。
 # 判断失败方向（铁律 0）：拿不准一律按"疑似程序 bug"报——宁可误惊动反馈，
@@ -83,6 +84,8 @@ def _ocr_log_line(engine: str, ocr: bool) -> str:
     paddleocr/vlm 的 parse() 签名接收但忽略——日志必须诚实，不误导读了开关。"""
     if engine == "mineru":
         return f"OCR: {'强制' if ocr else '自动'}"
+    if engine == "unlimited_ocr":
+        return "OCR: 云端整页解析（API 固定 OCR）"
     return f"OCR: 不适用（{_ENGINE_DISPLAY.get(engine, engine)} 逐页视觉解析）"
 
 
@@ -97,8 +100,17 @@ def _estimate_stage_seconds(total_pages: int, engine: str, translate: bool,
     if skip_mineru:
         est_s1 = 1.0
     else:
-        est_s1 = max(total_pages * (2.0 if engine == "mineru"
-                                    else 3.0 if engine == "vlm" else 0.50), 30)
+        if engine == "mineru":
+            per_page = 2.0
+        elif engine == "unlimited_ocr":
+            # 云端异步任务；官方未公布 API 吞吐（demo 1.5s/页为 A800 口径），
+            # 暂按 MinerU 同档估，真书回归后校准。
+            per_page = 2.0
+        elif engine == "vlm":
+            per_page = 3.0
+        else:
+            per_page = 0.50
+        est_s1 = max(total_pages * per_page, 30)
     est_s2 = max(total_pages * 0.14, 15)          # hybrid 两书实测均值 ≈ 0.14 s/页
     # 翻译阶段耗时：~6000 字符/批 × 4 并发（另算，见 stage4）
     est_s3 = max(total_pages * 2.0, 30) if translate else 3.0

@@ -146,6 +146,10 @@ progress 事件的 `detail` 进队列卡片常显详情行（如「VLM 阅读 12
 - **vision-map**：从 SageRead `packages/app/src/ai/providers/vision-map.ts`
   逐行移植（精确型号表 + canonicalSlug 归一 + 未收录默认放行），落
   `gui/src/lib/vision-map.ts`；新型号核实后加行，与 SageRead 同步维护。
+  2026-10-25 按 [Moonshot K3.1 Pro 官方指南](https://platform.moonshot.cn/docs/guide/kimi-k3-1-pro-quickstart.md)
+  增加 `kimi-k3.1-pro` 视觉行：官方输入为文本/图片/视频，图片使用 base64
+  或 `ms://` 文件引用。这里只放行 GUI 既有的图片输入，不表示新增视频转换入口；
+  Kimi 不在 `vlm_client.py` 的端点级思考启发式覆盖范围内，不同步思考映射。
 - **检查更新**：沿用 `updater.py`（GitHub release 轮询），设置页显化；
   GitHub 不可达时 toast 明确报错而非转圈。
 - **i18n**：界面文案先全中文，集中一个文案文件，留 EN 扩展位。

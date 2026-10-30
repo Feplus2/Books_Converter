@@ -5,6 +5,7 @@
 const ENGINE_NAMES: Record<string, string> = {
   mineru: "MinerU",
   paddleocr: "PaddleOCR",
+  unlimited_ocr: "Unlimited OCR",
   vlm: "VLM",
 };
 export const engineName = (id: string): string => ENGINE_NAMES[id] ?? id;
@@ -43,6 +44,8 @@ export const S = {
     parseModelMineruDesc: "高精度，适合复杂排版",
     parseModelPaddleocr: "PaddleOCR-VL",
     parseModelPaddleocrDesc: "免费额度 3000 页/天",
+    parseModelUnlimitedOcr: "Unlimited OCR",
+    parseModelUnlimitedOcrDesc: "异步任务，PDF≤500 页/任务；限时免费",
     tokenMissing: "未配置 Token",
     goSettings: "去设置",
     ocrLabel: "强制 OCR",
@@ -68,10 +71,10 @@ export const S = {
       "├── epub/<书名>.epub   ← 电子书成品",
       "├── md/                ← Markdown（index.md + chapters/ 分章 + images/）",
       "├── tex/               ← TeX + images/（默认完整文档，可 xelatex 直接编译）",
-      "├── vlm/ mineru/ paddleocr/ ← Stage 1 引擎缓存（按引擎各存一份；重跑提速，可整个删）",
+      "├── vlm/ mineru/ paddleocr/ unlimited_ocr/ ← Stage 1 引擎缓存（按引擎各存一份；重跑提速，可整个删）",
       "└── structure.json 等        ← 结构缓存（复跑/质检用，很小）",
     ].join("\n"),
-    outputLayoutNote: "vlm=逐页视觉模型，mineru/paddleocr=规则引擎——三者缓存互不通用，按引擎各存一份。转换完成后目录里只保留交付物与缓存，中间产物自动清理。",
+    outputLayoutNote: "vlm=逐页视觉模型，mineru/paddleocr/unlimited_ocr=规则引擎——缓存互不通用，按引擎各存一份。转换完成后目录里只保留交付物与缓存，中间产物自动清理。",
     formatLabel: "导出格式",
     mdSplit: "Markdown 分章",
     mdSplitDesc: "按章拆分为 index.md + chapters/",
@@ -168,6 +171,10 @@ export const S = {
     paddleocrDesc: "百度 AI Studio 免费额度",
     advanced: "高级",
     paddleocrApiUrl: "PaddleOCR API 地址",
+    unlimitedOcrAk: "AK（Access Key）",
+    unlimitedOcrSk: "SK（Secret Key）",
+    unlimitedOcrDesc:
+      "百度智能云 OCR 文档解析（Unlimited-OCR），异步任务，PDF≤500页/任务；需在控制台创建应用拿 AK/SK；限时免费",
     providerModels: (n: number) => `${n} 个模型`,
     providerEnable: "启用该提供商",
     fillKeyFirst: "请先填写 API Key",
@@ -296,6 +303,7 @@ export const S = {
   precheck: {
     mineruToken: "MinerU Token",
     paddleocrToken: "PaddleOCR Token",
+    unlimitedOcrAkSk: "Unlimited OCR AK/SK",
     postModelKey: (m: string) => `后处理模型 ${m} 的 API Key`,
     vlmModelKey: (m: string) => `多模态模型 ${m} 的 API Key`,
     vlmNoModel: "多模态模型（未选择）",

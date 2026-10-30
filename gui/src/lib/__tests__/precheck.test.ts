@@ -31,6 +31,45 @@ describe("precheckTask 缺 key 预检", () => {
     expect(r).toMatchObject({ ok: false, missing: "PaddleOCR Token", section: "parse" });
   });
 
+  it("规则+Unlimited OCR：AK/SK 都空 → 拦（指去解析模型分组）", () => {
+    const s = defaultSettings();
+    s.defaults.ruleEngine = "unlimited_ocr";
+    const r = precheckTask(s.defaults, s);
+    expect(r).toMatchObject({ ok: false, missing: "Unlimited OCR AK/SK", section: "parse" });
+  });
+
+  it("规则+Unlimited OCR：只有 AK 缺 SK → 拦", () => {
+    const s = defaultSettings();
+    s.defaults.ruleEngine = "unlimited_ocr";
+    s.ocr.unlimitedOcrAk = "ak";
+    const r = precheckTask(s.defaults, s);
+    expect(r).toMatchObject({ ok: false, missing: "Unlimited OCR AK/SK", section: "parse" });
+  });
+
+  it("规则+Unlimited OCR：只有 SK 缺 AK → 拦（空白 AK 不算填了）", () => {
+    const s = defaultSettings();
+    s.defaults.ruleEngine = "unlimited_ocr";
+    s.ocr.unlimitedOcrAk = "   ";
+    s.ocr.unlimitedOcrSk = "sk";
+    expect(precheckTask(s.defaults, s).ok).toBe(false);
+  });
+
+  it("规则+Unlimited OCR：AK/SK 齐全 → 放行", () => {
+    const s = defaultSettings();
+    s.defaults.ruleEngine = "unlimited_ocr";
+    s.ocr.unlimitedOcrAk = "ak";
+    s.ocr.unlimitedOcrSk = "sk";
+    expect(precheckTask(s.defaults, s).ok).toBe(true);
+  });
+
+  it("规则+Unlimited OCR：不拿 MinerU/Paddle 的 token 顶替 AK/SK", () => {
+    const s = defaultSettings();
+    s.ocr.mineruToken = "mineru-tok";
+    s.ocr.paddleocrToken = "paddle-tok";
+    s.defaults.ruleEngine = "unlimited_ocr";
+    expect(precheckTask(s.defaults, s).ok).toBe(false);
+  });
+
   it("规则：选了后处理模型但其提供商 key 为空 → 拦并带 providerId", () => {
     const s = withProviders(defaultSettings());
     s.ocr.mineruToken = "tok";

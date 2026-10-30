@@ -1,0 +1,49 @@
+{
+  "metadata": {
+    "title": "圣殿：1959—1961：信阳大饥荒沉思录",
+    "authors": ["张向持"],
+    "translator": null,
+    "publisher": "线装书局",
+    "language": "zh"
+  },
+  "front_matter": [
+    {"type": "cover", "label": "封面", "page_start": 1, "page_end": 1, "keep": false},
+    {"type": "copyright", "label": "版权页", "page_start": 2, "page_end": 3, "keep": true},
+    {"type": "toc", "label": "目录", "page_start": 4, "page_end": 7, "keep": false},
+    {"type": "preface", "label": "前言", "page_start": 8, "page_end": 14, "keep": true}
+  ],
+  "back_matter": [
+    {"type": "afterword", "label": "后记：漫漫十年为“一谏”", "page_start": 364, "page_end": 370}
+  ],
+  "toc_entries": [
+    {"text": "序篇 追逐梦想", "level": 1, "page": 1},
+    {"text": "大难临头", "level": 1, "page": 79},
+    {"text": "大河有水小河干——许世友密送军粮救乡亲", "level": 2, "page": 81},
+    {"text": "“命根”与“心泉”——“饿死不杀牛”震荡大别山", "level": 2, "page": 92},
+    {"text": "“百里大堰”藏玄机——杨守绩巧立名目救饥民", "level": 2, "page": 103},
+    {"text": "“劈山”之愿——灾区开展“三反”活动", "level": 2, "page": 116},
+    {"text": "宜将冰泪化春水——地委默许“粮种换人种”", "level": 2, "page": 126},
+    {"text": "纤夫之责——国库“借粮”放粥", "level": 2, "page": 144},
+    {"text": "忠孝吟——行署专员为民丢官", "level": 2, "page": 155},
+    {"text": "“涌泉”不薄滴水缘——粮站站长“盗粮”救官", "level": 2, "page": 165},
+    {"text": "中篇 地狱门前", "level": 1, "page": 175},
+    {"text": "阎罗殿前有勇者——庄稼汉唐丰山的故事", "level": 2, "page": 177},
+    {"text": "生命尊严覆盖“贞节牌坊”——寡妇凤嫂的故事", "level": 2, "page": 188},
+    {"text": "生死抉择一笑间——刘氏家族的故事", "level": 2, "page": 197},
+    {"text": "“园丁”与“花朵”——县中校长的故事", "level": 2, "page": 206},
+    {"text": "“百灵”放声向天歌——欢乐的婚姻故事", "level": 2, "page": 213},
+    {"text": "“大义”不孤独——老猎人的故事", "level": 2, "page": 223},
+    {"text": "下篇 希望不灭", "level": 1, "page": 231},
+    {"text": "小卒过河不回头——“张三铁匠”进京告状", "level": 2, "page": 233},
+    {"text": "不惧险阻“炮翻山”——杨守绩急电北京“揭盖子”", "level": 2, "page": 248},
+    {"text": "诤言不抑是忠诚——王国华发起鸡公山“会议政变”", "level": 2, "page": 262},
+    {"text": "毛泽东勃然大怒——信阳事件定性“反革命复辟”", "level": 2, "page": 275},
+    {"text": "昏黄油灯照幽夜——杨守绩子女的幸运", "level": 2, "page": 283},
+    {"text": "高墙围不住的声音——“特训班”响起“为人民服务”", "level": 2, "page": 295},
+    {"text": "“一个不杀，大部不抓”——毛泽东的批示保护了大批干部", "level": 2, "page": 305},
+    {"text": "心有愧意不遮掩——蔡中田奔波“谢罪”", "level": 2, "page": 315},
+    {"text": "“眼睛向下”心无憾——李丙炎“死抱萝卜”不放手", "level": 2, "page": 328},
+    {"text": "尾声：心中的圣殿", "level": 1, "page": 338},
+    {"text": "后记：漫漫十年为“一谏”", "level": 1, "page": 347}
+  ]
+}

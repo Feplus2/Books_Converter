@@ -1,0 +1,304 @@
+# BCA 工具台 v0（坐在 BCA 椅子上，列我真正想伸手就有的东西）
+
+> 2026-10-30 用户提出的开发方法：**不先从外部设计 BCA 架构，而是 Lead 亲自坐到 BCA 的位置上，
+> 手搓一批自己想用、用着顺手的工具，边用边写工作流；站起来时 BCA 就成了。**
+> "就像家的装修不是设计师设计出来的，而是屋主生活出来的。"
+> 本页是第一次"坐进去"的产物：工具清单 + 设计原则 + 修复 playbook + 推进方式。
+> 状态：**草案，供讨论**；工具名/接口都还能改。方向文档见 `docs/BCA-方向-2026-10-30.md`。
+
+## 0. 方法（怎么"住"出来）
+
+> **用户 2026-10-30 的原话（这是整套工具台的指导思想）：**
+> "当你遇到想伸手拿工具却发现手边没有工具的时候，这个工具就是缺口。"
+> "不要试图从外部教会一个 Agent 如何使用这套工具，应该让 Agent 自己去探索应该拥有什么工具，
+> 因为使用这套工具的，是 Agent 本人。"
+> "就像家的装修不是设计师设计出来的，而是屋主【生活】出来的。"
+
+1. **拿一本真书、一个真失败，从头修到尾**（不是设计文档推演）。
+2. 修的过程中**每想伸手要什么，就记一条"工具愿望"**；够用一次的先用临时脚本（ad-hoc），
+   **同一动作用到第二次，就把它固化成工具**（带测试）。
+3. 工具定稿标准：**BCA 不需要再写 Python**，调用即用；输入输出稳定 JSON；只干一件事；可组合。
+4. 修完把"我这次怎么修的"写成 **playbook（工作流）**，交给 skills。
+5. 反复几轮 → 工具台与工作流自然收敛，BCA 的架构就是这些工具 + 工作流的并集。
+
+## 1. 工具设计原则
+
+- **便宜路径优先**：能查 PDF 文字层/Stage1 原始 OCR，就绝不调 VLM 重读页面。
+- **一个工具只做一件事**，名字是动词，参数显式，输出结构化；**工具总数控制在 ~30 以内**（LLM 记得住）。
+- **每个工具都返回证据定位**：page / block_id / 文件 / snippet，方便 BCA 追。
+- **输出对 LLM 友好**：小、分页、摘要优先；绝不让它一次吐 50 万 token（现有 popo_blocks.json 就是反面教材）。
+- **改之前先预演**：所有 mutation 工具支持 `dry_run=true` 返回 diff；真改自动备份、可回滚。
+- **只读工具不改盘**；写工具一律经过"白名单 + 备份 + 审计日志"。
+- **失败方向 = 不动作**：拿不准就返回 `ok=false, needs_human=true`，不猜。
+
+## 2. 工具清单 v0（按"我能伸手够到的层"分组）
+
+### A. 真值层：读 PDF（唯一真值来源）
+
+| 工具 | 一句话 | 输入 | 输出 | 成本 |
+|---|---|---|---|---|
+| `pdf_text_page` | 取 PDF 某页**文字层**（有则免费真值） | page 列表 | 文本+是否有文字层 | 极低 |
+| `pdf_text_search` | 在 PDF 文字层里全文搜索 | query | 命中页+上下文 | 极低 |
+| `render_page` | 把某页渲染成图（可指定 dpi/缩放） | page, dpi | 图片路径/尺寸 | 低 |
+| `crop_region` | 裁剪页内区域并放大（看表格/页眉/小字） | page, bbox, zoom | 图片路径 | 低 |
+| `stitch_pages` | **多页拼成一张图**（2×1 / 2×2 / 4×1 / 自定义行列，带页码标签与边距） | pages, layout, width | 图片路径 | 低 |
+| `contact_sheet` | **缩略图墙**：N 页一张图，用来一眼扫"哪页碎了/空白/旋转/重复" | page range, cols | 图片路径 | 低 |
+| `page_info` | 页尺寸/是否扫描件/是否有文字层/双栏风险 | page | JSON | 极低 |
+
+> 用户点名的"多页拼图"就是 `stitch_pages`：读目录页一次拼 2–4 页、读章首页一次拼 4 页，
+> VLM 调用次数直接降一个量级；`contact_sheet` 则是"扫一眼 50 页找异常"的廉价侦察兵。
+
+### B. Stage1 原始产物层（引擎的原始 OCR，没被规则动过）
+
+| 工具 | 一句话 |
+|---|---|
+| `stage1_list` | 列某页/某范围的原始块（type、bbox、text、来源引擎） |
+| `stage1_get` | 按 block id 取原始块全文 |
+| `stage1_search` | 在 Stage1 全文（content_list + md）里搜索（"目录页在不在""这句话在哪页"） |
+| `stage1_md` | 取 Stage1 的 markdown 原文（按页/按行范围） |
+| `stage1_sources` | 列出该书有哪些 Stage1 源（paddleocr / mineru / vlm / unlimited_ocr）及页数覆盖 |
+
+> 用户的关键洞察：**Stage1 是"没被规则弄坏"的原始层**。某页碎了/重复了，先来这里找原句；
+> 目录丢了，先 `stage1_search` 找目录页，找到就不用重读 PDF。
+
+### C. Stage2 结构层（规则管线的块表/结构）
+
+| 工具 | 一句话 |
+|---|---|
+| `popo_list` | 列某页/范围的块（type/level/page/content 截断） |
+| `popo_get` | 取块全文（含来源 id 便于回溯 Stage1） |
+| `popo_search` | 在块表全文搜索 |
+| `popo_diff_stage1` | **同页对照**：Stage1 原始块 vs Stage2 块，指出"哪一步动了它/弄丢了" |
+| `popo_rebuild` | 受控改块：合并/拆分/改类型/改层级/移页/删（带 dry-run + 备份；删除永远不许删内容，只能合并/移动） |
+| `reassemble_paragraphs` | 给一组 Stage1 原始块 → **语义重拼**成正确段落（比如某页被拆碎/重复） |
+| `structure_get` / `structure_set` | 读/改结构树（front/back matter、章树、toc_entries） |
+| `page_offset_calc` | 用页脚印刷页码/书眉算出"印刷页 → 扫描页"偏移，并给一致性报告 |
+| `rerun_stage` | 复用 Stage1 缓存，**按页范围**重跑 Stage2/Stage3 的指定子步骤（见下） |
+
+> "同一个 stage 里继续打碎"：Stage2 可拆成 `title_first_vote` / `anchor_build` / `level_calibrate` /
+> `dedup` / `paragraph_merge` 等小工具，每个都先给 dry-run 的"改动预览"，BCA 看懂了再真改。
+
+### D. Stage3 渲染层（结构 → 成品）
+
+| 工具 | 一句话 |
+|---|---|
+| `units_list` | 列出章节单元（标题/页范围/锚点） |
+| `render_epub` | 用当前结构/块表重新渲染 EPUB（可只渲染改动过的章节） |
+| `patch_xhtml` | 直接在成品 XHTML 上做受控替换（删残留标记、修错字），带 diff |
+| `validate_epub` | 结构合法性（nav/链接/zip/悬空锚点） |
+| `nav_dump` | 把 nav 树 dump 成缩进文本（人/LLM 都能读） |
+| `footnote_pairs` | 检查脚注 marker ↔ 注文配对、悬空链接 |
+| `residue_scan` | 扫残留标记（$^{}$、LaTeX、HTML、转义 $） |
+
+### E. 诊断/验收层（判卷器就是这里的工具）
+
+| 工具 | 一句话 |
+|---|---|
+| `diagnose` | **判卷器**：毫秒级输出 findings（分类/位置/证据/建议动作；带 `source_text_policy` 参数，默认 `conservative`） |
+| `diagnose_global` | 全局健康摘要：页覆盖、目录条目数 vs 章数、页码单调、降级标志、低密度页 → "草稿可不可修" |
+| `verify` | 改前/改后验收：问题减少、无新增、内容不丢 → ACCEPT/REJECT + 原因 |
+| `invariants` | 硬不变量检查（内容覆盖不降/不悬空/不碰库内文件） |
+
+### F. 会话/安全层
+
+| 工具 | 一句话 |
+|---|---|
+| `backup` / `rollback` / `diff_report` | 每次改动前自动快照；可回滚；给人看的 diff |
+| `budget` | 记录本次已花 API 调用/时间，超预算提醒 BCA 收手 |
+| `report_to_user` | 生成"改了什么 / 剩余风险 / 置信度"的一页人话报告 |
+
+## 3. 修复 playbook（工具怎么串起来）
+
+**Playbook A：某页碎了/重复了**（用户举的例子）
+`popo_diff_stage1(page)` → 若 Stage1 完好：`stage1_list(page)` + `reassemble_paragraphs` →
+`popo_rebuild(dry_run)` → 真改 → `render_epub` → `verify`。
+若 Stage1 本身也碎了：`render_page`/`stitch_pages` + 多模态重读 → `popo_rebuild`。
+
+**Playbook B：目录丢了 / 结构崩了**
+`diagnose` → `stage1_search(目录关键词)`；找到 → `extract_facts` + `structure_set` →
+`render_epub`；没找到 → `stitch_pages(目录页)` 多模态读 → `extract_facts` → 重建结构 → 验收。
+
+**Playbook C：疑似丢内容/漏页**
+`diagnose_global`（页覆盖/密度）→ `pdf_text_page` vs `search_epub` 对照定位 →
+回 Playbook A 或 `rerun_stage`。
+
+**Playbook D：成品残留标记/脚注悬空**
+`residue_scan` + `footnote_pairs` → `patch_xhtml` 或重跑 Stage3 → `validate_epub`。
+
+**Playbook E：整本书结构性崩坏**
+`diagnose_global` 判 C → 只重读骨架（目录页 + 每章首尾页 + 页眉）→ 重建 → 渲染 → 验收。
+
+## 4. 推进方式（下一轮就按这个干）
+
+1. 选一个**真实失败案例**（建议 baci P1：目录页扫漏导致篇标题错位 + 幻影篇题；现成、有已知答案）。
+2. Lead 亲自"坐进 BCA 椅子"修这本题：只用工具/临时脚本，不手改数据；**边修边记工具愿望**。
+3. 修完产出：①本次用到的工具清单（哪些要固化）②playbook 草稿 ③工具的接口草图 + 测试。
+4. 第二轮换一个不同类型的失败（如丢内容/脚注），再收敛工具台。
+5. 工具台稳定后，再谈 Agent 框架（内置 BCA）与 skills 定稿。
+
+## 5. 已存在、可包装的代码资产（不用重写）
+
+- `pipeline.py`（各阶段入口/缓存）、`stage1_*`（原始 OCR 产物）、`stage2_common.py`（结构规则，可拆子步骤）、
+  `stage3_epub.py` / `stage3_export.py`（渲染）、`qc_book.py`（体检）、`vlm_client.py`（多模态）、
+  `raster_snap.py`（页图渲染）、`exam/`（判卷器 v0）。
+- 现状缺口（也正是本工具台要补的）：没有稳定 job/工具接口、诊断不落盘、没有受控修改入口、
+  没有"像人一样翻页看"的批量读图工具。这三件补上，BCA 才有手。
+
+---
+
+## 6. 实测记录：第一场 bca-live-001（baci P1，2026-10-30 凌晨）
+
+> 本节是「住进去再装修」的第一份实测账单：工具台第一次真刀真枪修完一本书的最后一公里。
+> 结论先行：**纯产物修复路径成立（不改规则源码）**；21 个工具、120 个测试；完整修复记录见
+> `_regress/agent-runs/bca-live-001/FIXRECORD.md`，证据与逐步 JSON 在同目录。
+
+### 6.1 现状：21 个工具 / 120 个测试全绿
+
+| 层 | 工具 | 数量 |
+|---|---|---|
+| 真值层 PDF | pdf_text_page、pdf_text_search | 2 |
+| Stage1 原始层 | stage1_list、stage1_search | 2 |
+| Stage2 块层 | popo_list、popo_diff_stage1、popo_update、popo_remove | 4 |
+| 结构层 | structure_get、structure_set | 2 |
+| 跨层阅读 | search_everywhere、page_dossier、extract_facts | 3 |
+| 安全层 | backup、rollback、diff_report | 3 |
+| 渲染/EPUB | render_epub、nav_dump、validate_epub | 3 |
+| 诊断/验收 | diagnose、verify | 2 |
+
+- 契约：`bca/README.md`；注册器：`bca/registry.py`；CLI：`python -m bca list|describe|call`
+  （输出单 JSON，结构化失败 ok=false 但不崩）；会话目录里的 `bca_session.json` 指定真值 PDF。
+- 测试：`tests/test_bca_contract.py` 15 + `tests/test_bca_read_tools.py` 56 +
+  `tests/test_bca_mutate_tools.py` 42 + `tests/test_bca_diagnose.py` 7 = **120 tests 全绿**；
+  另有真实 baci 只读集成用例（改前证据指向冻结副本，改后只断言「不回退」）。
+- 工具目录快照：`_regress/agent-runs/bca-live-001/evidence/tool_catalog.md`。
+
+### 6.2 修复 playbook B 的实测流程（22 步，总耗时 3.01s，零 API）
+
+实际走的链路（与 v0 §3 Playbook B 的偏差见下）：
+
+1. `diagnose`（改前体检 + 全局摘要）→ 确认只有 P3a 残留，无其他红牌；
+2. `pdf_text_search('第二部分')` → p251/p252/p254 命中，看清 p251 是标题页、p252/254 是页眉；
+3. `page_dossier(251)` / `page_dossier(254)` → 一页全景：PDF/Stage1/Stage2/toc_entries 对齐（**本次最高频工具**）；
+4. `extract_facts([251,252,254])` → 罗列书内事实候选；
+5. `popo_diff_stage1([251,254])` → 直接指出 p254 `header→title`（幻影篇题来源）、p251 副题 `text→title`；
+6. `popo_list(ids=[1490,1491,1499])` + `structure_get(['toc_entries'])` → 锁定要动的块与截断条目；
+7. `backup(label='before-p1-fix')` → 快照；
+8. `popo_update` dry_run → apply（p251 id=1490：type=title, level=1, title_level=1）；
+9. `popo_remove` dry_run → apply（p254 id=1499：归档后移除）；
+10. `structure_set` dry_run → apply（toc_entries[41] 补全全题 + page=251，文本原样取自 PDF）；
+11. `diff_report` → 6 条可读变更；
+12. `render_epub` dry_run → apply（1.92s，旧 EPUB/封面归档，新 EPUB 4066757B）；
+13. `nav_dump` + `validate_epub` → nav 54 节点、第二部分 → part_007、0 broken；
+14. `diagnose`（改后）+ `backup(label='after-p1-fix')`；
+15. 外部：exam.run_all + exam.compare + `verify` 工具 → IMPROVED / accepted=true。
+
+**与 v0 Playbook B 的偏差**：v0 假设先 `stage1_search` 找目录页再 `extract_facts`；
+实际本靶子的关键证据在 PDF 文字层（p251 标题页）与块层类型对照，`stage1_search` 不是必需。
+下次遇到「目录页被扫漏」应先 `search_everywhere` 三源交叉，而不是死按 v0 顺序。
+
+### 6.3 设计纪律的实测验证
+
+- **dry_run → apply 分离**：每个写工具都先预演 diff 再真写，本次 22 步里 6 次预演；
+- **写前自动快照**：`before-p1-fix` 快照含两文件 sha256；改后可 `rollback` 精确恢复
+  （已在临时拷贝演练，两文件 sha256 恢复原值，见 `evidence/rollback_demo.json`）；
+- **移除必须归档**：p254 幻影块完整记录在 `archive/removed_blocks_*.jsonl`（含 reason/evidence），不删内容；
+- **diff 按 id 对齐**：真实规模 2141 块下，修复 diff 从「300 条下标位移噪声」变成 **6 条可读变更**；
+- **失败方向 = 不动作**：validate_epub 遇坏 zip 返回 valid=false 不抛异常；rollback 遇坏快照拒绝动作；
+- **审计**：所有写工具写 `bca_actions.jsonl`；本次 22 步另有 `bca_run/calls.jsonl`。
+- **验收口径教训（独立复核发现）**：改后 h1 文本可能与被移除的幻影串逐字相同，**不能只看文本 diff**，
+  必须看块层 id/type、title 页分布、nav 页面归属三路交叉；独立验收结论 ACCEPT（20/20 断言，0 回归）。
+
+### 6.4 新出现的「工具愿望」（按本场实际伸手次数排序，下一批优先）
+
+1. **`epub_locate(page|block_id)`**：给 popo 块/扫描页 → 找出它落在哪个 EPUB xhtml、哪个锚点、nav 哪个节点。
+   本场为了证明「nav 目标 = p251」手工解包 + 反查，出现 2 次（验收 + 独立复核）。
+2. **`compare_epub_text(before, after)`**：全书纯文本 5-gram 对照，回答「修完有没有丢内容」。
+   本场用临时脚本 `evidence_epub.py` 写了两次（ad-hoc 与正式），应固化成诊断/验收工具。
+3. **`popo_diff_stage1(include_level=true)`**：p251 id=1490 是「同类型 text，但 level=-1 掉级」，
+   现有 type_changes 抓不到，只能靠 `page_dossier` 手工看 level。
+4. **`render_epub` 配套刷新 md/tex**：本场只重渲染 EPUB，md/tex 仍是改前版本；产品交付必须三格式一致。
+5. **`page_offset_calc` / `render_page` / `stitch_pages`**：本靶子用文字层即可确证，未用到；复杂案例需要。
+6. **`source_text_policy` 真正生效**：`diagnose` 已留参数（默认 conservative），首场只记录设置。
+
+### 6.5 对 v0 工具清单的修正记录
+
+- 落地 21 个（比 v0 设想的 10–14 多）：多出来的主要是安全/验收底座（backup/rollback/diff_report/diagnose/verify）
+  和渲染校验（nav_dump/validate_epub）——实测证明这些是「敢动手」的前提，不是可选项。
+- 合并：`popo_get/popo_search` → `popo_list` 的过滤参数；`stage1_get/md/sources` → `stage1_list/stage1_search`
+  的返回字段；`contact_sheet/crop_region/page_info/budget/report_to_user/invariants/rerun_stage/`
+  `patch_xhtml/footnote_pairs/residue_scan` 暂未做（backlog，等第二次伸手）。
+- 教训：**BCA 最常用的不是「万能工具」，而是「一页全景」和「跨层搜索」**；先把这两个做顺，效率最高。
+
+### 6.6 第二场建议
+
+1. 用同一套工具修 P2（baci「引言」被吞）或 P4（born 转义美元）——它们分别落在块层和 Stage1→Stage2 入口，
+   可以检验工具台对不同失败形态的泛化；
+2. 补 6.4 的 1/2/3/4 号工具（都是本场伸手两次以上的）；
+3. 工具台稳了再谈 Agent 框架/循环、GUI 接入、MCP 封装（按方向文档 §6 优先级）。
+
+---
+
+## 7. 实测记录：第二场 bca-live-002（多失败形态 + 工具台 v0.2 + 循环原型）
+
+> 第二场把第一场的「一次性修复」升级成「可重复的循环」：baci P2 + born P4 两本真实书、
+> 两种不同失败形态，全部由 `bca_agent` 半自动循环执行（preview→apply）。
+> 完整记录：`_regress/agent-runs/bca-live-002/{FIXRECORD_round2.md,ESCALATIONS.md}`。
+
+### 7.1 工具台 v0.2：26 个工具 / 181 个测试
+
+新增 5 个工具 + 1 个参数：
+
+| 工具 | 层 | 用途 |
+|---|---|---|
+| `epub_locate` | 只读 | 块/页/关键词 → EPUB 文件与 nav 定位；**缺失块检测**（P5/P3a 取证） |
+| `compare_epub_text` | 只读 | 改前/改后 EPUB 文本对照（段落多重集 + 5-gram + boundary 归因；内容不丢） |
+| `popo_insert` | 写 | 从 Stage1 **原样插回**被规则丢掉的块（P2 的关键工具） |
+| `popo_unescape` | 写 | MinerU markdown 转义工件的保守机械反转义（P4） |
+| `refresh_exports` | 写 | 结构/块表改动后重导出 md/tex（旧目录归档，可回滚） |
+| `popo_diff_stage1(include_level)` | 只读参数 | 同页对照增加层级变化（P1 掉级可见） |
+
+测试：contract 15 / diagnose 7 / read 60 / epub 26 / mutate 48 / export 17 / agent 8 = **181 全绿**。
+
+### 7.2 半自动 BCA 循环原型（`bca_agent/`）
+
+- **定位**：规则策略库 + 执行器，不是自主 Agent；但把「诊断→取证→预演→备份→修→渲染→刷新→
+  内容不丢→改后体检→验收」整条闭环和预算/停止/升级/回滚/审计做成了真实可跑的骨架。
+- 策略库：`text_title_promote`（P1）、`insert_missing_stage1_title`（P2）、`md_unescape`（P4）、
+  `missing_in_epub`（P5，只升级）。
+- 真实表现：P2/P4 均 preview→apply 跑通；P5 case 返回 escalate 无修改；重复执行返回 no_op（幂等）。
+- **自动回滚真的会触发**：P2 第一次 apply 时，改后体检出现「新增嫌疑」（实为判卷器 file 假阳性），
+  循环自动 rollback 到写前快照——证明不变量不是摆设。
+- 边界：规则覆盖四种形态；没有自然语言理解/自主规划；下一场才考虑接模型循环或 GUI 固定入口。
+
+### 7.3 第二场修复结果（两本真实书）
+
+| 书 | 失败形态 | 修复 | 验收 |
+|---|---|---|---|
+| baci | P2：p253『引言』header 被 convert 首现去重吞掉 | `popo_insert` 从 Stage1 idx=1907 原样插回（title L2）+ 重渲染 + 刷新 md/tex | toc 70/1 → **71/71**；043 保持 pass；内容不丢 |
+| born | P4：MinerU 转义 `\$`/`\_` 工件 | `popo_unescape` 2 处机械反转义 + 重渲染 + 刷新 md/tex | toc 24/24；escaped_dollar 清零；EPUB/md 无工件 |
+
+### 7.4 教训：判卷器也会误报（第二例）
+
+- `exam.compare` 的嫌疑身份含 `file`；P2 插入章级标题导致 EPUB 章节文件重编号
+  （chapter_009→chapter_010），同一处 P3a 残留被误判成「新增 1 + 消除 1」→ REGRESSION；
+- 用 `semantic_compare.py`（身份=check/kind/snippet40，file 不参与）复算 → 无真实新增，IMPROVED；
+- 这再次印证方向文档：**判卷器是工具不是真理**；BCA 必须能解释/覆盖判卷器误报，且 exam 修改要单独一轮。
+- 独立验收结论：**ACCEPT**（15/15 required 断言 PASS；baci 71/71、born 24/24；判卷器 file 假阳性按“raw 假阳性 + 语义无新增”记录；
+  封面 bug 由独立验收抓出并修复复验）。报告：`_regress/agent-runs/bca-live-002/verify/ROUND2_VERDICT.md`。
+- 建议（下一轮 exam 小改）：compare 增加 `ignore_file` 或内容身份 + 「分章重编号不产生假新增」回归用例。
+
+### 7.5 第二场暴露的新工具愿望（backlog）
+
+1. `patch_epub_display`（显示层受控修补）：P3a 类 `<title>`/nav 残留如果想在产物层修，需要一个
+   “只改显示层、不动正文/锚点”的工具（但要先界定允许范围，否则容易变成生成式改写）；
+2. `epub_locate` 增强：匹配前归一化脚注上标标记（`$^{①}$`/`<sup>`/noteref），减少 P5 类误报；
+3. `renumber_epub` / 章节文件编号稳定化：避免「内容没变、文件名变」导致下游/判卷器误判；
+4. `inspect_footnotes`：脚注 marker ↔ 注文 ↔ EPUB 渲染三处配对核查（P5 的常规化检测）；
+5. `refresh_exports` 之后做一次「EPUB vs md/tex 内容一致性」自动对比（本场靠人读 + 独立复核）。
+
+### 7.6 第三场建议
+
+1. **先拍板升级项**：P5/P3a 源码补丁、exam compare 小改（都需要用户批准）；
+2. 若继续产品线：接通用 Agent 循环（模型读 tool 目录 + journal + 状态自己规划），
+   或先做 GUI「AI 检修」固定策略入口 + 打包；
+3. 再选第三本书（defend/saint/minfa）验证跨书泛化，但不建议在本轮同时铺开。

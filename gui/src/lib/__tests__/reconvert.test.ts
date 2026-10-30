@@ -93,6 +93,22 @@ describe("buildReconvertOptions 再次转换选项重组装", () => {
     expect(options.formats).toEqual(["epub", "tex"]);
   });
 
+  it("Unlimited OCR 记录：engine → ruleEngine unlimited_ocr（不落回 mineru）", () => {
+    const s = defaultSettings();
+    const { options } = buildReconvertOptions(
+      {
+        engine: "unlimited_ocr",
+        ocr: true,
+        translate: null,
+        formats: ["epub"],
+        registryDir: REG_DIR,
+      },
+      s,
+    );
+    expect(options.mode).toBe("rule");
+    expect(options.ruleEngine).toBe("unlimited_ocr");
+  });
+
   it("formats 全非法 → 兜底 epub；未知 engine → mineru", () => {
     const s = defaultSettings();
     const { options } = buildReconvertOptions(

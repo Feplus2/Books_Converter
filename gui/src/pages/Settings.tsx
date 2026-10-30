@@ -146,6 +146,32 @@ function ParseSection() {
           </Row>
         )}
       </Group>
+      <Group title={`${S.settings.secParse} · Unlimited OCR`}>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="text-xs" style={{ color: "var(--ink2)" }}>
+            {S.settings.unlimitedOcrDesc}
+          </div>
+          <SignupLink url="https://console.bce.baidu.com/ai/#/ai/ocr/overview/index" />
+        </div>
+        <Row label={S.settings.unlimitedOcrAk}>
+          <input
+            className="input mono"
+            type="password"
+            placeholder="AK"
+            value={settings.ocr.unlimitedOcrAk}
+            onChange={(e) => setOcr({ unlimitedOcrAk: e.target.value })}
+          />
+        </Row>
+        <Row label={S.settings.unlimitedOcrSk}>
+          <input
+            className="input mono"
+            type="password"
+            placeholder="SK"
+            value={settings.ocr.unlimitedOcrSk}
+            onChange={(e) => setOcr({ unlimitedOcrSk: e.target.value })}
+          />
+        </Row>
+      </Group>
     </>
   );
 }

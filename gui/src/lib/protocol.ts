@@ -3,7 +3,7 @@ export type PipelineEvent =
   | {
       type: "start";
       title: string;
-      engine: string; // 真实引擎 id（mineru/paddleocr/vlm）
+      engine: string; // 真实引擎 id（mineru/paddleocr/unlimited_ocr/vlm）
       translate: boolean;
       /** 按预估耗时加权的阶段边界（累计百分比），进度条刻度点用；旧 sidecar 无此字段 */
       stage_bounds?: number[];

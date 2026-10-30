@@ -23,6 +23,7 @@
    .venv/Scripts/python.exe tests/test_stage3_export.py      # md/tex 导出
    .venv/Scripts/python.exe tests/test_stage3_footnote.py    # 脚注锚定
    .venv/Scripts/python.exe tests/test_stage1_vlm.py         # VLM 引擎
+   .venv/Scripts/python.exe tests/test_stage1_unlimited_ocr.py  # Unlimited-OCR 云 API
    .venv/Scripts/python.exe tests/test_raster_snap.py        # 光栅重裁
    ```
    新修规则必须带新测试用例进 `tests/`。

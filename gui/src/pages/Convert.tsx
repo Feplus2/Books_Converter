@@ -115,6 +115,9 @@ export function ConvertPage() {
   const allModels = activatedModels(settings, false);
   const mineruOk = !!settings.ocr.mineruToken.trim();
   const paddleOk = !!settings.ocr.paddleocrToken.trim();
+  // Unlimited OCR 云 API：AK 与 SK 缺一不可（与 precheck 同口径）
+  const unlimitedOcrOk =
+    !!settings.ocr.unlimitedOcrAk.trim() && !!settings.ocr.unlimitedOcrSk.trim();
 
   const hasQueued = tasks.some((t) => t.status === "queued");
   const hasFinished = tasks.some((t) => t.status !== "queued" && t.status !== "running");
@@ -208,7 +211,7 @@ export function ConvertPage() {
                 <Select
                   width={264}
                   value={opts.ruleEngine}
-                  onChange={(v) => setOpts({ ruleEngine: v as "mineru" | "paddleocr" })}
+                  onChange={(v) => setOpts({ ruleEngine: v as ConvertOptions["ruleEngine"] })}
                   options={[
                     {
                       value: "mineru",
@@ -222,10 +225,17 @@ export function ConvertPage() {
                       disabled: !paddleOk,
                       disabledReason: S.convert.tokenMissing,
                     },
+                    {
+                      value: "unlimited_ocr",
+                      label: `${S.convert.parseModelUnlimitedOcr}（${S.convert.parseModelUnlimitedOcrDesc}）`,
+                      disabled: !unlimitedOcrOk,
+                      disabledReason: S.convert.tokenMissing,
+                    },
                   ]}
                 />
                 {((opts.ruleEngine === "mineru" && !mineruOk) ||
-                  (opts.ruleEngine === "paddleocr" && !paddleOk)) && (
+                  (opts.ruleEngine === "paddleocr" && !paddleOk) ||
+                  (opts.ruleEngine === "unlimited_ocr" && !unlimitedOcrOk)) && (
                   <MissingHint onGo={goParse} />
                 )}
               </div>

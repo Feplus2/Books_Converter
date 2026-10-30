@@ -1,0 +1,19 @@
+{
+  "metadata": {
+    "title": "圣殿：1959—1961：信阳大饥荒沉思录",
+    "authors": ["张向持"],
+    "translator": null,
+    "publisher": "线装书局",
+    "language": "zh"
+  },
+  "front_matter": [
+    {"type": "cover", "label": "封面", "page_start": 1, "page_end": 1, "keep": false},
+    {"type": "copyright", "label": "版权页", "page_start": 2, "page_end": 3, "keep": true},
+    {"type": "toc", "label": "目录", "page_start": 4, "page_end": 7, "keep": false},
+    {"type": "preface", "label": "前言", "page_start": 8, "page_end": 15, "keep": true}
+  ],
+  "back_matter": [
+    {"type": "afterword", "label": "后记：漫漫十年为“一谏”", "page_start": 364, "page_end": 370}
+  ],
+  "toc_entries": []
+}

@@ -1,0 +1,357 @@
+"""BCA Loop v0：规则策略执行器（半自动闭环）。
+
+不是自主 Agent：策略来自 bca_agent/strategies.py 的规则库；执行器负责
+诊断 -> 取证 -> dry_run 预演 -> 写前快照 -> 应用 -> 重渲染 -> 刷新导出
+-> 内容不丢不变量 -> 改后体检 -> 验收，并带预算/停止/升级/回滚与审计。
+
+人工在 preview 阶段确认后再 apply=True 执行。
+
+用法：
+    from bca.context import BcaContext
+    from bca_agent import run_case
+    ctx = BcaContext(workdir, run_dir=...)
+    case = {"case_id": "baci-p2", "kind": "insert_missing_stage1_title",
+            "params": {"stage1_idx": 1907, "before_id": 1493, "page": 253},
+            "render": True, "refresh_exports": True}
+    preview = run_case(ctx, case, apply=False)
+    applied = run_case(ctx, case, apply=True)
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+
+from bca.context import BcaError
+from bca.registry import TOOLS, call_tool
+
+from .journal import Journal
+from .strategies import get_strategy
+
+DEFAULT_BUDGET = {"max_tool_calls": 40, "max_seconds": 900.0, "max_api_calls": 0}
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+class Budget:
+    def __init__(self, max_tool_calls=40, max_seconds=900.0, max_api_calls=0):
+        self.max_tool_calls = int(max_tool_calls)
+        self.max_seconds = float(max_seconds)
+        self.max_api_calls = int(max_api_calls)
+        self.started = time.time()
+        self.tool_calls = 0
+        self.api_calls = 0
+
+    def tick(self):
+        self.tool_calls += 1
+        if self.tool_calls > self.max_tool_calls:
+            raise BudgetExceeded("工具调用超预算：> {}".format(self.max_tool_calls))
+        elapsed = time.time() - self.started
+        if elapsed > self.max_seconds:
+            raise BudgetExceeded(
+                "耗时超预算：{:.1f}s > {:.0f}s".format(elapsed, self.max_seconds))
+
+    def snapshot(self):
+        return {
+            "tool_calls": self.tool_calls,
+            "max_tool_calls": self.max_tool_calls,
+            "elapsed_s": round(time.time() - self.started, 3),
+            "max_seconds": self.max_seconds,
+            "api_calls": self.api_calls,
+        }
+
+
+def _finding_key(finding):
+    # 注意：ids/check/snippet 才是嫌疑身份；file 是渲染产物名，重渲染分章可能变，
+    # 不能因为章节文件重编号就把同一处残留当成"新增嫌疑"（第二场 P2 实测教训）。
+    return (
+        finding.get("check"),
+        finding.get("kind"),
+        finding.get("page"),
+        finding.get("block_id"),
+        (finding.get("snippet") or "")[:40],
+    )
+
+
+def _new_findings(before, after):
+    before = [f for f in (before.get("findings") or []) if isinstance(f, dict)]
+    after = [f for f in (after.get("findings") or []) if isinstance(f, dict)]
+    remaining = Counter(_finding_key(f) for f in before)
+    new = []
+    for finding in after:
+        key = _finding_key(finding)
+        if remaining.get(key, 0) > 0:
+            remaining[key] -= 1
+        else:
+            new.append(finding)
+    return new
+
+
+def _is_write(tool):
+    spec = TOOLS.get(tool)
+    return bool(spec and "write" in spec.tags)
+
+
+def _call(ctx, journal, budget, tool, params, note=""):
+    budget.tick()
+    result = call_tool(tool, params, ctx)
+    journal.write("tool_call", tool=tool, params=params,
+                  ok=bool(result.get("ok")), error=result.get("error"), note=note)
+    return result
+
+
+def _finish(journal, result):
+    out = {
+        "case_id": result.get("case_id"),
+        "kind": result.get("kind"),
+        "status": result.get("status"),
+        "journal": str(journal.path),
+        "result": result,
+    }
+    out_path = journal.dir / (str(result.get("case_id")) + ".result.json")
+    try:
+        out_path.write_text(
+            json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    journal.write("case_end", status=result.get("status"))
+    return out
+
+
+def _escalate(ctx, journal, result, reason, **extra):
+    result.update(status="escalate", needs_human=True, reason=reason)
+    result.update(extra)
+    journal.write("escalate", reason=reason)
+    return _finish(journal, result)
+
+
+def _rollback(ctx, journal, budget, snapshot, reason):
+    if not snapshot:
+        journal.write("rollback_skipped", reason=reason)
+        return None
+    try:
+        budget.tick()
+        result = call_tool("rollback", {"snapshot": snapshot, "dry_run": False}, ctx)
+        journal.write("rollback", snapshot=snapshot, reason=reason,
+                      ok=bool(result.get("ok")), error=result.get("error"))
+        return result
+    except BudgetExceeded:
+        journal.write("rollback_budget_exceeded", snapshot=snapshot, reason=reason)
+        return None
+
+
+def run_case(ctx, case, apply=False):
+    """跑一个 BCA 循环 case（preview 或 apply）。返回 JSON-able dict。"""
+    case_id = str(case.get("case_id") or case.get("kind") or "case")
+    kind = case.get("kind")
+    journal = Journal(ctx.run_dir, case_id)
+    budget = Budget(**(case.get("budget") or {}))
+    journal.write("case_start", case=case, apply=apply, workdir=str(ctx.workdir))
+    result = {
+        "case_id": case_id,
+        "kind": kind,
+        "status": "unknown",
+        "apply": bool(apply),
+        "mutations": [],
+        "rollback": None,
+    }
+
+    try:
+        strategy = get_strategy(kind)
+        if strategy is None:
+            return _escalate(ctx, journal, result,
+                             "没有匹配的策略：{}".format(kind))
+        result["strategy"] = {"kind": strategy.kind,
+                              "description": strategy.description}
+
+        pre = _call(ctx, journal, budget, "diagnose",
+                    {"source_text_policy": case.get("source_text_policy",
+                                                   "conservative")},
+                    note="改前体检")
+        if not pre.get("ok"):
+            return _escalate(ctx, journal, result,
+                             "改前体检失败：{}".format(pre.get("error")))
+        result["pre_diagnose"] = {"counts": pre.get("counts"),
+                                  "total": pre.get("total")}
+
+        detection = strategy.detect(ctx, case, pre)
+        journal.write("detect", result=detection)
+        status = detection.get("status")
+        if status == "escalate":
+            extra = {k: v for k, v in detection.items()
+                     if k not in ("status", "reason", "evidence")}
+            return _escalate(ctx, journal, result,
+                             detection.get("reason", "策略判定需要升级"),
+                             detection=detection, **extra)
+        if status == "noop":
+            result.update(status="no_op", reason=detection.get("reason"))
+            result["budget"] = budget.snapshot()
+            return _finish(journal, result)
+        if status != "ready":
+            return _escalate(ctx, journal, result,
+                             "策略 detect 返回未知状态：{}".format(status))
+
+        plan = strategy.plan(ctx, case, detection)
+        if not plan:
+            return _escalate(ctx, journal, result, "策略没有规划出任何工具调用")
+        result["plan"] = plan
+
+        previews = []
+        for item in plan:
+            tool = item["tool"]
+            if tool not in TOOLS:
+                return _escalate(ctx, journal, result,
+                                 "规划调用未注册工具：{}".format(tool))
+            params = dict(item.get("params") or {})
+            if _is_write(tool):
+                params["dry_run"] = True
+            preview = _call(ctx, journal, budget, tool, params, note="dry_run 预演")
+            previews.append({"tool": tool, "params": params,
+                             "ok": bool(preview.get("ok")),
+                             "error": preview.get("error")})
+            if not preview.get("ok"):
+                return _escalate(
+                    ctx, journal, result,
+                    "预演失败：{}：{}".format(tool, preview.get("error")),
+                    previews=previews)
+        result["previews"] = previews
+
+        if not apply:
+            result.update(status="preview_ready", needs_human=False,
+                          reason="预演通过；确认后以 apply=True 执行")
+            result["budget"] = budget.snapshot()
+            return _finish(journal, result)
+
+        backup = _call(ctx, journal, budget, "backup",
+                       {"label": "agent-{}-before".format(case_id)},
+                       note="BCA loop 写前快照")
+        if not backup.get("ok"):
+            return _escalate(ctx, journal, result,
+                             "写前备份失败：{}".format(backup.get("error")))
+        snapshot = backup.get("snapshot")
+        result["backup"] = snapshot
+
+        for item in plan:
+            tool = item["tool"]
+            params = dict(item.get("params") or {})
+            if _is_write(tool):
+                params["dry_run"] = False
+            applied = _call(ctx, journal, budget, tool, params, note="apply")
+            if not applied.get("ok"):
+                rollback = _rollback(ctx, journal, budget, snapshot,
+                                     "应用失败：{}".format(tool))
+                result["rollback"] = rollback
+                return _escalate(
+                    ctx, journal, result,
+                    "应用失败并已回滚：{}：{}".format(tool, applied.get("error")))
+            result["mutations"].append({"tool": tool, "params": params, "ok": True})
+
+        if snapshot:
+            diff = _call(ctx, journal, budget, "diff_report",
+                         {"snapshot": snapshot}, note="改动 diff")
+            if diff.get("ok"):
+                result["diff"] = {"count": diff.get("count"),
+                                  "truncated": diff.get("truncated"),
+                                  "changes": diff.get("changes")}
+
+        if case.get("render", True) and "render_epub" in TOOLS:
+            rendered = _call(ctx, journal, budget, "render_epub",
+                             {"dry_run": False}, note="重渲染 EPUB")
+            if not rendered.get("ok"):
+                rollback = _rollback(ctx, journal, budget, snapshot, "render 失败")
+                result["rollback"] = rollback
+                return _escalate(
+                    ctx, journal, result,
+                    "重渲染失败并已回滚：{}".format(rendered.get("error")))
+            result["render"] = {"epub_path": rendered.get("epub_path"),
+                                "bytes": rendered.get("bytes")}
+
+        if case.get("refresh_exports") and "refresh_exports" in TOOLS:
+            exported = _call(ctx, journal, budget, "refresh_exports",
+                             {"dry_run": False}, note="刷新 md/tex")
+            if not exported.get("ok"):
+                rollback = _rollback(ctx, journal, budget, snapshot,
+                                     "refresh_exports 失败")
+                result["rollback"] = rollback
+                return _escalate(
+                    ctx, journal, result,
+                    "刷新导出失败并已回滚：{}".format(exported.get("error")))
+            result["exports"] = exported.get("produced")
+
+        if case.get("content_check", True) and "compare_epub_text" in TOOLS:
+            compare = _call(ctx, journal, budget, "compare_epub_text",
+                            {"max_samples": 10}, note="内容不丢不变量")
+            if compare.get("ok"):
+                result["content_check"] = {
+                    "content_preserved": compare.get("content_preserved"),
+                    "real_loss": compare.get("real_loss"),
+                    "chars_before": compare.get("chars_before"),
+                    "chars_after": compare.get("chars_after"),
+                }
+                if compare.get("content_preserved") is False:
+                    rollback = _rollback(ctx, journal, budget, snapshot,
+                                         "内容不丢不变量失败")
+                    result["rollback"] = rollback
+                    return _escalate(
+                        ctx, journal, result,
+                        "内容不丢不变量失败（检出真实丢失），已回滚",
+                        content_check=result.get("content_check"))
+
+        post = _call(ctx, journal, budget, "diagnose",
+                     {"source_text_policy": case.get("source_text_policy",
+                                                    "conservative")},
+                     note="改后体检")
+        if not post.get("ok"):
+            rollback = _rollback(ctx, journal, budget, snapshot, "改后体检失败")
+            result["rollback"] = rollback
+            return _escalate(ctx, journal, result,
+                             "改后体检失败并已回滚：{}".format(post.get("error")))
+        new = _new_findings(pre, post)
+        result["post_diagnose"] = {"counts": post.get("counts"),
+                                   "total": post.get("total")}
+        result["new_findings"] = new
+        if new:
+            rollback = _rollback(ctx, journal, budget, snapshot, "出现新增嫌疑")
+            result["rollback"] = rollback
+            return _escalate(ctx, journal, result,
+                             "改后体检出现新增嫌疑，已回滚", new_findings=new)
+
+        if case.get("verify"):
+            verified = _call(ctx, journal, budget, "verify", case["verify"],
+                             note="改前改后验收")
+            result["verify"] = {
+                "ok": verified.get("ok"),
+                "accepted": verified.get("accepted"),
+                "verdict": verified.get("verdict"),
+                "reason": verified.get("error"),
+            }
+            if not verified.get("ok"):
+                return _escalate(ctx, journal, result,
+                                 "验收工具失败：{}".format(verified.get("error")))
+            if verified.get("accepted") is not True:
+                return _escalate(
+                    ctx, journal, result,
+                    "验收未通过：verdict={}".format(verified.get("verdict")),
+                    verify=result.get("verify"))
+
+        result.update(status="applied", needs_human=False)
+        result["budget"] = budget.snapshot()
+        journal.write("applied", mutations=result["mutations"])
+        return _finish(journal, result)
+
+    except BudgetExceeded as exc:
+        return _escalate(ctx, journal, result, "预算耗尽：{}".format(exc),
+                         budget=budget.snapshot())
+    except BcaError as exc:
+        return _escalate(ctx, journal, result,
+                         "BCA 可预期失败：{}".format(exc),
+                         needs_human=bool(getattr(exc, "needs_human", False)))
+    except Exception as exc:  # noqa: BLE001
+        journal.write("internal_error",
+                      error="{}: {}".format(type(exc).__name__, exc))
+        result.update(status="error",
+                      error="{}: {}".format(type(exc).__name__, exc))
+        return _finish(journal, result)

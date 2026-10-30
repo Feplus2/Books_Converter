@@ -2209,3 +2209,138 @@
 - **状态**：已修复并验证，已随 **v2.0.1** 发布（GitHub Release 四件产物 +
   腾讯 COS 镜像同步 workflow 跑绿；sidecar 与安装包内嵌管线一致性经
   sha256 核验）。
+
+## 病例 063｜模型视觉表 / GUI — Kimi K3.1 Pro 视觉能力同步
+- **现象**：SageRead 接入 Kimi K3.1 Pro 后，BC 视觉表仍止于 K3，
+  新模型的官方视觉能力尚未同步；不能把“未收录默认放行”误当成已核实的显式入表。
+- **根因链**：新模型发布 → 官方 K3.1 Pro 指南确认文本/图片/视频输入，
+  图片可用 base64 或 `ms://` 文件引用 → BC 精确型号表缺该行。
+- **修补点**：`gui/src/lib/vision-map.ts` 的 `MODEL_VISION` 增加
+  `kimi-k3.1-pro: true`，头注更新至 2026-10-25；wiki/08 同步来源与边界。
+  仅放行既有图片输入，不新增视频转换入口；Kimi 不在 `vlm_client.py`
+  的端点级思考启发式覆盖范围内，不凭空添加思考映射。
+- **回归**：SageRead `maps-sync-check` 先复现 `BC 缺失行: kimi-k3.1-pro`，
+  恢复显式行后通过（296 行）；GUI `tsc --noEmit` + vitest 86/86；
+  AGENTS 十项 Python 测试以 `PYTHONIOENCODING=utf-8` 全部通过（原 GBK
+  控制台无法输出 ✓，是编码问题，未改测试或生产代码）。
+  `_regress/followup-k31/` 四本暂存书以已有 Stage 1/2 缓存重跑并亲读
+  EPUB 目录/章首；`Born a Crime` QC 绿。`feeling_great` 1 条、
+  `izuno` 3 条目录未锚标题与原始缓存完全一致，属既有结构缺口，
+  不在本次视觉表修改中顺手修补；没有宣称真书 QC 全绿。
+- **状态**：视觉表同步与 GUI 验证完成；BC 的 Kimi 实网图片调用未验证。
+  真书既有 QC 红灯保留说明；未 commit、push 或发版。
+
+## 病例 064｜Stage 1 / GUI — 接入 Unlimited-OCR 2 云 API 引擎
+- **需求**：调研确认百度智能云「文档解析（Unlimited-OCR）」API 可用（文档 2026-10-27 已写“基于最新文心 Unlimited-OCR 2”），用户拍板“优先 API”：新增 Stage 1 引擎 `unlimited_ocr`，与 MinerU / PaddleOCR / VLM 并列。
+- **根因链 / 接入面**：Stage 1 已有 OcrProvider 注册表（`ocr_provider.py`），但该 API 是异步任务形态（提交→轮询→下载 JSON），且结果 JSON 的 bbox 是页面像素坐标（`pages[].meta.page_width/page_height` 归一化）、标题层级在 `sub_type: title_N`、图片是 `data_url`、表格是 `table_html`；与 MinerU 风格 `content_list` 契约存在字段差异，不能直接复用。
+- **修补点**：
+  - 新增 `stage1_unlimited_ocr.py`：token→提交（file_data base64）→轮询→下载 `parse_result`；按 500 页 / 35MB 双天花板复用 `stage1_mineru._split_pdf_chunks` 分片；layouts/tables/images → content_list（title/LEVEL、table_html、data_url 落盘、图注绑定、header/footer/page_number/page_footnote/equation）；页数不一致直接报错（失败方向=不动作）。
+  - `config.py`：UNLIMITED_OCR_AK/SK/API_URL/TIMEOUT/POLL_INTERVAL；`.env.example` 同步。
+  - `ocr_provider.py` `_BUILTIN` 注册；`pipeline.py` 显示名/OCR 日志/时长预估；`books_converter_cli.spec` hiddenimports。
+  - GUI：`settings.ts`（AK/SK + env 映射）、`Settings.tsx`（AK/SK 输入）、`Convert.tsx`（引擎选项，AK+SK 缺一不可选）、`precheck.ts`、`strings.ts`、`reconvert.ts`、`protocol.ts`，配套 vitest。
+- **回归证据**：`tests/test_stage1_unlimited_ocr.py` **15/15**（mock 无网络：契约映射/分片偏移/页数不一致/错误码/凭据缺失/图注绑定）；AGENTS 十项既有测试 + 新测试以 `PYTHONIOENCODING=utf-8` 全部通过（11 个文件 exit=0）；GUI `pnpm vitest` **95/95**、`tsc --noEmit` 0、`vite build` 0。**真书联调未做**：本机无百度智能云 AK/SK。
+- **状态**：代码完成待联调（挂账：真书 A/B + QC + 亲读产物；托管 API 返回的 footnote 类型需实测确认）。未 commit、push 或发版。
+
+## 病例 065｜八次危机 / Stage2 结构 — 篇标题掉级 + 页眉幻影篇题（exam P1）
+
+- **现象**：金标 p251 是篇分隔页（heading L1 "第二部分" + L2 副题），管线 p251 的"第二部分"是
+  `type=text level=-1`（没成标题）；全书唯一的"第二部分"标题出现在 p254（`title L1`，
+  `source_label=header`）。exam 题 baci-toc-043 expected 251 found [254] fail；成品 EPUB nav 的篇节点挂在 p254。
+- **根因链**（2026-10-29 只读调查，复现脚本 `_regress/_scratch/rc-stage2/repro_evidence.py`）：
+  ① Stage1 PaddleOCR 丢印刷目录 p31 首行"第二部分 关于…研究的"（`paddleocr/baci.md:390` 只剩
+  "简报和会议记录选辑"）→ `structure.json toc_entries[41]={"text":"简报和会议记录选辑","level":1,"page":null}`；
+  `_build_anchors` 无"第二部分"/副题锚点，实测 `_match_anchor` 均 None。
+  ② p251 `content_list[1904]` 是纯 text（无 text_level），不在 DeepSeek 标题首票候选
+  （`popo/inference.py:261-269` 只收 title 型）；stage2 唯一 text→title 通道是锚点救援
+  （`stage2_common.py:907-937`），无锚 = 不动作。
+  ③ p254 运行头 `content_list[1915]`（type=header，bbox y2≈0.071）被 `popo/convert.py:146-163`
+  的 `_PART_HEADER` 分支 emit 成 title（:157-158）；DeepSeek 首票 L1，无锚可矫正，现有运行头收敛
+  （`stage2_common.py:1086-1104`）因"同文更早 title"不存在而不触发 → 幻影篇节点。
+  结论：**不是 stage2 合成/锚点救援产物**，而是金标 p254 `running_head` 同串文本被 convert 抬成标题。
+- **修补点（候选，待用户批准）**：
+  - P1-A（低风险，显示/类型恢复层）`popo/convert.py` header 分支：`_PART_HEADER` 命中且
+    `bbox[3] <= 0.10`（运行头带）→ skip，不产 title 也不产 text。失效方向 = 不动作。
+  - P1-B（改锚点语义，需 G4 批准）`_calibrate_levels` 调用前补"截断 L1 锚点"：对 level 为顶层且
+    `page is None` 的目录条目，若存在 part 形状、文本以条目键结尾的合法 header 块，则补一条同层
+    `page=None` 锚点，仅传给校准、不写回 structure.json；补不到不动作。
+  - 模拟（repro D/E、F）：P1-A 移除 p36/p254 两个运行头 title；P1-B 使 p251 升 title L1 并富化全题、
+    p254 幻影由运行头收敛降为 text。
+- **回归**：实现后走 AGENTS.md 强制验证链；exam 期望 baci-toc-043 fail→pass 且 toc_broken 为空；亲读 nav。
+- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 产物层修复（BCA 第一场 bca-live-001）**：副本上已用 BCA 工具修好（p251 晋升篇题 + p254 幻影移除 + toc 补全），规则源码未改，规则层仍挂账。
+
+## 病例 066｜八次危机 / Stage2 结构 — 正文位节标题"引言"被吞（exam P2）
+
+- **现象**：金标 p253 首块是 text "引言"（running_head 也是"引言"）；管线 p253 首块直接是
+  "以下文字是…"，全库无 p253 的"引言"块。exam 题 baci-toc-044 expected 253 found [35] fail。
+- **根因链**：
+  ① PaddleOCR 把正文位真节标题"引言"标成 header：`content_list[1907]`=
+  `{"type":"header","page_idx":252,"text":"引言","bbox":[142,101,230,131]}`（y1=0.101，与 p35 的
+  真节标题同形；不是 y1≈53 的运行头）。
+  ② `popo/convert.py:146-163` 对 header 按"全书每种文本首现"记忆：p35 的 `content_list[204]`
+  已消费"引言"，p253 整块被丢（实测 291 个 header / 16 种唯一文本 / 丢 275，
+  **y2>0.10 被丢的只有 p253 这一条**）。
+  ③ 即便块存在：`_calibrate_levels` 锚点救援会升 title L2，但 `_dedup_anchored_titles`
+  （`stage2_common.py:1543-1610`）按归一化锚点文本分组，会把它当 p35 的同一目录条目降回 text（模拟 demoted=1）。
+- **修补点（候选，需用户批准：改既有去重语义）**：
+  - P2-A（低风险）`popo/convert.py` 同一 header 分支：`bbox[3] > 0.10`（正文位）的 header
+    一律 `emit("text")`、不参与首现去重（仍记入 seen）；失效方向 = 不动作。
+  - P2-B `_dedup_anchored_titles`：按锚点文本分组后，再按扫描页团簇（相邻页差 ≤8，与既有锚点
+    位置闸门 ±8 同口径）细分；单元素团簇不动作；团簇内仍用原"目录序三明治一致性"择优。
+    失效方向 = 分不清就不合并（保留标题，不删内容）。
+  - 模拟（repro F）：两条"引言"均保留 title L2；本书记录其余 47 个锚点组无多块，不受影响。
+- **回归**：需补单测（重名节标题正反例）+ 真书回归（有重名节标题的书）+ exam 期望 baci-toc-044 fail→pass。
+- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 产物层修复（BCA 第二场 bca-live-002）**：副本上用 popo_insert 从 Stage1 原样补回 p253『引言』块，exam toc-044 pass；规则源码未改，规则层仍挂账。
+
+## 病例 067｜八次危机 / 必须保卫社会 / Stage3 — EPUB 残留脚注上标（exam P3）
+
+- **现象**：最终 EPUB 里 `$^{①}$`（baci chapter_009）/ 裸 `^{26}`（defend front_04、back_00）残留。
+- **根因链**（2026-10-29 只读调查，脚本 `_regress/_scratch/rc-epub/`）：
+  - P3a baci：残留不在正文（正文 h2 已是 `<sup>①</sup>`），而在 `<head><title>`、nav.xhtml 链接文本、
+    以及 md/tex 的标题。链：popo_blocks p277 title 含 `$^{①}$` → `_render_popo_body`
+    （`stage3_epub.py:1231-1241`）display 只剥 HTML 标签 → `_emit_popo_body` 把 raw title 交给 ebooklib
+    （`EpubHtml(title=)` :1415-1417、`Section/Link` :1431/1435）→ nav/ncx 残留；
+    `stage3_export.py:426/428、560/563` 的 md/tex 标题同源 raw。次级缺口：标题块不走
+    `claim_footnotes`，①不是 noteref。
+  - P3b defend：裸 `^{26}` 来自 Stage1（`defend_content_list.json` idx=169/1734）；stage3 只有认
+    `$^{...}$` 的 `_LATEX_SUP`（`stage3_epub.py:37,120-122`），前后页渲染（:637-658）与正文渲染
+    （:1072-1076）都不认裸形态。且这两处是文末尾注（26 的注文在正文 p163），按页配对无锚，**不许造悬空链接**。
+- **修补点（候选）**：
+  - P3a 新增纯函数 `_display_title()`（`_LATEX_SUP` → 去标记、剥 HTML；不中即原样），替换
+    `<title>`/nav/ncx/分隔页的 title 实参；md/tex 标题改用同一 display 字段。失效方向 = 原串返回。
+  - P3b 扩 `_convert_latex_sup`：`_LATEX_SUP` 之后按 `_MATH_SPAN` 分奇偶段，只在非数学段把
+    `^{数字1-3/单字母/圈码/*†‡}` 转 `<sup>`；非白名单、数学区、转义 $ 混排切分存疑 → 不改。
+    **只转 <sup>，不造悬空 noteref。**
+- **回归**：exam 的 2 条 epub_residue 期望清零；md/tex/EPUB nav 抽样亲读；补单测（白名单/数学区/混排）。
+- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 BCA 第二场取证升级（未修）**：产物层无安全入口，建议源码 _display_title 补丁；见 bca-live-002/ESCALATIONS.md。
+
+## 病例 068｜Born a Crime / Stage1-2 入口 — EPUB 残留转义美元 `\$`
+
+- **现象**：最终 EPUB chapter_017 出现 `around \$3`（应为 `around $3`）；exam 记 escaped_dollar。
+  同源第二处（exam 未覆盖）：chapter_018 的 `\_`。
+- **根因链**：
+  ① 来源是 MinerU 云原始输出：`_regress/night-batch/born/mineru/born_content_list.json`
+  idx=1220（page_idx=268）text 即 "…around \$3…"；idx=1391（page_idx=308）="…who \_”…"。
+  ② `stage1_mineru.py:276-286` 原样收块；`popo/convert.py:91-96` 的 `emit()` 对 text 原样
+  `content.strip()`，无 Markdown 反转义 → popo_blocks p269/p309 带着工件。
+  ③ stage3 的 `_mathmlify` 只处理成对 `$…$`，孤立 `\$` 落到 `<p>` 字面显示。
+  参照：PaddleOCR 引擎有 `_MD_ESCAPE_RE`（`stage1_paddleocr.py:306-309`）在数学区外解转义，但字符集不含 $；
+  MinerU 路径完全没有这一层。
+- **修补点（候选）**：`popo/convert.py` 新增 `_unescape_md(text)`，在 `emit()` 对 str content 套用：
+  无 `\$`/`\_` → 原样；去掉 `\$` 后仍有未转义 `$`（可能数学区）→ 原样；否则 `\$→$`、`\_→_`。
+  失效方向 = 混排拿不准原样保留（不破坏 LaTeX）。`--skip-mineru` 复用 Stage1 缓存重跑 Stage2+3 即可验证。
+- **回归**：exam born escaped_dollar 期望清零；born 重跑后亲读 chapter_017/018；补单测（纯转义/混排/数学区）。
+- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 产物层修复（BCA 第二场 bca-live-002）**：副本上用 popo_unescape 机械反转义 2 处，exam escaped_dollar 清零；规则源码未改，规则层仍挂账。
+
+## 病例 069｜八次危机 / 必须保卫社会 / Stage3 — EPUB 前页脚注内容整块丢失（新发现 P5）
+
+- **现象**：EPUB 前言/序言（front_matter）里的 `page_footnote` 注文全部缺失：baci 7 条
+  （p9/10/12/15/16/17/18）、defend 8 条（p7-10 的注 1-8）。同批 md/tex 导出里这些注文**存在**，
+  EPUB 与 md/tex 不一致 → 真实内容丢失（违反"内容永不丢"不变量）。
+- **根因链**：EPUB 前后页走 `_render_pages_html` → `_render_block_to_html`，其中
+  `stage3_epub.py:712-715` 把 `page_footnote` 与页眉页脚一起当噪音 `return ""`；正文 popo 路径
+  （`_render_popo_body`）才会渲染 page_footnote。md/tex 导出对前后页走 popo 渲染器
+  （`stage3_export.py:95-98`），故保留。
+- **修补点（候选，改动面大于 P3，需用户批准）**：EPUB 前后页也走 popo 渲染器（与导出对齐），
+  或至少把前后页 page_footnote 收集后按章末渲染；必须带正反例测试（噪音页眉仍丢、真注文保留）。
+- **回归**：三本书 EPUB 全文搜注文、与 md 对照；exam epub_residue 不应新增；亲读前页。
+- **状态**：2026-10-29 只读调查新发现（`_regress/_scratch/rc-epub/` 取证），**挂账，待用户批准后修**；**2026-10-30 BCA 第二场取证升级（未修）**：当前工具集无入口/不应硬塞，建议源码补前后页 page_footnote 渲染；见 bca-live-002/ESCALATIONS.md。
