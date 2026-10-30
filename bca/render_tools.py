@@ -233,6 +233,30 @@ def _render_epub_impl(ctx, params):
     if ctx.pdf_path is not None and Path(ctx.pdf_path).is_file():
         pdf_path = str(ctx.pdf_path)
 
+    # 封面持久化兜底（2026-10-31 修复）：render 成功会把 workdir/cover.jpg 归档，
+    # 若下一次渲染没有 pdf_path（PDF 首页重建不可用），封面会静默丢失。
+    # 这里在 run_dir/assets 保留一份，并在渲染前恢复；旧归档目录里的 cover.jpg
+    # 也作为一次性来源（修复历史产物）。
+    cover_root = ctx.workdir / "cover.jpg"
+    cover_asset = Path(ctx.run_dir) / "assets" / "cover.jpg"
+    if not cover_root.is_file() and pdf_path == "":
+        candidates = [cover_asset]
+        try:
+            candidates.extend(sorted(
+                ctx.archive_dir.glob("*/cover.jpg"),
+                key=lambda item: item.stat().st_mtime, reverse=True))
+        except OSError:
+            pass
+        for candidate in candidates:
+            if candidate.is_file():
+                try:
+                    cover_asset.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(candidate), str(cover_root))
+                except OSError as exc:
+                    raise BcaError(
+                        "恢复封面失败 {} → {}: {}".format(candidate, cover_root, exc))
+                break
+
     # 归档目录：<run_dir>/archive/epub_<ts>/（同秒重名加序号）
     ts = time.strftime("%Y%m%d-%H%M%S")
     archive_dir = ctx.archive_dir / "epub_{}".format(ts)
@@ -299,12 +323,22 @@ def _render_epub_impl(ctx, params):
             stage3_logger.setLevel(old_level)
     log_tail = list(log_handler.lines[-_LOG_TAIL_LIMIT:])
 
-    # cover.jpg 归档（不留在 workdir 根级）
+    # cover.jpg 归档（不留在 workdir 根级）；归档前在 run_dir/assets 保留持久副本，
+    # 保证下一次无 pdf_path 渲染仍能恢复封面（2026-10-31 封面丢失 bug）。
     cover_archived = False
     cover_path = ctx.workdir / "cover.jpg"
     if cover_path.is_file():
         try:
-            os.replace(str(cover_path), str(archive_dir / "cover.jpg"))
+            cover_asset.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(cover_path), str(cover_asset))
+        except OSError as exc:
+            raise BcaError(
+                "保存封面持久副本失败 {} → {}: {}".format(
+                    cover_path, cover_asset, exc))
+        try:
+            # 归档副本，但保留根级 cover.jpg：md/tex 导出在 EPUB 之后运行，
+            # 需要同一个封面资产（2026-10-31 三格式封面一致性修复）。
+            shutil.copy2(str(cover_path), str(archive_dir / "cover.jpg"))
             cover_archived = True
         except OSError as exc:
             raise BcaError(

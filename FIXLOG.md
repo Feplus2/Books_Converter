@@ -2496,5 +2496,17 @@
 - **流程修正**：本轮已另起全新上下文独立巡检员复核；后续 BCA 产品态运行必须"隔离上下文 + 只读沙盒 + 先自主巡检后决策"，不向巡检者提供历史修复计划。
 - **状态**：修复落地并验证；规则层原冻结状态按开发者 2026-10-31 验收反馈**窄开一次**（仅跨块段落/引号合并这一类确定性缺陷 + BCA 检查项），记录于病例；后续同类共性根因按方向 §13.2 回补。
 
+## 病例 079｜BCA render_epub — 封面在无 pdf_path 重渲染时静默丢失（2026-10-31 独立巡检发现）
+
+- **现象**：伊豆の踊子 03:31 重渲染后 EPUB/MD/TeX 全部缺封面图与封面页；check_format_consistency 报 cover.present=false 但 cover.consistent=true（假绿）。
+- **根因**：render_epub 成功后把 workdir/cover.jpg **移动**到 archive；generate_epub 的 ensure_cover_asset 只有在 ctx.pdf_path 存在时才从 PDF 首页重建；BCA 命令行 render 未传 --pdf → 每次渲染后封面消失。check_format 的 cover 口径"三格式都没有=一致"掩盖缺失。
+- **修复**：bca/render_tools.py
+  - 渲染前：若 workdir/cover.jpg 缺失且无 pdf_path，从 run_dir/assets/cover.jpg 恢复（再回退到 archive/*/cover.jpg 最新）；
+  - 渲染后：先复制 cover 到 run_dir/assets/cover.jpg 持久化，再复制到 archive（**保留根级 cover.jpg**，供随后 md/tex 导出使用，修三格式封面不一致）。
+- **回归**：test_bca_export_tools 18 / format_tools 23 / contract 28 全绿；izuno 重渲染后 EPUB、md、tex 三格式 cover 均 present、consistent=true；EPUB 体积 4,890,395 B（恢复 91,291 B 封面资产）。
+- **残留**：check_format_consistency 的"三格式全缺 cover=consistent"仍是错误失败方向（需 cover_guard：源 p1 是封面时必须存在）；cover link 未加入 nav（stage3 时序 bug，见 FIXLOG 078 独立巡检 H4/L3）。
+- **状态**：封面丢失 bug 已修复并验证（2026-10-31）；独立巡检发现的其余 5 个高严重度问题（語注吞并、乙女の港章题、structure tree 旧化、TeX 缺字、年譜 OCR）挂账，见 output/BCA验收-第六场-规则层与BCA验证-2026-10-31/AUDIT-独立巡检-2026-10-31.md。
+
+
 
 
