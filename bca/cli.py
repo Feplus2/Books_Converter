@@ -8,6 +8,11 @@
 
 输出：stdout 一律是单个 JSON 对象；工具失败时 ok=false 但进程退出码仍为 0
 （结构化失败是正常结果，只有用法错误才非 0）。
+
+编码（第 5 场修复）：Windows 默认 GBK 控制台下，工具摘要里的 ⑳ 等字符会让
+stdout.write 抛 UnicodeEncodeError（实测 python -m bca list 直接崩）。main() 入口
+统一把 sys.stdout 重新配置成 UTF-8；若流不支持 reconfigure，_print 再用 UTF-8/转义兜底，
+保证任何控制台都能输出完整 JSON。
 """
 
 from __future__ import annotations
@@ -20,8 +25,39 @@ from .context import BcaContext, BcaError
 from .registry import call_tool, get_tool, list_tools
 
 
+def _ensure_utf8_stdout():
+    """把 sys.stdout 切到 UTF-8（GBK 控制台下 ⑳ 等字符否则会 UnicodeEncodeError）。
+
+    StringIO / 测试 capture 没有 reconfigure 方法 -> 跳过（它们本来不会编码失败）。
+    返回是否成功 reconfigure（仅用于诊断/测试断言）。
+    """
+    stream = sys.stdout
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is None:
+        return False
+    try:
+        reconfigure(encoding="utf-8", errors="replace")
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def _write(text):
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        # 兜底：stdout 不能改编码时按 UTF-8 字节写 buffer；再不行写成 JSON 可解析的转义
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is not None:
+            buffer.write(text.encode("utf-8", errors="replace"))
+            buffer.flush()
+        else:
+            sys.stdout.write(
+                text.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def _print(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    _write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
 
 
 def _parse_args(raw, args_file):
@@ -48,6 +84,7 @@ def _parse_args(raw, args_file):
 
 
 def main(argv=None):
+    _ensure_utf8_stdout()
     parser = argparse.ArgumentParser(
         prog="bca", description="BCA 工具台（JSON 契约命令行）")
     sub = parser.add_subparsers(dest="cmd", required=True)

@@ -190,26 +190,32 @@ def optional_bool(params, key, default):
 
 
 # ---------------------------------------------------------------------------
-# 工具 1：pdf_text_page
+# 工具 1：pdf_text（mode=page|search；合并旧 pdf_text_page + pdf_text_search）
 # ---------------------------------------------------------------------------
 
-@tool(
-    name="pdf_text_page",
-    summary="读真值 PDF 指定页的文字层（1-based 页码；越界页软失败；标注文字层可疑度）",
-    params={
-        "pages": {"type": "list[int]", "required": True,
-                  "desc": "1-based 页码列表，例如 [251, 254]"},
-        "max_chars_per_page": {"type": "int", "required": False, "default": 4000,
-                               "desc": "每页最多返回字符数，超出截断（截断只影响返回文本，quality 按全页字符数判定）"},
-    },
-    returns={
-        "pdf": "str：真值 PDF 绝对路径",
-        "page_count": "int：PDF 总页数",
-        "pages": "list[{page, has_text, chars, text, truncated, quality}]；越界页为 {page, error:'page_out_of_range'}；quality = chars<40 -> 'suspect' 否则 'ok'",
-    },
-    tags=("pdf", "read"),
-)
-def pdf_text_page(ctx, params):
+_PDF_TEXT_MODES = ("page", "search")
+_PDF_TEXT_PAGE_ONLY = ("max_chars_per_page",)
+_PDF_TEXT_SEARCH_ONLY = ("query", "limit", "context_chars")
+
+
+def _pdf_text_mode(params):
+    mode = params.get("mode")
+    if not isinstance(mode, str) or not mode.strip():
+        raise BcaError("mode 必须是字符串（page/search），收到 {!r}".format(mode))
+    mode = mode.strip()
+    if mode not in _PDF_TEXT_MODES:
+        raise BcaError("mode 只允许 {}，收到 {!r}".format("/".join(_PDF_TEXT_MODES), mode))
+    return mode
+
+
+def _reject_mode_params(params, names, mode):
+    given = [name for name in names if name in params]
+    if given:
+        raise BcaError("mode={} 不接受参数 {}（属于另一种 mode；未知参数一律拒绝）".format(
+            mode, ", ".join(given)))
+
+
+def _pdf_text_page(ctx, params):
     pages = required_int_list(params, "pages")
     max_chars = optional_int(params, "max_chars_per_page", 4000, minimum=1)
     pdf_path = ctx.ensure_pdf()
@@ -236,32 +242,7 @@ def pdf_text_page(ctx, params):
         doc.close()
 
 
-# ---------------------------------------------------------------------------
-# 工具 2：pdf_text_search
-# ---------------------------------------------------------------------------
-
-@tool(
-    name="pdf_text_search",
-    summary="在真值 PDF 文字层里全文搜索（压白后匹配，ASCII 大小写不敏感；返回命中页+上下文）",
-    params={
-        "query": {"type": "str", "required": True,
-                  "desc": "搜索词；内部会压掉空白再匹配，兼容 PDF 文字层空格/换行错乱"},
-        "pages": {"type": "list[int]", "required": False,
-                  "desc": "可选：只在指定 1-based 页码里搜；缺省搜全书"},
-        "limit": {"type": "int", "required": False, "default": 20,
-                  "desc": "最多返回命中条数（truncated=true 表示还有更多命中）"},
-        "context_chars": {"type": "int", "required": False, "default": 60,
-                          "desc": "snippet 在命中位置前后各取多少字（压白文本坐标）"},
-    },
-    returns={
-        "query": "str：原样回显的搜索词",
-        "scanned_pages": "int：实际扫描页数",
-        "hits": "list[{page, snippet, offset}]；offset 是压白文本里的下标",
-        "truncated": "bool：命中数超过 limit",
-    },
-    tags=("pdf", "read"),
-)
-def pdf_text_search(ctx, params):
+def _pdf_text_search(ctx, params):
     query = required_str(params, "query")
     needle = needle_of(query)
     pages = optional_int_list(params, "pages")
@@ -298,3 +279,52 @@ def pdf_text_search(ctx, params):
                 "hits": hits, "truncated": total > limit}
     finally:
         doc.close()
+
+
+@tool(
+    name="pdf_text",
+    summary="读真值 PDF 文字层：mode=page 读指定页（越界页软失败、标注可疑度）/"
+            "mode=search 全文搜索（压白匹配、ASCII 大小写不敏感，返回命中页+上下文）",
+    params={
+        "mode": {"type": "str", "required": True, "enum": ["page", "search"],
+                 "desc": "page=读指定页文字层；search=在文字层里全文搜索"},
+        "pages": {"type": "list[int]", "required": False,
+                  "desc": "page：必填，1-based 页码列表（如 [251, 254]）；"
+                          "search：可选，只在指定 1-based 页码里搜（缺省搜全书）"},
+        "max_chars_per_page": {"type": "int", "required": False, "default": 4000,
+                               "desc": "仅 page：每页最多返回字符数，超出截断"
+                                       "（截断只影响返回文本，quality 按全页字符数判定）"},
+        "query": {"type": "str", "required": False,
+                  "desc": "仅 search：搜索词；内部会压掉空白再匹配，兼容 PDF 文字层空格/换行错乱"},
+        "limit": {"type": "int", "required": False, "default": 20,
+                  "desc": "仅 search：最多返回命中条数（truncated=true 表示还有更多命中）"},
+        "context_chars": {"type": "int", "required": False, "default": 60,
+                          "desc": "仅 search：snippet 在命中位置前后各取多少字（压白文本坐标）"},
+    },
+    returns={
+        "mode": "str：page|search（回显本次模式）",
+        "pdf": "str：真值 PDF 绝对路径（page）",
+        "page_count": "int：PDF 总页数（page）",
+        "pages": "list[{page, has_text, chars, text, truncated, quality}]；越界页为 "
+                 "{page, error:'page_out_of_range'}；quality = chars<40 -> 'suspect' 否则 'ok'（page）",
+        "query": "str：原样回显的搜索词（search）",
+        "scanned_pages": "int：实际扫描页数（search）",
+        "hits": "list[{page, snippet, offset}]；offset 是压白文本里的下标（search）",
+        "truncated": "bool：命中数超过 limit（search）",
+    },
+    tags=("pdf", "read"),
+)
+def pdf_text(ctx, params):
+    mode = _pdf_text_mode(params)
+    if mode == "page":
+        _reject_mode_params(params, _PDF_TEXT_SEARCH_ONLY, mode)
+        if "pages" not in params or params.get("pages") is None:
+            raise BcaError("mode=page 必须给 pages（1-based 页码列表）")
+        payload = _pdf_text_page(ctx, params)
+    else:
+        _reject_mode_params(params, _PDF_TEXT_PAGE_ONLY, mode)
+        if "query" not in params or params.get("query") is None:
+            raise BcaError("mode=search 必须给 query（搜索词）")
+        payload = _pdf_text_search(ctx, params)
+    payload["mode"] = mode
+    return payload

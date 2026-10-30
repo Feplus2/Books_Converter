@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""tests/test_bca_diagnose.py — diagnose / verify 两个诊断验收工具的测试。"""
+"""tests/test_bca_diagnose.py — diagnose / verify 两个诊断验收工具的测试。
+
+第 5 场工具治理审计结论：两者输入/生命周期不同（诊断扫 workdir；验对比 before/after
+报告），参数零重叠，保持两个独立工具（不合成 exam(action=...)）。
+"""
 
 import json
 import sys
@@ -90,6 +94,18 @@ class DiagnoseTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("未知参数", result["error"])
 
+    def test_diagnose_rejects_verify_params(self):
+        # 契约收紧：diagnose 不接受 verify 的参数（未知参数一律拒绝）
+        result = call_tool("diagnose", {"before": "x.json"}, self.ctx)
+        self.assertFalse(result["ok"])
+        self.assertIn("未知参数", result["error"])
+        self.assertIn("before", result["error"])
+
+    def test_diagnose_rejects_bad_global_flag(self):
+        result = call_tool("diagnose", {"include_global": "yes"}, self.ctx)
+        self.assertFalse(result["ok"])
+        self.assertIn("include_global", result["error"])
+
 
 def _report(toc_results, prop_findings=None, recall_median=1.0, recall_p10=1.0,
             recall_pages=None):
@@ -139,6 +155,24 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(result["accepted"], result)
         self.assertEqual(result["toc_fixed"], ["q1"])
         self.assertEqual(result["verdict"], "IMPROVED")
+
+    def test_verify_rejects_diagnose_params(self):
+        result = call_tool("verify", {"include_global": True}, self.ctx)
+        self.assertFalse(result["ok"])
+        self.assertIn("未知参数", result["error"])
+        self.assertIn("include_global", result["error"])
+
+    def test_verify_require_fixed_false_accepts_no_change(self):
+        before = _report([])
+        after = _report([])
+        self._write("report_before.json", before)
+        self._write("report_after.json", after)
+        strict = call_tool("verify", {}, self.ctx)
+        self.assertTrue(strict["ok"], strict)
+        self.assertFalse(strict["accepted"], "NO_CHANGE 默认不算通过")
+        loose = call_tool("verify", {"require_fixed": False}, self.ctx)
+        self.assertTrue(loose["ok"], loose)
+        self.assertNotIn("action", loose)
 
     def test_verify_rejects_broken_question(self):
         before = _report([

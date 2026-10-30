@@ -1,12 +1,18 @@
-"""safety_tools.py — 变更安全层：backup / rollback / diff_report + 快照助手。
+"""safety_tools.py — 变更安全层：backup + snapshot（diff/rollback/list）+ 快照助手。
+
+工具面（第 5 场治理后只剩 2 个）：
+- backup：拍快照（不变）；
+- snapshot：快照的三种侧面，一个工具按 action 分派——
+  action=diff（默认）对比快照与当前产物的 JSON 结构化 diff；
+  action=rollback 校验快照完整性后恢复（真撤回滚前自动再拍 pre-rollback 快照）；
+  action=list 列出可用快照（名字/时间/标签/文件），不用再靠报错猜有哪些快照。
 
 纪律：
 - 快照存 <run_dir>/backups/<YYYYmmdd-HHMMSS-随机4位>/，内含 manifest.json
   （schema 版本、created、label、每个文件的 name/bytes/sha256）与文件副本；
 - rollback 先校验 manifest 与快照文件 hash 一致（不完整/被改 -> BcaError，不动作），
-  真撤回滚前自动给当前状态再拍一个 pre-rollback 快照；
-- backup 只接受相对 workdir 的路径，禁止逃逸出 workdir；
-- 失败方向 = 不动作。
+  失败方向 = 不动作。
+- backup 只接受相对 workdir 的路径，禁止逃逸出 workdir。
 
 create_snapshot(ctx, label=None, files=None, allow_missing=False) 是模块级助手，
 structure/mutate/render 等写工具复用它做写前快照。
@@ -248,7 +254,7 @@ def _verify_snapshot(snap_dir):
 
 @tool(
     name="backup",
-    summary="给当前产物拍快照（可 rollback 恢复），默认备份 structure/popo_blocks",
+    summary="给当前产物拍快照（可用 snapshot(action=rollback) 恢复），默认备份 structure/popo_blocks",
     params={
         "label": {"type": "str", "required": False, "desc": "快照标签（写 manifest）"},
         "files": {"type": "list[str]", "required": False,
@@ -283,26 +289,9 @@ def backup(ctx, params):
             "label": snapshot["label"]}
 
 
-# ── rollback ───────────────────────────────────────────────────
+# ── rollback（snapshot(action="rollback") 的实现）──────────────
 
-@tool(
-    name="rollback",
-    summary="把产物恢复到某个快照（先校验快照完整，真撤回滚前再拍 pre-rollback 快照）",
-    params={
-        "snapshot": {"type": "str", "required": True, "desc": "快照目录名"},
-        "dry_run": {"type": "bool", "required": False,
-                    "desc": "true 只预览恢复计划不写盘（默认 true）"},
-    },
-    returns={
-        "dry_run": "bool",
-        "snapshot": "str",
-        "restored": "list[str]",
-        "pre_rollback_snapshot": "str|null",
-        "changes": "list[{file, op, before_sha256, after_sha256}]",
-    },
-    tags=("safety", "write"),
-)
-def rollback(ctx, params):
+def _rollback_impl(ctx, params):
     snapshot_name = params.get("snapshot")
     dry_run = params.get("dry_run", True)
     if not isinstance(dry_run, bool):
@@ -358,7 +347,7 @@ def rollback(ctx, params):
             "changes": changes}
 
 
-# ── diff_report ────────────────────────────────────────────────
+# ── diff_report（snapshot(action="diff") 的实现）─────────────
 
 def _truncate_value(value):
     if value is None:
@@ -544,22 +533,7 @@ def _sha_or_none(path):
     return _sha256_file(path) if path.is_file() else None
 
 
-@tool(
-    name="diff_report",
-    summary="对比快照与当前产物（JSON 结构化 diff，带唯一 id 的块表按 id 对齐；默认最新快照）",
-    params={
-        "snapshot": {"type": "str", "required": False,
-                     "desc": "快照目录名，默认最新快照"},
-    },
-    returns={
-        "snapshot": "str",
-        "count": "int",
-        "changes": "list[{file, path, op, before, after}]",
-        "truncated": "bool 超过 300 条被截断",
-    },
-    tags=("safety", "read"),
-)
-def diff_report(ctx, params):
+def _diff_report_impl(ctx, params):
     snapshot_name = params.get("snapshot")
     if snapshot_name is not None:
         snap_dir = _resolve_snapshot_dir(ctx, snapshot_name)
@@ -605,3 +579,108 @@ def diff_report(ctx, params):
 
     return {"snapshot": snap_dir.name, "count": len(changes),
             "changes": changes, "truncated": truncated}
+
+
+# ── snapshot：diff / rollback / list 一个工具 ───────────────────
+
+_SNAPSHOT_ACTIONS = ("diff", "rollback", "list")
+
+
+def _snapshot_list_impl(ctx):
+    """列出可用快照（按 created 升序，最新在最后）。坏 manifest 记 error 不崩。"""
+    snapshots = []
+    for snap_dir in _list_snapshot_dirs(ctx):
+        entry = {"snapshot": snap_dir.name, "dir": str(snap_dir)}
+        try:
+            manifest, entries = _load_manifest(snap_dir)
+        except BcaError as exc:
+            entry["error"] = str(exc)
+            snapshots.append(entry)
+            continue
+        entry.update({
+            "created": manifest.get("created"),
+            "created_ns": manifest.get("created_ns"),
+            "label": manifest.get("label") or "",
+            "files": [{"name": item["name"], "bytes": item.get("bytes")}
+                      for item in entries],
+        })
+        snapshots.append(entry)
+    latest = snapshots[-1]["snapshot"] if snapshots else None
+    return {
+        "snapshots": snapshots,
+        "count": len(snapshots),
+        "latest": latest,
+        "root": str(ctx.backup_root),
+    }
+
+
+def _action_of(params):
+    action = params.get("action", "diff")
+    if not isinstance(action, str):
+        raise BcaError("action 必须是字符串（diff/rollback/list），收到 {}".format(
+            type(action).__name__))
+    action = action.strip()
+    if action not in _SNAPSHOT_ACTIONS:
+        raise BcaError("action 只允许 {}，收到 {!r}".format(
+            "/".join(_SNAPSHOT_ACTIONS), action))
+    return action
+
+
+@tool(
+    name="snapshot",
+    summary="快照管理：action=diff 对比快照与当前产物 / rollback 恢复 / list 列出可用快照"
+            "（默认 diff，只读；rollback 默认 dry_run=true）",
+    params={
+        "action": {"type": "str", "required": False, "default": "diff",
+                   "enum": ["diff", "rollback", "list"],
+                   "desc": "要做的快照操作：diff 对比、rollback 恢复、list 列出（默认 diff）"},
+        "snapshot": {"type": "str", "required": False,
+                     "desc": "快照目录名；diff 缺省最新快照，rollback 必填，list 不接受"},
+        "dry_run": {"type": "bool", "required": False,
+                    "desc": "仅 rollback：true 只预览恢复计划不写盘（默认 true）"},
+    },
+    returns={
+        "action": "str：diff|rollback|list（本次执行的动作）",
+        "snapshot": "str|null：diff/rollback 的快照名（list 时为 null）",
+        "count": "int|null：diff 的改动条数 / list 的快照个数",
+        "changes": "list[{file, path, op, before, after}]（diff）或 "
+                   "list[{file, op, before_sha256, after_sha256}]（rollback）",
+        "truncated": "bool|null：diff 超过 300 条被截断",
+        "dry_run": "bool|null：rollback 的预览标志",
+        "restored": "list[str]|null：rollback 将恢复/已恢复的文件（相对 workdir）",
+        "pre_rollback_snapshot": "str|null：rollback 真写前的 pre-rollback 快照名",
+        "snapshots": "list[{snapshot, dir, created, created_ns, label, files}]（list）",
+        "latest": "str|null：最新快照名（list）",
+        "root": "str：备份根目录（list）",
+        "note": "str|null：口径说明（diff/list）",
+    },
+    tags=("safety", "write"),
+)
+def snapshot(ctx, params):
+    action = _action_of(params)
+    snapshot_name = params.get("snapshot")
+    if action == "list":
+        if snapshot_name is not None:
+            raise BcaError("action=list 不接受参数 snapshot")
+        if "dry_run" in params:
+            raise BcaError("action=list 不接受参数 dry_run（list 只读）")
+        payload = _snapshot_list_impl(ctx)
+        payload["note"] = "按 created 升序列出 <run_dir>/backups/ 下 manifest 完整的快照；latest 为最新一个"
+        payload["snapshot"] = None
+        payload["action"] = action
+        return payload
+    if action == "diff":
+        if "dry_run" in params:
+            raise BcaError("action=diff 不接受参数 dry_run（diff 只读）")
+        payload = _diff_report_impl(ctx, {"snapshot": snapshot_name})
+        payload["action"] = action
+        payload["note"] = ("对比快照与当前产物；带唯一 id 的块表（popo_blocks）按 id 对齐，"
+                           "最多返回 300 条改动（truncated=true 表示截断）")
+        return payload
+    # rollback
+    payload = _rollback_impl(ctx, {
+        "snapshot": snapshot_name,
+        "dry_run": params.get("dry_run", True),
+    })
+    payload["action"] = action
+    return payload

@@ -107,3 +107,19 @@
   对波动鲁棒，不要对单次输出过拟合。
 - 超长多行章题（150+ 字符跨页拆块）锚不上属既有局限（Born a Crime
   ch10/12/14）。
+
+## 规则层收口：R1–R5（第 6 场，2026-10-31，已冻结）
+
+按「规则层与 BCA 分工边界」（docs/BCA-方向-2026-10-30.md §13）只修确定性缺陷；本轮源码：
+
+- **R1 popo/convert.py::_unescape_md**：文本块反斜杠加美元/下划线工件保守反转义；混排数学区/LaTeX 定界整段原样。
+- **R2 popo/convert.py header 几何分类**：页顶篇形状运行头 skip；页顶同文本≥2 次=运行头整类 skip；正文位 header → text 且不参与首现去重；页顶唯一 header 保留首现 text（旧行为）。
+- **P2-B stage2_common.py::_dedup_anchored_titles**：同名锚点组按扫描页团簇细分（相邻页差≤8）；跨章重名真标题各自保留；level 不同/锚点无页码/目录页沿用旧目录序择优。
+- **P1-B' stage2_common.py::_rescue_truncated_part_titles**：page=None 顶层条目 + 短篇题形状 + 同页副题含条目键 + 候选唯一 → 截断篇题提升 title（不改 content/不写 toc）。
+- **正文位 header 闸门豁免**（_calibrate_levels）：source_label=header 且 bbox 下缘>0.10 且精确命中锚点 → 豁免 ±8 页偏移闸门。
+- **R3 stage2_common.py::_classify_text_note_runs**：章末连续编号 text 注文 → page_footnote（1..k 连续≥3、跳号≤1、目录页跳过、章末标题守卫、不删内容）。
+- **R4 stage2_common.py::_fix_matter_boundaries_by_titles**：front matter 内出现锚定 toc 的正文章题 → page_end 收窄；back matter 标签↔标题对齐（只提前不推后）；证据不足不动作。**不做**后页按标题拆分（曾试，因 light 元数据页码 regime 方差过触发，已回滚）。
+- **R5 stage3_epub.py::_prefer_popo_page_types**：前后页渲染优先 popo 类型（同页文本匹配才标 page_footnote，不增删块）。
+- **收尾守卫 **：_demote_titles_on_toc_pages（目录页 title 降回正文）；toc_guard = repair 检测 ∪ front_matter type=toc 区间。
+
+回归与残留见 FIXLOG 病例 077；规则层已按 §13.2 冻结，不再扩规则。

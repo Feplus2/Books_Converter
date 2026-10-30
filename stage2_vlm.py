@@ -35,8 +35,12 @@ from stage2_common import (
     _anchor_frontmatter_lexicon,
     _build_anchors,
     _calibrate_levels,
+    _classify_text_note_runs,
     _dedup_anchored_titles,
+    _demote_titles_on_toc_pages,
     _drop_duplicate_pages,
+    _fix_matter_boundaries_by_titles,
+    _rescue_truncated_part_titles,
     _light_metadata_pass,
     _match_anchor,
     _normalize_title,
@@ -630,11 +634,17 @@ def analyze_structure_vlm(content_list: list, book_name: str, work_dir: str,
     # 4. 锚定校正 → 守卫三件套（只降格不晋升） → 规则版层级收口
     _report("VLM-Structure: TOC 锚定校正层级...")
     _calibrate_levels(blocks, light["toc_entries"], toc_pages=toc_pages_1b)
-    _dedup_anchored_titles(blocks, light["toc_entries"])
+    _dedup_anchored_titles(blocks, light["toc_entries"], toc_pages=toc_pages_1b)
+    _rescue_truncated_part_titles(blocks, light["toc_entries"])
     _veto_junk_titles(blocks, light["toc_entries"])
     _sink_unanchored_plain(blocks)
     _level_consistency_pass(blocks)
     _anchor_frontmatter_lexicon(blocks, toc_pages=toc_pages_1b)
+    _classify_text_note_runs(blocks, toc_pages=toc_pages_1b)
+    _fix_matter_boundaries_by_titles(
+        blocks, light.get("front_matter"), light.get("back_matter"),
+        light["toc_entries"])
+    _demote_titles_on_toc_pages(blocks, toc_pages_1b)
     _demote_empty_titles(blocks, light["toc_entries"])
 
     # 5. 交叉校验 + printed_page 偏移校验（只报告不动作）

@@ -37,7 +37,7 @@ from bca.context import BcaContext  # noqa: E402
 from bca.registry import TOOLS, call_tool  # noqa: E402
 
 
-EXPECTED_TOOL = "check_format_consistency"
+EXPECTED_TOOL = "check_format_consistency"  # 第 5 场审计：与 compare_epub_text 语义不同，保持独立
 
 TEXT_PARAGRAPH = "这是第一段正文，内容足够长，三种格式都应该包含它。"
 FOOTNOTE_ONE = "①这是第一条脚注，内容足够长用于一致性检查。"
@@ -225,6 +225,17 @@ class TestToolContract(FormatConsistencyTestBase):
         self.assertTrue(spec.summary)
         self.assertTrue(spec.params)
         self.assertTrue(spec.returns)
+        # 独立工具：不接受 mode/action 之类分派参数，也不接受 compare_epub_text 的参数
+        self.assertNotIn("mode", spec.params)
+        self.assertNotIn("before", spec.params)
+
+    def test_dispatch_params_rejected(self):
+        book = self.make_book()
+        for params in ({"mode": "consistency"}, {"before": "a.epub"}):
+            with self.subTest(params=params):
+                result = self.run_tool(book, params)
+                self.assertFalse(result["ok"])
+                self.assertIn("未知参数", result["error"])
 
     def test_unknown_format_rejected(self):
         book = self.make_book()
@@ -400,6 +411,25 @@ class TestFormatScenarios(FormatConsistencyTestBase):
         after = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in paths}
         self.assertEqual(before, after)
+
+
+class TestTexQuoteLigature(unittest.TestCase):
+    """FIXLOG 071 后 TeX 成对引号写成 ``…''；跨格式比对必须先还原成直引号，
+    否则含引号的正文/脚注会被误报 missing（第四场 defend 257 条脚注 tex 缺 41）。"""
+
+    def test_restores_double_quote_ligature(self):
+        mod = bca.format_tools
+        text = mod._tex_to_text("He said, ``hello world'' and left.")
+        self.assertIn('"hello world"', text)
+        self.assertEqual(mod.normalize(text),
+                         mod.normalize('He said, "hello world" and left.'))
+
+    def test_keeps_apostrophes_and_open_single_quote(self):
+        mod = bca.format_tools
+        text = mod._tex_to_text("Foucault's ``book'' and `quoted'")
+        self.assertIn('"book"', text)
+        self.assertIn("Foucault's", text)
+        self.assertIn("'quoted'", text)
 
 
 # ---------------------------------------------------------------------------

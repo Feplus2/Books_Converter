@@ -122,9 +122,10 @@ class ApplyTest(AgentLoopTestBase):
         real_call = loop_module.call_tool
 
         def fake_call(tool, params, call_ctx):
-            if tool == "popo_update" and params.get("dry_run") is False:
+            if (tool == "popo_update" and params.get("dry_run") is False
+                    and params.get("op", "update") == "update"):
                 return {"ok": False, "error": "模拟 apply 失败"}
-            if tool == "rollback":
+            if tool == "snapshot" and params.get("action") == "rollback":
                 return {"ok": True, "restored": ["popo_blocks.json"]}
             return real_call(tool, params, call_ctx)
 
@@ -183,7 +184,7 @@ class InsertStrategyTest(AgentLoopTestBase):
 
 
 class UnescapeStrategyTest(AgentLoopTestBase):
-    @unittest.skipUnless("popo_unescape" in TOOLS, "popo_unescape 尚未注册（v0.2 工具）")
+    @unittest.skipUnless("popo_update" in TOOLS, "popo_update 尚未注册")
     def test_unescape_escaped_markdown(self):
         popo = [
             {"id": 1, "page": 1, "type": "text", "level": -1,
@@ -268,6 +269,64 @@ class EscalationStrategyTest(AgentLoopTestBase):
         self.assertTrue(out["result"]["needs_human"])
         self.assertGreaterEqual(len(out["result"]["missing"]), 1)
         self.assertEqual(out["result"]["missing"][0]["id"], 1)
+
+
+class LoopToolMigrationTest(AgentLoopTestBase):
+    """第 5 场工具治理：loop 必须只调用新工具名（旧名已从注册表移除）。"""
+
+    def test_loop_uses_new_tool_names(self):
+        work, pdf = self.make_promote_book()
+        ctx = self.ctx_for(work, pdf)
+        recorded = []
+        real_call = loop_module.call_tool
+
+        def recording_call(tool, params, call_ctx):
+            recorded.append((tool, dict(params or {})))
+            return real_call(tool, params, call_ctx)
+
+        case = self.case_promote()
+        with mock.patch.object(loop_module, "call_tool", side_effect=recording_call):
+            out = run_case(ctx, case, apply=True)
+        self.assertEqual(out["status"], "applied", out)
+        names = [tool for tool, _params in recorded]
+        for required in ("diagnose", "backup", "popo_update", "snapshot"):
+            self.assertIn(required, names)
+        for legacy in ("exam", "format_audit", "rollback", "diff_report",
+                       "render_epub", "refresh_exports", "popo_unescape"):
+            self.assertNotIn(legacy, names)
+        snapshots = [params for tool, params in recorded if tool == "snapshot"]
+        self.assertTrue(any(params.get("action") == "diff" for params in snapshots))
+
+    def test_render_and_refresh_use_one_render_outputs_call(self):
+        work, pdf = self.make_promote_book()
+        ctx = self.ctx_for(work, pdf)
+        calls = []
+        real_call = loop_module.call_tool
+
+        def fake_call(tool, params, call_ctx):
+            calls.append((tool, dict(params or {})))
+            if tool == "render_outputs":
+                return {"ok": True, "formats": params.get("formats"),
+                        "epub": {"epub_path": "fake.epub", "bytes": 1},
+                        "produced": {"epub": ["fake.epub"],
+                                     "md": ["fake.md"], "tex": ["fake.tex"]}}
+            if tool == "compare_epub_text":
+                return {"ok": True, "content_preserved": True,
+                        "real_loss": [], "chars_before": 10, "chars_after": 10}
+            return real_call(tool, params, call_ctx)
+
+        case = self.case_promote()
+        case["render"] = True
+        case["refresh_exports"] = True
+        with mock.patch.object(loop_module, "call_tool", side_effect=fake_call):
+            out = run_case(ctx, case, apply=True)
+        self.assertEqual(out["status"], "applied", out)
+        renders = [params for tool, params in calls if tool == "render_outputs"]
+        self.assertEqual(len(renders), 1, "render+refresh 必须合并成一次 render_outputs")
+        self.assertEqual(renders[0]["formats"], ["epub", "md", "tex"])
+        self.assertFalse(renders[0]["dry_run"])
+        self.assertEqual(out["result"]["render"]["formats"],
+                         ["epub", "md", "tex"])
 
 
 if __name__ == "__main__":

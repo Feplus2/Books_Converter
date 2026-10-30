@@ -13,6 +13,7 @@ MinerU 的 text_level 不可靠——所有标题由 DeepSeek 结构分析提供
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -603,6 +604,33 @@ blockquote {
     margin: 1em 2em;
     color: #555;
 }
+/* 风格通道（style channel）：epigraph 章首提要框（div.epigraph + 逐行 p） */
+div.epigraph {
+    text-align: center;
+    font-style: italic;
+    border: 1px solid #999;
+    margin: 1.2em 1em;
+    padding: 0.6em 0.8em;
+}
+p.epigraph-line {
+    text-indent: 0;
+    margin: 0.15em 0;
+    text-align: center;
+    font-style: italic;
+}
+/* 风格通道：code_block 行保留的代码/式子（单块 <pre>，不折行） */
+pre.code-block {
+    font-family: "Consolas", "Courier New", "Noto Sans Mono", monospace;
+    font-size: 0.9em;
+    line-height: 1.5;
+    text-indent: 0;
+    white-space: pre;
+    overflow-x: auto;
+    background: #f7f7f7;
+    border: 1px solid #ddd;
+    padding: 0.6em 0.8em;
+    margin: 1em 0;
+}
 p.footnote {
     font-size: 0.85em;
     text-indent: 0;
@@ -959,6 +987,71 @@ def _render_page_footnote_html(block: dict, chinese_punct: bool = False,
     return f'<p class="footnote">{prefix}{_mathmlify(converted)}</p>'
 
 
+def _prefer_popo_page_types(pages: dict, popo_blocks: list, structure: dict) -> int:
+    """R5（病例 069/070）：前页/后页渲染优先采用 popo 的类型标注。
+
+    content_list 是 Stage1 原始分型（章末注常被标成 text）；popo blocks 经过
+    Stage2 规则（R3）后已把连续编号注文标成 page_footnote。前后页渲染仍走
+    content_list，会导致这些注文在 EPUB/md/tex 里以正文段落出现、甚至被
+    噪声规则丢弃。这里只做"类型对齐"：同一页、归一化文本相同（或长度>=12
+    的前缀包含关系）的 content_list 块，若 popo 侧是 page_footnote，则同步
+    标为 page_footnote；不新增/删除块、不改文本。失败方向=不动作。
+    """
+    ranges = []
+    for key in ("front_matter", "back_matter"):
+        for it in structure.get(key) or []:
+            if not isinstance(it, dict):
+                continue
+            try:
+                ps = int(it.get("page_start"))
+                pe = int(it.get("page_end"))
+            except (TypeError, ValueError):
+                continue
+            if pe >= ps:
+                ranges.append((ps, pe))
+    if not ranges or not popo_blocks:
+        return 0
+
+    def _in_ranges(pg: int) -> bool:
+        return any(ps <= pg <= pe for ps, pe in ranges)
+
+    fn_by_page: dict = {}
+    for b in popo_blocks:
+        if not isinstance(b, dict) or b.get("type") != "page_footnote":
+            continue
+        pg = b.get("page")
+        if not isinstance(pg, int) or isinstance(pg, bool) or not _in_ranges(pg):
+            continue
+        txt = (b.get("content") or "").strip()
+        if not txt:
+            continue
+        fn_by_page.setdefault(pg, []).append(_normalize(txt))
+    if not fn_by_page:
+        return 0
+
+    n = 0
+    for pg, keys in fn_by_page.items():
+        for block in pages.get(pg, []):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in ("text", "paragraph"):
+                continue
+            txt = (block.get("text") or "").strip()
+            if not txt:
+                continue
+            nt = _normalize(txt)
+            if any(
+                nt == k
+                or (len(nt) >= 12 and len(k) >= 12 and (nt in k or k in nt))
+                for k in keys
+            ):
+                block["type"] = "page_footnote"
+                n += 1
+    if n:
+        logger.info(f"  前后页类型对齐(popo): {n} 块标为 page_footnote")
+    return n
+
+
 def _render_pages_html(
     page_start: int,
     page_end: int,
@@ -1096,6 +1189,86 @@ def _enrich_title(title: str, toc_lookup: dict) -> str:
     return best[1] if best else title
 
 
+# ── 风格通道（style channel）：语义风格的容器渲染 ──────────────
+#
+# popo block 的可选字段 style/style_group（契约见 popo/styles.py +
+# docs/BCA-风格词汇.md）。本循环只认白名单风格；未知/无字段 = 普通段落
+# （旧产物零变化）。已实现：
+#   - epigraph（成组容器 div.epigraph + 逐行 p）；
+#   - code_block（单块行保留 <pre class="code-block">，grouped=False）。
+# 其余风格在注册表里留位置——白名单有、映射没有的风格回退普通段落，
+# 失败方向 = 不动作（不套错样式、不丢内容）。
+
+# 成组渲染的风格 → CSS class（容器 div，行 class = f"{cls}-line"）
+_STYLE_CONTAINERS = {
+    "epigraph": "epigraph",
+}
+
+# 单块渲染的风格（popo.styles.STYLES[*]["grouped"] is False）→ (标签, CSS class)
+# 每个块独立成块，相邻块不合并（代码/式子行之间不能被并段）。
+_SINGLE_BLOCK_STYLES = {
+    "code_block": ("pre", "code-block"),
+}
+
+
+def _escape_html_text(s: str) -> str:
+    """HTML 文本节点转义（& < >）——<pre> 内的代码/式子内容原样显示用。"""
+    return (s.replace("&", "&amp;").replace("<", "&lt;")
+             .replace(">", "&gt;"))
+
+# XML 属性值里非法的 C0 控制字符（写侧契约不校验 group 内容；坏字符
+# 会毁掉整章 XHTML，失败方向=剥掉坏字符继续渲染，不丢行内容）
+_CTRL_ATTR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _style_container_html(style: str, group, lines: list) -> str:
+    """一组同 (style, group) 文本块 → 一个风格容器 HTML。
+
+    lines: [(block, 段内 HTML)]，按渲染顺序在此函数内定序（epigraph 读序）。
+    单块风格（code_block）→ 每行一块 <pre>（不合并）；未登记容器的合法
+    风格 → 逐行普通 <p>（内容不丢、不套样式）。
+    """
+    single = _SINGLE_BLOCK_STYLES.get(style)
+    if single is not None:
+        tag, cls = single
+        return "".join(f'<{tag} class="{cls}">{seg}</{tag}>' for _b, seg in lines)
+    cls = _STYLE_CONTAINERS.get(style)
+    if not cls:
+        return "".join(f"<p>{seg}</p>" for _b, seg in lines)
+    ordered = _epigraph_ordered_lines(lines) if style == "epigraph" else list(lines)
+    attr = ""
+    if group:
+        safe_group = _CTRL_ATTR_RE.sub("", str(group))
+        if safe_group:
+            attr = f' data-style-group="{_escape_attr(safe_group)}"'
+    inner = "".join(f'<p class="{cls}-line">{seg}</p>' for _b, seg in ordered)
+    return f'<div class="{cls}"{attr}>{inner}</div>'
+
+
+def _epigraph_ordered_lines(lines: list) -> list:
+    """组内读序：全部块同页且 bbox 都是数值时按 bbox[1] (y0) 升序，否则保持块序。
+
+    p212 实测：OCR 块序与垂直读序相反（742,743,744,745 实际垂直序
+    742,743,745,744）。失败方向 = 保持块序（不满足前提绝不重排）。
+    """
+    if len(lines) < 2:
+        return list(lines)
+    if len({b.get("page") for b, _seg in lines}) != 1:
+        return list(lines)
+    ys = []
+    for b, _seg in lines:
+        bbox = b.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 2:
+            return list(lines)
+        y0 = bbox[1]
+        if isinstance(y0, bool) or not isinstance(y0, (int, float)) \
+                or not math.isfinite(y0):
+            return list(lines)
+        ys.append(y0)
+    order = sorted(range(len(lines)), key=lambda i: (ys[i], i))
+    return [lines[i] for i in order]
+
+
 def _render_popo_body(popo_blocks: list, content_list: list,
                       body_start: int, body_end: int,
                       chinese_punct: bool, default_title: str,
@@ -1115,6 +1288,8 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     - image 关联 → caption/footnote 挂到所属图表下
     """
     from popo.table_merge_utils import merge_cross_page_tables
+    from popo.styles import (block_style, block_style_group,
+                             style_is_grouped)
 
     blocks = [b for b in popo_blocks
               if body_start <= b.get("page", 0) <= body_end]
@@ -1304,11 +1479,77 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                    "level": spine_level, "parts": [], "subs": [], "fn_list": []}
             units.append(cur)
 
+    # 风格通道：连续同 (style, style_group) 的文本类块合成一个容器。
+    # 只有白名单风格（popo.styles.normalize_style）才进组；未知/无字段 =
+    # 普通段落（旧产物零变化）。
+    styled = None  # None 或 {"key": (style, group), "lines": [(block, seg)]}
+
+    def style_key_of(block, btype: str, text: str):
+        """该块的有效风格分组键；非文本类/未知风格/空文本 → None（普通段落）。
+
+        契约（popo/styles.py）：grouped=False 的风格（code_block）忽略
+        style_group、单块自成一块；其余风格缺省/空/超长 style_group = 无组
+        = **单块自成一组**，不与相邻同风格块合并。id 仅作单块键，保证相邻
+        块不相等。
+        """
+        if btype not in ("", "text", "paragraph") or not text:
+            return None
+        style = block_style(block)
+        if style is None:
+            return None
+        if not style_is_grouped(style):
+            return (style, None, id(block))
+        group = block_style_group(block)
+        if group is None:
+            return (style, None, id(block))
+        return (style, group)
+
+    def flush_style():
+        """收束已收集的风格行。被 title/图片/表格/页脚注/unit 边界/异组
+        打断时先调用：已收集内容以容器渲染，绝不丢行。"""
+        nonlocal styled
+        if styled is None:
+            return
+        style, group = styled["key"][0], styled["key"][1]
+        if cur is not None:
+            cur["parts"].append(
+                _style_container_html(style, group, styled["lines"]))
+        styled = None
+
+    def render_style_text(b: dict, style: str) -> str:
+        """风格行的文本转换路径。
+
+        - 成组风格（epigraph）：与普通文本块完全一致（内容零改：译文/标点/
+          上标/脚注锚定/mathml 同路径）；
+        - 单块行保留风格（code_block）：内容原样、仅 HTML 转义—不翻译、不转
+          标点、不做 mathml（代码/式子不能被改写），换行原样交给 <pre>。
+        """
+        if style in _SINGLE_BLOCK_STYLES:
+            return _escape_html_text(b.get("content") or "")
+        raw = _translation_of(b, translations) or (b.get("content") or "").strip()
+        seg = convert(raw)
+        seg = claim_footnotes(seg, b.get("page", 0))
+        return _mathmlify(seg)
+
     for b in blocks:
         btype = b.get("type", "text")
         text = (b.get("content") or "").strip()
         level = b.get("level", -1)
         last_page = b.get("page", last_page)
+
+        # ── 风格通道：连续同 (style, group) 文本块 → 一个容器 ──
+        # 先按原逻辑收束 open_para；组被打断（不同键/标题/图片/表格/
+        # 页脚注/unit 边界）时先收束已收集行再按原逻辑处理当前块。
+        style_key = style_key_of(b, btype, text)
+        if styled is not None and style_key != styled["key"]:
+            flush_style()
+        if style_key is not None:
+            ensure_unit()
+            flush_para()
+            if styled is None:
+                styled = {"key": style_key, "lines": []}
+            styled["lines"].append((b, render_style_text(b, style_key[0])))
+            continue
 
         # ── 标题 ──
         if btype == "title" and level > 0:
@@ -1449,6 +1690,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             open_page = b.get("page", 0)
             open_chain = 0
 
+    flush_style()
     flush_para()
     flush_footnotes()
     if rule_merged[0]:
@@ -1683,6 +1925,9 @@ def generate_epub(
             )
         else:
             logger.error("  Popo 引擎但找不到标注 blocks 文件，正文将为空")
+    if popo_blocks:
+        # R5：前后页渲染优先 popo 类型（Stage2 R3 已把章末注标为 page_footnote）
+        _prefer_popo_page_types(pages, popo_blocks, structure)
 
     # 确定 spine 层级和分组（旧引擎；Popo 引擎 body 为空，以下分组自然跳过）
     spine_level = _determine_spine_level(body_items)

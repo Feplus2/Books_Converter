@@ -14,15 +14,20 @@
 
 ```
 diagnose(改前) → strategy.detect(取证) → dry_run 预演
-   → backup(写前快照) → apply(工具) → diff_report
-   → render_epub → refresh_exports(可选)
+   → backup(写前快照) → apply(工具) → snapshot(action=diff)
+   → render_outputs(formats=[epub] 或 [epub,md,tex]，一次调用防 md/tex 过期)
    → compare_epub_text(内容不丢不变量) → check_format_consistency(三格式一致)
-   → verify(exam 改前/改后，可选) → ACCEPT / ROLLBACK+ESCALATE
+   → verify(exam 改前/改后验收，可选) → ACCEPT / snapshot(action=rollback)+ESCALATE
 ```
+
+> 第 5 场工具治理后工具面 32→22（预算 ≈20 是参考线，质量优先）：本闭环里被合并/降级的旧名是
+> diff_report/render_epub/refresh_exports/rollback/popo_unescape，已迁移到
+> snapshot(action=diff|rollback)、render_outputs(formats=[...])、popo_update(op="unescape")；
+> diagnose/verify/compare_epub_text/check_format_consistency 语义不同，按质量优先保持独立。
 
 预算/停止/升级规则（v0 硬编码，可配置）：
 - `max_tool_calls`（默认 40）、`max_seconds`（默认 900）、`max_api_calls=0`（本场零 API）；
-- 任一不变量失败（预演失败/渲染失败/内容丢失/新增嫌疑/验收不过）→ 自动 `rollback` 到写前快照 + `escalate`；
+- 任一不变量失败（预演失败/渲染失败/内容丢失/新增嫌疑/验收不过）→ 自动 `snapshot(action="rollback")` 到写前快照 + `escalate`；
 - 策略 detect 拿不准（PDF 文字层对不上、目录里找不到层级、块不存在）→ 不动作，直接 escalate；
 - 所有事件写 `<run_dir>/agent/<case_id>.jsonl`，结果写 `<case_id>.result.json`。
 
@@ -32,7 +37,7 @@ diagnose(改前) → strategy.detect(取证) → dry_run 预演
 |---|---|---|---|
 | `text_title_promote` | 标题块掉级成 text/level<0（P1 形态） | PDF 文字层确证 → popo_update 晋升 title | P1（baci p251） |
 | `insert_missing_stage1_title` | Stage1 有、Stage2 丢的标题块（P2 形态） | 目录层级 + PDF 确证 → popo_insert 原样插回 | P2（baci p253 引言） |
-| `md_unescape` | MinerU 转义工件（P4 形态） | 保守机械反转义（混排数学跳过） | P4（born） |
+| `md_unescape` | MinerU 转义工件（P4 形态） | popo_update(op="unescape") 保守机械反转义（混排数学跳过） | P4（born） |
 | `missing_in_epub` | 产物层内容缺失（P5 形态） | 只取证，不修复 → escalate（需源码修复） | P5（baci 前页脚注） |
 
 ## 用法

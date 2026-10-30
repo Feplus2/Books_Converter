@@ -1,12 +1,21 @@
-"""BCA EPUB 层只读工具：块定位（epub_locate）与两版全文对比（compare_epub_text）。
+"""BCA EPUB 层只读工具：epub_inspect（mode=nav|validate|locate）与两版全文对比实现。
+
+工具面（第 5 场治理后只注册 1 个）：epub_inspect 按 mode 分派——
+- mode=nav：解析 nav.xhtml 输出扁平 nav 树（实现 _nav_dump_impl 在 render_tools）；
+- mode=validate：zip/nav/链接/锚点/opf-spine 检查（实现 _validate_epub_impl 在 render_tools）；
+- mode=locate：块/页/查询词 -> EPUB 文件定位（本模块 _locate_impl）。
+
+另外两个独立工具（第 5 场治理后保持独立，语义不同不合并）：
+- compare_epub_text（本模块）：前后两版 EPUB 的段落多重集与 5-gram 差异，并把缺段归因
+  为 real_loss（真丢内容）或 boundary（段落合并/拆分/分章位移，不算丢失）；
+  与 check_format_consistency（同一本书三格式不变量）语义/输入/返回都不同，故不合并。
 
 独立读 EPUB（zipfile + 正则），不依赖 ebooklib；只读不写盘，不改任何产物。
 
-两个工具解决第二场的取证缺口：
-- epub_locate：把 popo 块/页/查询词落到 EPUB 的 xhtml 文件里，
+取证缺口：
+- epub_inspect(mode=locate)：把 popo 块/页/查询词落到 EPUB 的 xhtml 文件里，
   found=false 的块就是"产物里真丢了"的取证点（P5 脚注丢失 / P3a 残留标记）；
-- compare_epub_text：前后两版 EPUB 的段落多重集与 5-gram 差异，并把缺段归因为
-  real_loss（真丢内容）或 boundary（段落合并/拆分/分章位移，不算丢失）。
+- compare_epub_text：改前/改后内容是否保住（real_loss 为零即 content_preserved）。
 
 匹配口径：文本去标签、还原实体、压掉全部空白后做子串匹配（ASCII 大小写不敏感）；
 title 块与 nav 节点文本做前缀/包含匹配，两侧都 ≥6 字才做（防误配）。
@@ -22,6 +31,7 @@ from collections import Counter
 from pathlib import Path
 
 from .context import BcaError
+from .render_tools import _nav_dump_impl, _validate_epub_impl
 from .pdf_tools import (
     find_offsets,
     needle_of,
@@ -262,35 +272,10 @@ def _missing_popo_entry(block_id):
 
 
 # ---------------------------------------------------------------------------
-# 工具 1（v0.2）：epub_locate
+# epub_inspect(mode=locate) 的实现：块/页/查询词定位
 # ---------------------------------------------------------------------------
 
-@tool(
-    name="epub_locate",
-    summary="在 EPUB 里定位 popo 块/页/查询词：找不到的块就是产物真丢了的取证点（P5/P3a）",
-    params={
-        "pages": {"type": "list[int]", "required": False,
-                  "desc": "可选：1-based 页码列表；逐页检查该页所有 popo 块是否能在 EPUB 里找到"},
-        "block_ids": {"type": "list[int]", "required": False,
-                      "desc": "可选：popo 块 id 列表；逐个检查是否能在 EPUB 里找到"},
-        "query": {"type": "str", "required": False,
-                  "desc": "可选：在全书 xhtml 纯文本里搜压白 query（如残留标记 '$^{①}$'）"},
-        "epub_path": {"type": "str", "required": False,
-                      "desc": "可选：EPUB 路径；缺省 workdir/epub 下唯一/最新 EPUB；相对路径按 cwd/workdir 解析"},
-        "max_hits": {"type": "int", "required": False, "default": 50,
-                     "desc": "query 命中最多返回条数"},
-    },
-    returns={
-        "epub": "str：实际读取的 EPUB 路径",
-        "blocks": "list[{block_id, page, type, content_snippet, found, files, nav_matches, note?}]；"
-                  "found=false 表示全书 xhtml 里找不到（真丢/改写），found=null 表示块过短不判（note='too_short'）",
-        "pages": "list[{page, blocks_total, found, missing:[{block_id,type,content_snippet}], files}]",
-        "query_hits": "list[{file, snippet}]（snippet ≤120 字；压白文本坐标）",
-        "summary": "{requested_blocks, found_blocks, missing_blocks, requested_pages}",
-    },
-    tags=("epub", "read"),
-)
-def epub_locate(ctx, params):
+def _locate_impl(ctx, params):
     pages = optional_int_list(params, "pages")
     block_ids = optional_int_list(params, "block_ids")
     query = optional_str(params, "query")
@@ -548,35 +533,11 @@ def _compare_epubs(before_info, after_info, max_samples):
     }
 
 
-@tool(
-    name="compare_epub_text",
-    summary="对比前后两版 EPUB 的正文：缺段归因为真丢失(real_loss)/边界位移(boundary)，给内容是否保住",
-    params={
-        "before": {"type": "str", "required": False,
-                   "desc": "可选：改前 EPUB 路径；缺省 ctx.archive_dir 下最新 epub_* 目录里的 EPUB"},
-        "after": {"type": "str", "required": False,
-                  "desc": "可选：改后 EPUB 路径；缺省 workdir/epub 下唯一/最新 EPUB"},
-        "max_samples": {"type": "int", "required": False, "default": 10,
-                        "desc": "各列表最多返回样例数（总数另见 *_total 字段）"},
-    },
-    returns={
-        "before": "str：改前 EPUB 路径", "after": "str：改后 EPUB 路径",
-        "chars_before": "int：改前正文归一字符数", "chars_after": "int：改后正文归一字符数",
-        "paragraphs_before": "int：改前正文段落数", "paragraphs_after": "int：改后正文段落数",
-        "missing_paragraphs": "list[{snippet, reason:'real_loss'|'boundary'}]（≤max_samples）",
-        "added_paragraphs": "list[{snippet, reason:'real_added'|'boundary'}]（≤max_samples；display_change 配对段不列出）",
-        "display_changes": "list[{before_snippet, after_snippet, ratio}]：只改显示形态的配对（≤max_samples）",
-        "display_changes_total": "int：只改显示形态的配对数",
-        "missing_5grams": "int", "added_5grams": "int",
-        "missing_5gram_samples": "list[str]（≤max_samples）", "added_5gram_samples": "list[str]（≤max_samples）",
-        "real_loss": "list[str]：真丢失段落样例（≤max_samples）",
-        "real_loss_total": "int：真丢失段落总数",
-        "content_preserved": "bool：无 real_loss 即 true（added 不判失败）",
-        "note": "str：比较口径说明",
-    },
-    tags=("epub", "read"),
-)
-def compare_epub_text(ctx, params):
+# ---------------------------------------------------------------------------
+# compare_epub_text 的实现：两版正文对比
+# ---------------------------------------------------------------------------
+
+def _text_diff_impl(ctx, params):
     before_raw = optional_str(params, "before")
     after_raw = optional_str(params, "after")
     max_samples = optional_int(params, "max_samples", 10, minimum=1)
@@ -590,3 +551,122 @@ def compare_epub_text(ctx, params):
     payload = {"before": str(before_path), "after": str(after_path)}
     payload.update(result)
     return payload
+
+# ---------------------------------------------------------------------------
+# 工具：epub_inspect（mode=nav|validate|locate；合并旧 nav_dump/validate_epub/epub_locate）
+# ---------------------------------------------------------------------------
+
+_EPUB_INSPECT_MODES = ("nav", "validate", "locate")
+_EPUB_LOCATE_ONLY_PARAMS = ("pages", "block_ids", "query", "max_hits")
+
+
+def _epub_inspect_mode(params):
+    mode = params.get("mode")
+    if not isinstance(mode, str) or not mode.strip():
+        raise BcaError("mode 必须是字符串（nav/validate/locate），收到 {!r}".format(mode))
+    mode = mode.strip()
+    if mode not in _EPUB_INSPECT_MODES:
+        raise BcaError("mode 只允许 {}，收到 {!r}".format(
+            "/".join(_EPUB_INSPECT_MODES), mode))
+    return mode
+
+
+@tool(
+    name="epub_inspect",
+    summary="只读检查/定位 EPUB：mode=nav 解析 nav 树 / mode=validate 查 zip·nav·链接·锚点·opf-spine "
+            "合法性 / mode=locate 把 popo 块/页/查询词定位到 xhtml（find=false 即产物真丢的取证点）",
+    params={
+        "mode": {"type": "str", "required": True, "enum": ["nav", "validate", "locate"],
+                 "desc": "nav=解析 nav.xhtml；validate=合法性检查；locate=块/页/查询词定位"},
+        "epub_path": {"type": "str", "required": False,
+                      "desc": "EPUB 路径；缺省 workdir/epub 下唯一/最新 EPUB；locate 相对路径按 cwd/workdir 解析"},
+        "pages": {"type": "list[int]", "required": False,
+                  "desc": "仅 locate：可选 1-based 页码列表；逐页检查该页所有 popo 块是否能在 EPUB 里找到"},
+        "block_ids": {"type": "list[int]", "required": False,
+                      "desc": "仅 locate：可选 popo 块 id 列表；逐个检查是否能在 EPUB 里找到"},
+        "query": {"type": "str", "required": False,
+                  "desc": "仅 locate：可选在全书 xhtml 纯文本里搜压白 query（如残留标记 '$^{①}$'）"},
+        "max_hits": {"type": "int", "required": False, "default": 50,
+                     "desc": "仅 locate：query 命中最多返回条数"},
+    },
+    returns={
+        "mode": "str：nav|validate|locate（回显本次模式）",
+        "epub": "str：实际读取的 EPUB 路径",
+        # nav
+        "nav": "list[{depth, title, href}]（nav）",
+        "flat_count": "int（nav）",
+        "others": "list[str]（nav：同目录其它 EPUB，可选）",
+        # validate
+        "valid": "bool（validate）",
+        "issues": "list[{kind, detail}]（validate）",
+        "stats": "{xhtml_files, nav_links, broken_links}（validate）",
+        # locate
+        "blocks": "list[{block_id, page, type, content_snippet, found, files, nav_matches, note?}]；"
+                  "found=false 表示全书 xhtml 里找不到（真丢/改写），found=null 表示块过短不判"
+                  "（note='too_short'）（locate）",
+        "pages": "list[{page, blocks_total, found, missing:[{block_id,type,content_snippet}], files}]（locate）",
+        "query_hits": "list[{file, snippet}]（locate；snippet ≤120 字，压白文本坐标）",
+        "summary": "{requested_blocks, found_blocks, missing_blocks, requested_pages}（locate）",
+    },
+    tags=("epub", "render", "read"),
+)
+def epub_inspect(ctx, params):
+    mode = _epub_inspect_mode(params)
+    if mode in ("nav", "validate"):
+        given = [name for name in _EPUB_LOCATE_ONLY_PARAMS if name in params]
+        if given:
+            raise BcaError("mode={} 不接受参数 {}（属于 locate；未知参数一律拒绝）".format(
+                mode, ", ".join(given)))
+        sub_params = {}
+        if "epub_path" in params:
+            sub_params["epub_path"] = params["epub_path"]
+        impl = _nav_dump_impl if mode == "nav" else _validate_epub_impl
+        payload = impl(ctx, sub_params)
+    else:
+        payload = _locate_impl(ctx, params)
+    payload["mode"] = mode
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 工具：compare_epub_text（两版正文对比；独立工具，不并进三格式一致性）
+# ---------------------------------------------------------------------------
+
+@tool(
+    name="compare_epub_text",
+    summary="对比前后两版 EPUB 的正文：缺段归因为真丢失(real_loss)/边界位移(boundary)，给内容是否保住",
+    params={
+        "before": {"type": "str", "required": False,
+                   "desc": "可选：改前 EPUB 路径；缺省 ctx.archive_dir 下最新 epub_* 目录里的 EPUB"},
+        "after": {"type": "str", "required": False,
+                  "desc": "可选：改后 EPUB 路径；缺省 workdir/epub 下唯一/最新 EPUB"},
+        "max_samples": {"type": "int", "required": False, "default": 10,
+                        "desc": "各列表最多返回样例数（总数另见 *_total 字段）"},
+    },
+    returns={
+        "before": "str：改前 EPUB 路径",
+        "after": "str：改后 EPUB 路径",
+        "chars_before": "int：改前正文归一字符数",
+        "chars_after": "int：改后正文归一字符数",
+        "paragraphs_before": "int：改前正文段落数",
+        "paragraphs_after": "int：改后正文段落数",
+        "missing_paragraphs": "list[{snippet, reason:'real_loss'|'boundary'}]（≤max_samples）",
+        "missing_paragraphs_total": "int：缺失段落总数",
+        "added_paragraphs": "list[{snippet, reason:'real_added'|'boundary'}]（≤max_samples）",
+        "added_paragraphs_total": "int：新增段落总数",
+        "display_changes": "list[{before_snippet, after_snippet, ratio}]：只改显示形态的配对（≤max_samples）",
+        "display_changes_total": "int：只改显示形态的配对数",
+        "missing_5grams": "int",
+        "added_5grams": "int",
+        "missing_5gram_samples": "list[str]（≤max_samples）",
+        "added_5gram_samples": "list[str]（≤max_samples）",
+        "real_loss": "list[str]：真丢失段落样例（≤max_samples）",
+        "real_loss_total": "int：真丢失段落总数",
+        "content_preserved": "bool：无 real_loss 即 true（added 不判失败）",
+        "note": "str：比较口径说明",
+    },
+    tags=("epub", "read"),
+)
+def compare_epub_text(ctx, params):
+    return _text_diff_impl(ctx, params)
+

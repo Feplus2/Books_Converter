@@ -1,9 +1,15 @@
-"""mutate_tools.py — 受控改块：popo_update / popo_remove / popo_insert。
+"""mutate_tools.py — 受控改块：popo_update（update/unescape 两用）/ popo_remove / popo_insert。
 
 纪律：
 - dry_run 默认 true，只返回将要发生的改动；
 - 真写前自动快照 popo_blocks.json（可 rollback 恢复）；
-- popo_update 改 content 必须给 evidence（说明从哪份材料原样取回）；
+- popo_update：
+  - op=update（默认）改块字段，字段白名单 _ALLOWED_FIELDS；改 content 必须给 evidence，
+    只加风格注解（style/style_group）不需要 evidence；
+  - op=unescape 保守机械反转义 MinerU 工件（'\\$'→'$'、'\\_'→'_'），逐字段判断、
+    模糊则跳过（吸收旧 popo_unescape 工具，能力不丢）；
+  - style 写入前过 popo.styles 白名单（is_allowed_style）；未知 style 非空 -> BcaError
+    不写盘；空串/null = 清除字段；style_group 走 normalize_style_group 且超 64 字拒绝；
 - popo_remove 先归档被移除块（archive/removed_blocks_*.jsonl，内容可找回）
   再快照、再移除；所有 id 必须存在，全量校验后 all-or-nothing；
 - popo_insert 把 Stage1 里完好、被 Stage2 丢掉的块原样插回（content 只从
@@ -31,9 +37,23 @@ _ALLOWED_FIELDS = (
     "bbox",
     "contd",
     "image",
+    # 风格通道（第 5 场）：语义风格标注；写入前必须过 popo.styles 白名单
+    "style",
+    "style_group",
 )
 
+_UPDATE_OPS = ("update", "unescape")
+
 _CONTENT_EVIDENCE_MSG = "改 content 必须给 evidence：说明从哪份材料原样取回"
+
+#: style_group 上限（与 popo.styles.STYLE_GROUP_MAX_LEN 一致；超长拒绝写盘而不是静默丢弃）
+_STYLE_GROUP_MAX_LEN = 64
+
+#: 反转义白名单：只反转这两种 MinerU 转义工件
+_ESCAPE_DOLLAR = "\\$"
+_ESCAPE_UNDERSCORE = "\\_"
+#: unescape 的 skipped 明细上限（no_escape 通常成百上千，只留计数+少量明细）
+_MAX_SKIPPED_DETAIL = 300
 
 _PREVIEW_CHARS = 200
 
@@ -102,32 +122,72 @@ def _parse_ids(raw, key):
     return ids
 
 
-# ── popo_update ────────────────────────────────────────────────
+# ── 风格通道辅助（写侧校验；读侧判定在 popo/styles.py）───────
 
-@tool(
-    name="popo_update",
-    summary="受控修改 popo 块字段（type/level/content/bbox 等），带证据要求",
-    params={
-        "edits": {"type": "list[{id, set}]", "required": True,
-                  "desc": "要改的块与字段，例：[{id: 123, set: {level: 2}}]"},
-        "reason": {"type": "str", "required": True, "desc": "为什么改（写审计日志）"},
-        "evidence": {"type": "str", "required": False,
-                     "desc": "证据定位；改 content 时必填（从哪份材料原样取回）"},
-        "dry_run": {"type": "bool", "required": False,
-                    "desc": "true 只预览 diff 不写盘（默认 true）"},
-    },
-    returns={
-        "dry_run": "bool",
-        "changes": "list[{id, field, before, after}]",
-        "backup": "str|null 快照名",
-        "written": "bool",
-    },
-    tags=("popo", "write"),
-)
-def popo_update(ctx, params):
+#: 清洗字段的哨兵：写入时把字段从块上移除（空串/null=清除）
+_CLEAR_FIELD = object()
+
+
+def _style_api():
+    """懒加载 popo.styles（仓库根的 popo 包）；不可用时返回 None（style 写入被拒绝）。"""
+    try:
+        from popo import styles
+    except Exception:  # noqa: BLE001 —— 依赖不可用是可控失败，不猜
+        return None
+    return styles
+
+
+def _checked_style(value):
+    """校验 style 写入值：None/空串 -> 清除；合法白名单 -> 规范名；其余 BcaError。"""
+    if value is None:
+        return _CLEAR_FIELD
+    if not isinstance(value, str):
+        raise BcaError(
+            "style 必须是字符串或 null（null/空串=清除字段），收到 {}".format(
+                type(value).__name__))
+    text = value.strip()
+    if not text:
+        return _CLEAR_FIELD
+    api = _style_api()
+    if api is None:
+        raise BcaError("popo.styles 不可用（需在仓库根目录运行），拒绝写入 style")
+    if not api.is_allowed_style(text):
+        allowed = ", ".join(sorted(api.ALLOWED_STYLES))
+        raise BcaError(
+            "未知 style {!r}，拒绝写盘；白名单: {}（空串/null=清除字段；"
+            "拿不准不要标，宁可不标）".format(value, allowed))
+    return api.normalize_style(text)
+
+
+def _checked_style_group(value):
+    """校验 style_group 写入值：None/空串 -> 清除；字符串去空白后 ≤64 字；其余 BcaError。"""
+    if value is None:
+        return _CLEAR_FIELD
+    if not isinstance(value, str):
+        raise BcaError(
+            "style_group 必须是字符串或 null（null/空串=清除字段），收到 {}".format(
+                type(value).__name__))
+    text = value.strip()
+    if not text:
+        return _CLEAR_FIELD
+    if len(text) > _STYLE_GROUP_MAX_LEN:
+        raise BcaError("style_group 超过 {} 字符（收到 {} 字），拒绝写盘".format(
+            _STYLE_GROUP_MAX_LEN, len(text)))
+    api = _style_api()
+    if api is None:
+        raise BcaError("popo.styles 不可用（需在仓库根目录运行），拒绝写入 style_group")
+    group = api.normalize_style_group(text)
+    if group is None:
+        raise BcaError("style_group 非法（规范化后为空/超长），拒绝写盘")
+    return group
+
+
+# ── popo_update：op=update ─────────────────────────────────────
+
+def _popo_update(ctx, params):
     edits = params.get("edits")
     if not isinstance(edits, list) or not edits:
-        raise BcaError("edits 必须是非空数组")
+        raise BcaError("op=update 必须给非空 edits（要改的块与字段）")
     reason = _require_str(params, "reason")
     evidence = params.get("evidence")
     if evidence is not None and not isinstance(evidence, str):
@@ -135,7 +195,7 @@ def popo_update(ctx, params):
     evidence = evidence.strip() if isinstance(evidence, str) else ""
     dry_run = _get_bool(params, "dry_run", True)
 
-    # 全量校验（字段白名单/块存在性/证据），任何一条非法都不动作
+    # 全量校验（字段白名单/style 白名单/块存在性/证据），任何一条非法都不动作
     normalized = []
     for i, edit in enumerate(edits):
         if not isinstance(edit, dict):
@@ -159,7 +219,15 @@ def popo_update(ctx, params):
                     ", ".join(bad_fields), ", ".join(_ALLOWED_FIELDS)))
         if "content" in fields and not evidence:
             raise BcaError(_CONTENT_EVIDENCE_MSG)
-        normalized.append((block_id, fields))
+        cleaned = {}
+        for field, raw_value in fields.items():
+            if field == "style":
+                cleaned[field] = _checked_style(raw_value)
+            elif field == "style_group":
+                cleaned[field] = _checked_style_group(raw_value)
+            else:
+                cleaned[field] = raw_value
+        normalized.append((block_id, cleaned))
 
     by_id = _index_blocks(ctx.popo_blocks)
     missing = sorted({block_id for block_id, _fields in normalized
@@ -168,17 +236,23 @@ def popo_update(ctx, params):
         raise BcaError("块不存在: {}（未做任何改动）".format(
             ", ".join(str(i) for i in missing)))
 
-    # 在副本上应用，生成 before/after diff
+    # 在副本上应用，生成 before/after diff（清除字段：after=null）
     work = copy.deepcopy(ctx.popo_blocks)
     work_by_id = _index_blocks(work)
     changes = []
     for block_id, fields in normalized:
         block = work_by_id[block_id]
         for field, value in fields.items():
-            changes.append({"id": block_id, "field": field,
-                            "before": copy.deepcopy(block.get(field)),
-                            "after": value})
-            block[field] = copy.deepcopy(value)
+            if value is _CLEAR_FIELD:
+                changes.append({"id": block_id, "field": field,
+                                "before": copy.deepcopy(block.get(field)),
+                                "after": None})
+                block.pop(field, None)
+            else:
+                changes.append({"id": block_id, "field": field,
+                                "before": copy.deepcopy(block.get(field)),
+                                "after": copy.deepcopy(value)})
+                block[field] = copy.deepcopy(value)
 
     if dry_run:
         return {"dry_run": True, "changes": changes, "backup": None,
@@ -189,13 +263,200 @@ def popo_update(ctx, params):
     ctx.invalidate()
     ctx.record_action(
         "popo_update",
-        {"reason": reason, "evidence": evidence,
+        {"op": "update", "reason": reason, "evidence": evidence,
          "ids": sorted({block_id for block_id, _f in normalized})},
         "改 popo 块 {} 处（{}）".format(len(changes), reason),
         extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
     return {"dry_run": False, "changes": changes,
             "backup": snapshot["snapshot"], "written": True,
             "backup_dir": snapshot["dir"]}
+
+
+# ── popo_update：op=unescape（吸收旧 popo_unescape）───────────
+
+def _unescape_text(text):
+    """返回 (new_text, skip_reason)；skip_reason 非 None 表示不动作。"""
+    has_dollar = _ESCAPE_DOLLAR in text
+    has_underscore = _ESCAPE_UNDERSCORE in text
+    if not has_dollar and not has_underscore:
+        return None, "no_escape"
+    if has_dollar:
+        # 去掉 '\\$' 工件后仍有裸 '$' -> 可能是行内数学混排，机械替换不安全
+        if "$" in text.replace(_ESCAPE_DOLLAR, ""):
+            return None, "ambiguous_math"
+    new_text = text.replace(_ESCAPE_DOLLAR, "$").replace(_ESCAPE_UNDERSCORE, "_")
+    if new_text == text:
+        return None, "no_escape"
+    return new_text, None
+
+
+def _summarize_skipped(skipped):
+    """skipped 摘要：非 no_escape 优先保留明细，no_escape 只留计数+少量样本。"""
+    counts = {}
+    for item in skipped:
+        counts[item["reason"]] = counts.get(item["reason"], 0) + 1
+    detailed = [item for item in skipped if item["reason"] != "no_escape"]
+    routine = [item for item in skipped if item["reason"] == "no_escape"]
+    room = max(_MAX_SKIPPED_DETAIL - len(detailed), 0)
+    kept = detailed + routine[:room]
+    return kept, counts, len(kept) < len(skipped)
+
+
+def _popo_unescape(ctx, params):
+    ids = params.get("ids")
+    requested_ids = _parse_ids(ids, "ids") if ids is not None else None
+    fields = params.get("fields", ["content"])
+    if not isinstance(fields, list) or not fields:
+        raise BcaError("fields 必须是非空字符串数组")
+    clean_fields = []
+    for field in fields:
+        if not isinstance(field, str) or not field.strip():
+            raise BcaError("fields 必须是非空字符串数组")
+        field = field.strip()
+        if field not in clean_fields:
+            clean_fields.append(field)
+    reason = _require_str(params, "reason")
+    evidence = _require_str(params, "evidence")
+    dry_run = _get_bool(params, "dry_run", True)
+
+    blocks = ctx.popo_blocks
+    by_id = _index_blocks(blocks)
+    if requested_ids is not None:
+        missing = sorted(block_id for block_id in requested_ids
+                         if block_id not in by_id)
+        if missing:
+            raise BcaError("块不存在: {}（未做任何改动）".format(
+                ", ".join(str(i) for i in missing)))
+        targets = [by_id[block_id] for block_id in requested_ids]
+    else:
+        targets = list(blocks)
+
+    changes = []
+    skipped = []
+    for block in targets:
+        if not isinstance(block, dict):  # 数据异常块不动作
+            skipped.append({"id": None, "field": None, "reason": "block_not_object"})
+            continue
+        block_id = block.get("id")
+        for field in clean_fields:
+            value = block.get(field)
+            if not isinstance(value, str):
+                skipped.append({"id": block_id, "field": field,
+                                "reason": "field_missing"})
+                continue
+            new_value, skip_reason = _unescape_text(value)
+            if skip_reason is not None:
+                skipped.append({"id": block_id, "field": field,
+                                "reason": skip_reason})
+                continue
+            changes.append({"id": block_id, "field": field,
+                            "before": value, "after": new_value})
+
+    skipped_detail, skipped_counts, skipped_truncated = _summarize_skipped(skipped)
+    skip_meta = {"skipped": skipped_detail,
+                 "skipped_counts": skipped_counts,
+                 "skipped_total": len(skipped),
+                 "skipped_truncated": skipped_truncated}
+
+    if dry_run:
+        return {"dry_run": True, "changes": changes, **skip_meta,
+                "backup": None, "written": False}
+
+    if not changes:
+        return {"dry_run": False, "changes": [], **skip_meta,
+                "backup": None, "written": False,
+                "note": "没有可安全反转义的字段，未写盘"}
+
+    work = copy.deepcopy(blocks)
+    work_by_id = _index_blocks(work)
+    for change in changes:
+        work_by_id[change["id"]][change["field"]] = change["after"]
+
+    snapshot = create_snapshot(ctx, label="popo_update:unescape",
+                               files=[_POPO_NAME])
+    write_json_atomic(ctx.popo_blocks_path, work)
+    ctx.invalidate()
+    ctx.record_action(
+        "popo_update",
+        {"op": "unescape", "reason": reason, "evidence": evidence,
+         "ids": sorted({change["id"] for change in changes})},
+        "反转义 popo 字段 {} 处（{}）".format(len(changes), reason),
+        extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
+    return {"dry_run": False, "changes": changes, **skip_meta,
+            "backup": snapshot["snapshot"], "written": True,
+            "backup_dir": snapshot["dir"]}
+
+
+# ── popo_update：一个工具两用（op=update|unescape）─────────────
+
+_POPO_UPDATE_ONLY_PARAMS = ("edits",)
+_POPO_UNESCAPE_ONLY_PARAMS = ("ids", "fields")
+
+
+def _update_op(params):
+    op = params.get("op", "update")
+    if not isinstance(op, str):
+        raise BcaError("op 必须是字符串（update/unescape），收到 {}".format(
+            type(op).__name__))
+    op = op.strip()
+    if op not in _UPDATE_OPS:
+        raise BcaError("op 只允许 {}，收到 {!r}".format("/".join(_UPDATE_OPS), op))
+    return op
+
+
+@tool(
+    name="popo_update",
+    summary="受控改 popo：op=update 改块字段（type/level/content/bbox/style/style_group 等，"
+            "改 content 要 evidence，style 过白名单）/ op=unescape 保守机械反转义 MinerU 工件",
+    params={
+        "op": {"type": "str", "required": False, "default": "update",
+               "enum": ["update", "unescape"],
+               "desc": "update=改块字段（默认）；unescape=保守机械反转义（'\\$'→'$'、'\\_'→'_'）"},
+        "edits": {"type": "list[{id, set}]", "required": False,
+                  "desc": "仅 op=update：要改的块与字段，例：[{id: 123, set: {level: 2}}]；"
+                          "style/style_group 传 null 或空串=清除字段"},
+        "ids": {"type": "list[int]", "required": False,
+                "desc": "仅 op=unescape：只处理这些块 id（缺省扫描全部块）"},
+        "fields": {"type": "list[str]", "required": False, "default": ["content"],
+                   "desc": "仅 op=unescape：要处理的文本字段（默认 ['content']）"},
+        "reason": {"type": "str", "required": True, "desc": "为什么改（写审计日志）"},
+        "evidence": {"type": "str", "required": False,
+                     "desc": "证据定位；op=update 改 content 时必填，op=unescape 时必填"},
+        "dry_run": {"type": "bool", "required": False,
+                    "desc": "true 只预览 diff 不写盘（默认 true）"},
+    },
+    returns={
+        "op": "str：update|unescape（回显本次操作）",
+        "dry_run": "bool",
+        "changes": "list[{id, field, before, after}]；清除字段时 after=null",
+        "backup": "str|null 快照名",
+        "written": "bool",
+        "backup_dir": "str（真写时的快照目录）",
+        "skipped": "list[{id, field, reason}]（unescape；no_escape/ambiguous_math/"
+                   "field_missing，非 no_escape 优先保留、上限 300）",
+        "skipped_counts": "dict reason -> count（unescape）",
+        "skipped_total": "int 跳过字段总数（unescape）",
+        "skipped_truncated": "bool skipped 明细是否被截断（unescape）",
+        "note": "str（unescape 没有可安全反转义字段时的说明）",
+    },
+    tags=("popo", "text", "write"),
+)
+def popo_update(ctx, params):
+    op = _update_op(params)
+    if op == "update":
+        given = [name for name in _POPO_UNESCAPE_ONLY_PARAMS if name in params]
+        if given:
+            raise BcaError("op=update 不接受参数 {}（属于 unescape；未知参数一律拒绝）".format(
+                ", ".join(given)))
+        payload = _popo_update(ctx, params)
+    else:
+        given = [name for name in _POPO_UPDATE_ONLY_PARAMS if name in params]
+        if given:
+            raise BcaError("op=unescape 不接受参数 {}（属于 update；未知参数一律拒绝）".format(
+                ", ".join(given)))
+        payload = _popo_unescape(ctx, params)
+    payload["op"] = op
+    return payload
 
 
 # ── popo_remove ────────────────────────────────────────────────

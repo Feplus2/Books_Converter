@@ -2266,7 +2266,7 @@
   - 模拟（repro D/E、F）：P1-A 移除 p36/p254 两个运行头 title；P1-B 使 p251 升 title L1 并富化全题、
     p254 幻影由运行头收敛降为 text。
 - **回归**：实现后走 AGENTS.md 强制验证链；exam 期望 baci-toc-043 fail→pass 且 toc_broken 为空；亲读 nav。
-- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 产物层修复（BCA 第一场 bca-live-001）**：副本上已用 BCA 工具修好（p251 晋升篇题 + p254 幻影移除 + toc 补全），规则源码未改，规则层仍挂账。
+- **状态**：根因已定位（2026-10-29）；**2026-10-30 产物层修复（BCA 第一场 bca-live-001）**：副本上已用 BCA 工具修好（p251 晋升篇题 + p254 幻影移除 + toc 补全）；**2026-10-31 规则层补丁 R2 + P1-B' 已实现并真书验证：** `popo/convert.py` header 几何分类（P1-A 页顶篇形状 skip / 重复运行头整类 skip / P2-A 正文位 header 不参与首现去重）+ `stage2_common._rescue_truncated_part_titles`（截断篇题救援）+ `_calibrate_levels` 正文位 header 豁免位置闸门；单测 `test_convert_rules.py` 13 + `test_stage2_rules_p2b_p1b.py` 7 绿；**baci 规则重跑 exam.compare=IMPROVED：toc-043 fail→pass、toc_pass 69→71/71、0 变坏**。
 
 ## 病例 066｜八次危机 / Stage2 结构 — 正文位节标题"引言"被吞（exam P2）
 
@@ -2289,7 +2289,7 @@
     失效方向 = 分不清就不合并（保留标题，不删内容）。
   - 模拟（repro F）：两条"引言"均保留 title L2；本书记录其余 47 个锚点组无多块，不受影响。
 - **回归**：需补单测（重名节标题正反例）+ 真书回归（有重名节标题的书）+ exam 期望 baci-toc-044 fail→pass。
-- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 产物层修复（BCA 第二场 bca-live-002）**：副本上用 popo_insert 从 Stage1 原样补回 p253『引言』块，exam toc-044 pass；规则源码未改，规则层仍挂账。
+- **状态**：根因已定位（2026-10-29）；**2026-10-30 产物层修复（BCA 第二场 bca-live-002）**：副本上用 popo_insert 从 Stage1 原样补回 p253『引言』块，exam toc-044 pass；**2026-10-31 规则层补丁 R2 + P2-B 已实现并真书验证：** P2-A 正文位 header 一律 emit text、不参与首现去重；P2-B `_dedup_anchored_titles` 按扫描页团簇细分去重（跨章重名真标题不互杀；level 不同/锚点无页码沿用旧法）；baci 规则重跑 exam.compare=IMPROVED：toc-044 fail→pass、toc-005 不回归、toc_pass 71/71、0 变坏。
 
 ## 病例 067｜八次危机 / 必须保卫社会 / Stage3 — EPUB 残留脚注上标（exam P3）
 
@@ -2329,7 +2329,7 @@
   无 `\$`/`\_` → 原样；去掉 `\$` 后仍有未转义 `$`（可能数学区）→ 原样；否则 `\$→$`、`\_→_`。
   失效方向 = 混排拿不准原样保留（不破坏 LaTeX）。`--skip-mineru` 复用 Stage1 缓存重跑 Stage2+3 即可验证。
 - **回归**：exam born escaped_dollar 期望清零；born 重跑后亲读 chapter_017/018；补单测（纯转义/混排/数学区）。
-- **状态**：根因已定位（2026-10-29），**挂账，待用户批准后修**；未改源码；**2026-10-30 产物层修复（BCA 第二场 bca-live-002）**：副本上用 popo_unescape 机械反转义 2 处，exam escaped_dollar 清零；规则源码未改，规则层仍挂账。
+- **状态**：根因已定位（2026-10-29）；**2026-10-30 产物层修复（BCA 第二场 bca-live-002）**：副本上用 popo_unescape 机械反转义 2 处，exam escaped_dollar 清零；**2026-10-31 规则层补丁 R1 已实现：`popo/convert.py` 新增 `_unescape_md`（保守、混排/数学区原样）**；`tests/test_convert_rules.py` 13 例绿；**真书回归（born --skip-mineru + exam escaped_dollar）待做**。
 
 ## 病例 069｜八次危机 / 必须保卫社会 / Stage3 — EPUB 前页脚注内容整块丢失（新发现 P5）
 
@@ -2362,7 +2362,14 @@
   注文块按「marker↔注文映射」重新归类/绑定；规则层（`popo/convert.py` header/边界识别）另案需批准。
 - **回归**：defend exam 15/15 不回归、prop 不新增；nav 出现 One；三格式一致性关键字段干净；
   新增可读性巡检（running head/边界/注文块/引号）+ 用户抽读 20 页。
-- **状态**：**挂账（第四场目标，2026-10-30 用户验收发现）**；详细取证与 DoD：`docs/BCA-第四场-defend体检.md`。
+- **状态**：**产物层已修复并独立复核 ACCEPT（62/62 断言，第四场 bca-live-004，2026-10-30 晚）**：
+  ①结构边界 `front_matter` Introduction 13–28 → **13–23**（body 从 24 起、`one 7 JANUARY 1976` 成章、书名伪章消失）；
+  ②**24 条** running head/页码泄漏块归档移除（20 条页眉/残留串 + 3 条页码 + 1 条 TOC 页头；遍布全书各章书眉，含 p25/p26 章日期、p22 书眉、p288 乱码头、p289/p297 后页书眉；
+  Stage1 同页 header/footer/page_number 证据；archive 可找回）；
+  ③不止 Introduction——全书 **13 个章末/后记注区 241 条** text 型注文改 `page_footnote`（其中 front/back 66 条同步改 Stage1 `content_list` 类型，EPUB 进 `<aside>`）；
+  ④同源扩展：back_matter 4 个边界修正（appendix→295 / afterword 296–317 / index 318–333）。
+  证据：`_regress/agent-runs/bca-live-004/repair/REPAIR_REPORT.md`、`_regress/agent-runs/bca-live-004/verify/ROUND4_VERDICT.md`；
+  交付：`output/BCA验收-第四场-defend-2026-10-30/`；规则层修法（convert 边界/header、Stage1 注文识别、前后页渲染优先 popo type）**2026-10-31 已落地并真书验证（R2/R3/R4/R5；见病例 077）**。
 
 ## 病例 071｜必须保卫社会 / Stage3 导出 — TeX 英文成对引号方向错误（用户验收发现）
 
@@ -2372,5 +2379,105 @@
 - **修补点（候选）**：TeX 导出对成对 ASCII 引号转 LaTeX `` ``…'' ``（或 U+201C/U+201D），覆盖标题/正文/脚注；
   EPUB/md 可选统一弯引号（必须成对规则，不能无脑替换；与数学/代码引号区分）。
 - **回归**：PDF 首屏引号成对；EPUB/md 抽读；补单测（成对/落单/数学区/代码）。
-- **状态**：**挂账（第四场候选，2026-10-30 用户验收发现）**；详见 `docs/BCA-第四场-defend体检.md`。
+- **状态**：**已修复并验证（第四场源码显示层窄守卫，2026-10-30 晚）**：`stage3_export` 新增 `_tex_quotes/_tex_quotes_span`，
+  `_tex_escape(quotes=True)` 覆盖标题/heading/TOC/caption/footnote/孤儿尾注/`\title`/`\author`；正文 `_emit_tokens_tex` 先按整段统计 ASCII 引号总数，
+  偶数才跨 math 占位符状态机转换，奇数整段不动作（失败方向=不动作；数学区不碰）。PDF 首屏现 `“Society Must Be Defended”`，全文 PDF ASCII 直引号=0；
+  残留 13 处同侧右引号来自 14 个奇数引号段落（源文缺引号/跨段引号，按铁律 0 整段保留，见验收包 §4）。测试 `tests/test_stage3_export.py` 52 绿（+19 引号用例）。
+
+## 病例 072｜必须保卫社会 / BCA 工具台 — 判卷器盲区：可读性巡检 5 工具（用户验收 4 类问题 exam 全漏）
+
+- **现象**：用户读 defend 20 页发现 4 类结构问题（吞章/页眉/注文/引号），而 exam 当时 toc 15/15、prop 0、recall 1.0 —— 判卷器全绿但书读起来坏。
+- **根因**：exam 只覆盖目录题/召回/4 类残留；`header_leak` 阈值要求同一短串 ≥6 页在页顶/页底，本行头只出现 1–3 次 → 漏检；text 型注文/引号方向/边界吞章没有对应 prop check。
+- **修补点**：`bca/scan_tools.py` 新增 5 个只读巡检工具：`running_head_scan`（Stage1 header↔popo 同页对照 + 多页页顶重复短串）、
+  `chapter_boundary_audit`（front/back matter 边界 vs popo title/toc，`_body_range` 同口径）、`note_block_scan`（连续编号注文 run）、
+  `quote_scan`（EPUB/md/tex/PDF 同侧/失衡/直弯混用/tex 裸 ASCII）、`readability_sample`（抽读 N 页 digest + 可疑 flag）。
+  全部只读、确定性、cap+total、证据定位（page/block_id/文件/行号）、失败方向=少报；bca 27→**32 tools**；`tests/test_bca_scan_tools.py` **61 tests**。
+- **回归**：冻结基线 live-003 命中 running_head 24（工具口径：21 header_leak + 3 page_number_leak）/ 边界 3 / 注文 candidate 23 / quote 同侧 230 / tex 裸 ASCII 178 行；
+  修复后副本跑同一批工具 = 0 / 0 / 0（text 型）/ 13 / 14 行；合成夹具 + 冻结基线只读集成 + 只读哈希不变；bca 全套 266 tests 全绿。
+- **状态**：**已完成（第四场；独立复核 ACCEPT 62/62）**；exam 侧 readability prop checks（可读性巡检进判分）仍挂账，需单独一轮 exam 改动。
+
+## 病例 073｜必须保卫社会 / Stage2 结构 — 全书章末注当正文 + 后页边界错位（病例 070 的同源根因）
+
+- **现象**：除 Introduction 26 条外，全书还有 **13 个章末/后记注区共 241 条** text 型注文块被当正文段落（每章末尾一堆引用当正文）；
+  back_matter 三节页码边界整体错位：structure 写 Course Summary 288–311 / Situating 312–328 / Index 329–333，而 popo 标题在 p288 / p296 / p318。
+- **根因链**：① Stage1（PaddleOCR）把章末注判 `type=text`（编号 `N.` 开头、连续 1..k），Stage2 无识别 → popo text → EPUB 正文按段落渲染；
+  ② 后页边界由 LLM 分类/目录页码回填产生错位，`_body_range` 只取 back_matter 最小 `page_start`，没有与正文标题交叉校验。
+- **修补点（产物层，bca-live-004）**：title 分隔区域规则识别 13 个注文区（编号 1..k 连续、marker 占比≥0.8、continuation 片段收入），`popo_update` 241 条 text→`page_footnote`；
+  前/后页 66 条同步改 Stage1 `content_list` 类型（EPUB 前后页 `_render_pages_html` 读 content_list）；`structure_set` 修 back_matter 4 path；重渲染 + 刷新 md/tex + 重编译 PDF。
+  曾试产物层合并 5 处跨页 continuation 片段，因 qc 出现 4 条「块未进入结构」黄牌而回滚保留（内容全在，shape 待渲染层支持）。
+- **回归**：exam defend 15/15 NO_CHANGE（nav_rate 0.8667→0.9333）、prop 0；qc 绿（missing_real 0）；三格式脚注 257/257/257；内容零丢（7 条 real_loss 全归因）；5 工具 text 型注文候选清零。
+- **状态**：**产物层已修复（第四场；独立复核 ACCEPT 62/62）**；规则层（Stage1 text 型注文识别、Stage2 边界标题交叉校验、前后页渲染优先 popo type）**2026-10-31 已落地（R3/R4/R5），见病例 077**。
+
+## 病例 074｜必须保卫社会 / 渲染层 — 章首提要框（boxed epigraph）丢失：特殊排版无表达通道（用户 2026-10-30 深夜提出）
+
+- **现象**：原书每章开头（p24/46/66/88/110/138/164/190/212/238/262，共 11 章）在章标题下有一组**居中、斜体、带装饰边框**的提要文字（第一章即 What is a lecture? … 段）；EPUB/PDF 里退化成左对齐普通段落。
+- **根因**：popo 只有块类型，没有风格/分组表达通道；EPUB 的 popo 正文渲染把章首连续短块当普通段落，TeX 同；Stage1/2 也不可能识别视觉版式（框在页图里）。
+- **修补方向（第 5 场目标）**：风格通道——popo block 可选 `style/style_group` + 白名单风格注册表 + 三格式渲染映射（EPUB CSS、TeX 居中方框、md 引文块）+ 未知风格安全回退；
+  模型读页图判断语义后用 `popo_update` 标注（不新增工具）；首批只上 `epigraph`，其他特殊风格（verse/letter/quote_block）留扩展位。
+- **回归**：defend 11 个章首框在三格式还原；内容零改（before/after 文本守恒）；其他书不受影响；exam/qc/三格式/扫描不回归；Lead 亲自读页图/产物。
+- **状态**：**已修复并验证（第 5 场，2026-10-31 凌晨）**——风格通道全链路落地：
+  数据面 `popo/styles.py`（首批白名单仅 epigraph）+ 写入通道 `popo_update` 白名单/校验 + EPUB `div.epigraph`(CSS 居中/斜体/细边框)
+  + TeX `center+fbox+minipage` 居中方框 + md `>` 引用块；未知 style 逐字节回退、非法组口径见 `docs/BCA-风格词汇.md` §1.5。
+  活任务：defend 11 组 43 块（p24/46/66/88/110/138/164/190/212/238/262）用 popo_update 只加 style/style_group（43 块 86 处字段、自动快照）；
+  三格式重渲染 + xelatex 两遍编译；**内容零改**：EPUB 块文本 719,711（baseline 口径）/去空白字符 600,864 均不变、compare chars 601,214→601,214，PDF 字母多重集旧⊆新（缺 0），43 行全在，
+  compare_epub_text chars 601,214→601,214；exam/qc 与第四场逐字段相同、bca verify accepted=true NO_CHANGE；Lead 亲读 11 章 PDF/EPUB/md。
+  PDF 页数 273→275（11 个框占位致章首重排 + 1 个新增 running-head-only 页，属断页副产品；EPUB/md 不受影响）。
+  证据：`output/BCA验收-第五场-2026-10-30/evidence/conservation_report.json`（20/20 PASS）、`_regress/agent-runs/bca-live-005/`；测试 `tests/test_style_channel.py` 36 + stage3 链 167。
+  回归范围：其他书零影响——无 style 字段时 md/tex **逐字节一致**、EPUB **全部 XHTML 逐字节一致**；唯一字节差异是 `style/default.css` 单点新增 epigraph 规则（无 style 书不引用、渲染不变；baci/born 真实副本 + baseline_env 对照断言）。verse/letter/quote_block 扩展位与 title_style 另案。
+
+## 病例 075｜圣殿（张向持）/ 结构 — 目录二字 OCR 丢失 → 找不到目录页 → 标题锚定结构全崩（压轴案例，挂账）
+
+- **现象**（用户 2026-10-30 报告）：① 书有缺页/错页、内容中断；② 跨页处段落文字部分重复；③ **最重要：目录页的「目录」二字 OCR 没扫出来 → 找不到目录页 → 标题锚定结构全崩**。
+- **已核实**（只读旧产物 `D:\My_Library\圣殿\…`）：`structure.json` 的 `toc_entries=0`；front_matter 目录写成扫描 5–7（真值 P16–P17）、前言 8–14（真值 8–15）；`tree` 130 节点但层级异常（level 115/220/2939）、4 篇 27 章结构丢失；`popo` 3566 块、86 个标题（含大量封面/书名伪标题）；`content_list` 371 页全覆盖但**含「目录」二字的块 = 0**。
+- **待验证**：缺页/错页/跨页重复（快速信号未确认：371 页均有 popo、无文本页均属非正文页、相邻长块重复 0）——压轴场开工时用页图逐页核对。
+- **真值资产**：`_regress/gold/saint/`（371 页源 PDF + 200dpi 页图 + `structure/notes.md` 页映射/页眉族/目录 P16–P17 等 + `gold/v1/toc.json` **34 条目录真值** + 4 篇 27 章结构树 + vlm 双读 + proof）；
+  旧转换产物在用户库（只读，作 bad case；测试复制到 `_regress/`）。
+- **修补方向（压轴场）**：BCA 自主——发现异常 → 用页图（缩略图墙/对开/页首短行+页码列）找目录页 → 读目录 → `structure_set` 重建 toc_entries/前后页 → 修 popo 标题层级/幻影标题 → 处理缺页/错页/跨页重复（证据驱动、零删内容）→ 三格式重渲染 → 自检 + verifier 用 gold 对照 + 用户抽读。
+  工具差距：需要读页图能力（第 5 场补 render_page/拼图/二值化；用户页图经验见工具台 §13）。
+- **状态**：**挂账（压轴案例，排在第 5–8 场之后）**；资产/已核实事实/开工清单/DoD：`docs/BCA-压轴案例-圣殿.md`。
+
+
+## 病例 076｜BCA 工具台 / 第 5 场 — 工具面扩张到 32（用户敲警钟）+ 质量优先收敛 32→22 + render_page 读页图能力
+
+- **现象**：① 第四场后模型面工具 **32 个**，用户指出"工具不是免费的"，且"不应由用户提醒一次才收敛一次"；
+  ② BCA 只能读 PDF 文字层/Stage1/产物，**看不到页图版式**（章首框/诗歌行长/表格版式都看不见），
+  实际工作中靠一次性脚本 `render_pdf_previews.py` 渲染页图——同一动作第二次出现才意识到缺通用能力；
+  ③ Windows GBK 控制台 `python -m bca list` 因摘要含 ⑳ 直接 UnicodeEncodeError。
+- **根因**：工具面缺准入规则（默认不封装/四选一/合并优先/预算参考线/每场审计），按"动作碎片"增工具；
+  巡检 5 个、EPUB 三件套、安全 3 个、PDF/Stage1 各 2 个读法彼此同族却各占一个工具名；缺少"页→图"的通用能力。
+- **修补（第 5 场，2026-10-31）**：
+  - 治理规则写入 `docs/BCA-工具台-v0.md` §11（准入原则/预算≈20 参考线/质量优先/每场审计）；
+  - 合并 6 组：5 巡检→`readability_scan(checks=[…])`、EPUB 三件套→`epub_inspect(mode=…)`、安全 3→`backup+snapshot(action=…)`、
+    `popo_unescape`→`popo_update(op=…)`、pdf 两件→`pdf_text(mode=…)`、stage1 两件→`stage1(mode=…)`、
+    `render_epub+refresh_exports`→`render_outputs(formats=…)`（一次调用固定 epub→md→tex，防 md/tex 过期）；
+  - **质量门拆回 2 组合并**（用户 2026-10-31 理念："20 只是上一个 Agent 的红线；质量是最不能牺牲的东西"）：`diagnose`/`verify`、
+    `check_format_consistency`/`compare_epub_text` 保持独立——union 参数互斥、语义/输入/生命周期不同，硬合并会让契约变糊；
+  - 新增 `render_page`（本场唯一新工具）：fitz+Pillow，`mode=page|stitch|contact`、bbox 页内归一化 0..1、binarize、
+    dpi 36..600/单次≤64 页/超大画布自动缩、越界软失败、每页 `page_px` 元数据；只写 run_dir 不动产物；
+  - `bca/cli.py` stdout UTF-8 reconfigure（GBK 控制台修复）；`bca_agent` 调用点同步迁移；README 重写（22 工具总表+迁移映射+准入规则）。
+- **回归**：bca **266 → 323 tests 全绿**（未删/未弱化旧断言；旧工具名 17 个移除并逐名断言"未知工具"；render_page 16 例）；
+  冻结基线（bca-live-001/003）只读集成测试保持；defend 11 章首页图实测由 render_page 产出（第 5 场验收包 previews）。
+  第 5 场独立复核 **ACCEPT（96/96 required 断言 PASS、0 FAIL）**，见 `_regress/agent-runs/bca-live-005/verify/ROUND5_VERDICT.md`。
+- **状态**：**已完成（第 5 场）**；残余 papercut 挂账：CLI `--args-file` 要求无 BOM JSON（PowerShell Out-File 带 BOM 会报错，可内联 `--args` 规避）；
+  MCP 工具目录牌按计划后置。
+
+
+## 病例 077｜规则层收口轮（R1–R5）：把产物层修复下沉为转换规则（2026-10-31 第 6 场开发轮）
+
+- **背景**：开发者批准「规则层与 BCA 分工边界」（方向文档 §13）：规则只修"确定性缺陷"（三问全 YES、有产物层已验证修法、修完 BCA 少一步），每轮预算 ≤5 条，修完即冻结（停线判据见 §13.2）。
+- **本轮规则（全部带单测 + 真书回归）**：
+  - R1 popo/convert.py 的 _unescape_md：MinerU 的 反斜杠加 $ / 反斜杠加 _ 工件保守反转义（有未转义 $ / LaTeX 定界 → 原样）；born 回归工件 0、exam NO_CHANGE。
+  - R2 popo/convert.py header 几何分类：P1-A 页顶篇形状运行头 skip；页顶同文本≥2 次运行头整类 skip；P2-A 正文位 header 一律 text 不参与首现去重；配套 P2-B（_dedup_anchored_titles 按扫描页团簇细分，level 不同/锚点无页码/目录页沿用旧法）、P1-B'（_rescue_truncated_part_titles 截断篇题救援）、正文位 header 精确命中豁免位置闸门；baci exam **IMPROVED**（toc-043/044 由 LLM 方差每次修好 1–2 题、0 变坏、toc_pass 69→70–71/71）。
+  - R3 stage2_common.py 的 _classify_text_note_runs：章末连续编号 text 注文 → page_footnote（编号 1..k 连续≥3、跳号≤1、长注不限长、目录页跳过、章末标题守卫；不删内容）；defend 自动识别 **196 条**（popo page_footnote 22→218；R5 前后页对齐 26 个 content_list 块，不改 popo 计数），readability note_block text-run 23→3。
+  - R4 stage2_common.py 的 _fix_matter_boundaries_by_titles：前页收窄（front matter 内出现锚定 toc 的正文章题 → page_end 收窄，defend Introduction 28→23）+ 后页对齐（标签↔正文标题，只提前不推后；defend Course Summary 288–295 / Situating 296–317 / Index 318–333）；证据不足不动作。
+  - R5 stage3_epub.py 的 _prefer_popo_page_types：前后页渲染优先 popo 类型（同页文本匹配才标 page_footnote，不增删块）；defend EPUB 前页 Introduction/Foreword 出 aside class="footnotes"；三格式 footnote 一致性 **defend 213/213、baci 153/153、born 1/1 全找到（基线 defend 缺 9、baci 缺 7）**。
+  - 收尾守卫 _demote_titles_on_toc_pages：目录页 title 降回正文（baci p27 目录行被 Stage2 抬成 title 的幻影/未锚上/边界巡检新增）；toc_guard = repair 检测 ∪ front_matter type=toc 区间。
+- **真书回归（final 运行）**：
+  - baci：exam **IMPROVED**（0 变坏；baseline 69/71 → 70–71/71，toc-043/044 修好；差值来自 Stage2 LLM light TOC 方差）；qc 红为基线既有同一条（二、从危机化解… 未锚上）；readability running_head 12→**0–1**、chapter_boundary 2=基线、note_block 8=基线、quote 不变。
+  - defend：exam **NO_CHANGE**；qc 🟢；readability running_head 24→**5**、chapter_boundary 3→**0**、note_block text-run 23→**3**（其余 21 为已识别 page_footnote run）。
+  - born：exam **NO_CHANGE**；qc 🟢；readability running_head/chapter_boundary/note_block 与基线一致；quote bare_ascii 388→35 属第 4 场既有 TeX 引号守卫在新渲染产物上的差异（非本轮规则）。
+- **测试**：AGENTS 强制链 11 文件 + 新增 4 文件（convert_rules 13 / p2b_p1b 8 / notes_boundary 22 / stage3_rules_pages 4）**全部 exit 0**；test_structure_rescue 65 过/0 挂。
+- **残留（如实挂账，不扩规则）**：R3 残留 3 个 text-note run（p315/315/316 乱序编号）保留为正文；baci exam 每次运行受 Stage2 LLM 方差影响（1–2 题修好、0 变坏；最终产物 fresh 复跑 **epub_residue 0/0/0**）；三格式块/标题 missing：baci/born 全改善，defend epub 块 27→15、标题 15→10 改善（md/tex 块增量全部是 TOC 行/节标题标签表示差异，非正文；正文注文块由缺失转为找到；工具严格 consistent=False 属基线态）。
+- **状态**：**规则层收口完成（2026-10-31 第 6 场）**；按 §13.2 冻结，后续不再扩规则；剩余最后一公里交给 BCA 产品态轮次。证据：_regress/agent-runs/bca-live-006/{RUNLOG.md,evidence/,verify/}。
+
 

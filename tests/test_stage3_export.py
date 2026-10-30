@@ -439,5 +439,139 @@ class TestOrphanFootnotes(unittest.TestCase):
         self.assertIn("无锚尾注内容", tex)
 
 
+class TestTexQuotes(unittest.TestCase):
+    """病例 071：TeX 导出英文成对 ASCII 双引号方向（显示层窄守卫）。
+
+    规则：偶数个 ASCII 双引号 → LaTeX 开/闭引号；落单/奇数 → 整串不动作；
+    已存在弯引号、数学区不动；md/EPUB 发射器不受影响。失败方向 = 不动作。
+    """
+
+    @staticmethod
+    def _unit(html, title="章"):
+        return {"kind": "chapter", "title": title, "parts": [html], "subs": []}
+
+    def test_pure_pair(self):
+        from stage3_export import _tex_quotes
+        self.assertEqual(_tex_quotes('"Society Must Be Defended"'),
+                         "``Society Must Be Defended''")
+        self.assertEqual(_tex_quotes('"a" and "b"'), "``a'' and ``b''")
+
+    def test_pure_odd_untouched(self):
+        # 落单 / 三个 → 整串原样（绝不制造半对引号）
+        from stage3_export import _tex_quotes
+        self.assertEqual(_tex_quotes('He said "hello'), 'He said "hello')
+        self.assertEqual(_tex_quotes('"a" "b'), '"a" "b')
+        self.assertEqual(_tex_quotes('"'), '"')
+        self.assertEqual(_tex_quotes(""), "")
+
+    def test_pure_curly_untouched(self):
+        from stage3_export import _tex_quotes
+        self.assertEqual(_tex_quotes("“弯引号”"), "“弯引号”")
+        self.assertEqual(_tex_quotes('“a” and "b"'), "“a” and ``b''")
+
+    def test_tex_escape_compat_and_opt_in(self):
+        # 默认调用不变（兼容既有调用点）；单串路径显式 quotes=True
+        from stage3_export import _tex_escape
+        self.assertEqual(_tex_escape('"a"'), '"a"')
+        self.assertEqual(_tex_escape('"a"', quotes=True), "``a''")
+        self.assertEqual(_tex_escape('"a', quotes=True), '"a')   # 落单不动作
+        self.assertEqual(_tex_escape('"a"', quotes=False), '"a"')
+
+    def test_body_pair(self):
+        tex = render_unit_tex(self._unit('<p>"Society Must Be Defended": lectures</p>'))
+        self.assertIn("``Society Must Be Defended'': lectures", tex)
+        self.assertNotIn('"Society', tex)
+
+    def test_body_odd_untouched(self):
+        tex = render_unit_tex(self._unit('<p>He said "hello</p>'))
+        self.assertIn('He said "hello', tex)
+        self.assertNotIn("``hello", tex)
+
+    def test_body_three_quotes_untouched(self):
+        tex = render_unit_tex(self._unit('<p>"a" "b</p>'))
+        self.assertIn('"a" "b', tex)
+        self.assertNotIn("``a", tex)
+
+    def test_pair_across_math(self):
+        # 开口/闭口分属两个文本段、中间是数学占位符 → 跨段共享状态配对
+        html = '<p>"the value <math alttext="x" display="inline"></math>"</p>'
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn("``the value $x$''", tex)
+        self.assertNotIn('"the value', tex)
+
+    def test_odd_across_math_untouched(self):
+        html = '<p>"the value <math alttext="x" display="inline"></math></p>'
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn('"the value $x$', tex)
+        self.assertNotIn("``the", tex)
+
+    def test_math_quotes_untouched(self):
+        # math 占位符内部不经过文本引号转换
+        html = ('<p>公式 <math alttext="a &quot;b&quot; c" display="inline">'
+                '</math> 不动</p>')
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn('$a "b" c$', tex)
+        self.assertNotIn("``a", tex)
+
+    def test_curly_quotes_untouched_in_body(self):
+        tex = render_unit_tex(self._unit('<p>“弯引号” 与直引号 "直"</p>'))
+        self.assertIn("“弯引号”", tex)          # 已存在弯引号不动
+        self.assertIn("``直''", tex)     # ASCII 成对才转
+
+    def test_title_path(self):
+        unit = {"kind": "chapter", "title": '"Society Must Be Defended"',
+                "parts": ["<p>正文。</p>"], "subs": []}
+        tex = render_unit_tex(unit)
+        self.assertIn("\\chapter*{``Society Must Be Defended''}", tex)
+        self.assertIn("\\markboth{``Society Must Be Defended''}{}", tex)
+        self.assertIn("\\addcontentsline{toc}{chapter}{``Society"
+                      " Must Be Defended''}", tex)
+
+    def test_heading_path(self):
+        tex = render_unit_tex(self._unit('<h2>The "One"</h2><p>正文。</p>'))
+        self.assertIn("\\section*{The ``One''}", tex)
+
+    def test_caption_path(self):
+        html = '<img src="images/p1.png" alt="The &quot;One&quot; figure"/>'
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn("\\caption*{The ``One'' figure}", tex)
+
+    def test_footnote_path(self):
+        html = ('<p>正文<a epub:type="noteref" href="#fn_1">①</a>。</p>'
+                '<aside class="footnotes"><hr/><p class="footnote" id="fn_1">'
+                '<a href="#fnref_1">①</a> See "The One".</p></aside>')
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn("\\footnote{See ``The One''.}", tex)
+
+    def test_orphan_footnote_path(self):
+        html = ('<p>正文。</p><aside class="footnotes"><hr/>'
+                '<p class="footnote">² See "The One".</p></aside>')
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn("``The One''", tex)
+        self.assertNotIn('"The One"', tex)
+
+    def test_table_cell_pair(self):
+        html = ('<table><thead><tr><th>"H"</th><th>B</th></tr></thead>'
+                '<tbody><tr><td>"x"</td><td>y</td></tr></tbody></table>')
+        tex = render_unit_tex(self._unit(html))
+        self.assertIn("\\textbf{``H''}", tex)
+        self.assertIn("``x''", tex)
+
+    def test_export_title_author_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = export_tex([self._unit("<p>正文。</p>")], Path(td), "t",
+                           '"Society Must Be Defended"', "", full=True, lang="en",
+                           author='"Michel Foucault"')[0]
+            txt = p.read_text(encoding="utf-8")
+            self.assertIn("\\title{``Society Must Be Defended''}", txt)
+            self.assertIn("\\author{``Michel Foucault''}", txt)
+
+    def test_markdown_emitter_untouched(self):
+        # 只影响 tex 显示层；md 发射器（EPUB 侧同理）内容不动
+        md = render_unit_md(self._unit('<p>"Society Must Be Defended"</p>'))
+        self.assertIn('"Society Must Be Defended"', md)
+        self.assertNotIn("`", md)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

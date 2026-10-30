@@ -1,18 +1,37 @@
-# HANDOFF — 入口（更新于 2026-10-30 晚）
+# HANDOFF — 入口（更新于 2026-10-31 凌晨）
 
-**当前状态（2026-10-30 晚）**：
-- 第三场「stage3 渲染层收拢」已完成并独立验收 **ACCEPT**（23/23 断言、529 tests、内容级 0 丢失；未 push）；
-- **用户验收三本产物时发现 defend 仍有 4 类明显结构问题**（Introduction 吞 One / 页眉混入 / 26 条注文黏连 / TeX 引号方向）
-  → 这是**第四场目标**；判卷器没检出，说明 BCA 要补「可读性巡检 + 结构修复」能力；
-- `main` 已合并第三场工作（未 push）；工作树干净；验收包已生成。
+**当前状态（2026-10-31 凌晨）**：
+- 第五场「工具治理 + 风格通道 + defend 章首提要框」已交付；**独立复核 ACCEPT（96/96 required 断言 PASS、0 FAIL）**，结论 `_regress/agent-runs/bca-live-005/verify/ROUND5_VERDICT.md`：
+  **工具面 32→22（质量优先）**——合并 6 组同族工具、按质量门拆回 2 组语义混杂合并、新增 `render_page` 读页图；bca **323 tests 全绿**；
+  **风格通道全链路**——popo `style/style_group` + 三格式 epigraph 渲染（EPUB div/CSS、TeX 居中方框、md 引用块）+ 未知风格逐字节回退；
+  **defend 11 个章首提要框（43 块）**三格式还原、**内容零改**（EPUB 字符多重集/601,214 字符不变、PDF 字母多重集旧⊆新、43 行全在）、exam/qc 与第四场逐字段相同；
+  交付包 `output/BCA验收-第五场-2026-10-30/`（EPUB + 275 页 PDF + md + previews + evidence + `00-验收说明.md`）；
+- `main` = `ad13883`；**第四、五场改动均未 commit**（AGENTS：未获明确要求不 commit）；
+- 用户理念（2026-10-31）：**质量是最不能牺牲的东西**；工具数字只是参考线（20 不是红线）、风格不只框（verse/letter/quote_block 留扩展位）。
+- **第 6 场（开发轮，2026-10-31）= 规则层收口，已完成并冻结**（任务书 docs/BCA-第6场-规则层修复.md；分工边界方向文档 §13）：
+  R1 born 转义工件、R2 convert header 几何 + P2-B 页簇去重 + P1-B' 截断篇题 + 正文位 header 闸门豁免、R3 text 型章末注识别（defend 196 条 text→page_footnote，popo 22→218）、R4 前后页边界交叉校验（defend Introduction 13–23、back 三段正确）、R5 前后页渲染优先 popo 类型（三格式 footnote：defend 213/213、baci 153/153、born 1/1 全找到）；
+  真书 final：baci exam IMPROVED（0 变坏，toc-043/044 修好 1–2 题，LLM 方差）、defend/born NO_CHANGE；qc 与基线一致（baci 红为基线既有）；readability：defend running_head 24→5、chapter_boundary 3→0、note_block text-run 23→3，baci running_head 12→0–1；AGENTS 链 + 新增 4 测试文件全 exit 0。
+  **独立复核 verifier ACCEPT（50/50 required PASS、0 FAIL）**：_regress/agent-runs/bca-live-006/verify/ROUND6_RULES_VERDICT.md；最终产物 fresh 复跑 exam prop 0/0/0、nav 与基线一致。
+  **规则层按“度”冻结，不再扩规则**；残留（R3 3 个 text-note run 在 p315/315/316、baci LLM 方差、born quote 388→35 属第 4 场既有守卫）如实挂账。
+- **下一轮（第 6 场 ⑦ / 产品态）**：转 **BCA 产品态能力验证**——izuno / 汉语语义学等真实书，BCA 自主“发现→判断→修→自验”；开发阶段 DSH 仍向开发者汇报、开发者验收（方向文档 §13.4）。
 
-**新对话入口：`docs/BCA-交接-2026-10-30.md`（§0/§9 必读）**
+**新对话入口（第 6 场 ⑦ 产品态轮）：`docs/BCA-交接-2026-10-30.md` §12.4** + `_regress/agent-runs/bca-live-006/RUNLOG.md` + `docs/BCA-第6场-规则层修复.md` §2 验证协议 + `docs/BCA-方向-2026-10-30.md` §13
 
-**第四场靶子（defend 取证/根因候选/DoD）：`docs/BCA-第四场-defend体检.md`**
+**第六场（规则层收口）结果与证据：FIXLOG 病例 077；交接 §12.4；`_regress/agent-runs/bca-live-006/RUNLOG.md`；独立复核 `_regress/agent-runs/bca-live-006/verify/ROUND6_RULES_VERDICT.md`（verifier 进行中）**
 
-**第三场验收包（用户已看）：`output/BCA验收-2026-10-30/`**（3 本 EPUB + 3 本 TeX 编译 PDF + `00-验收说明.md`）
+**第 6 场 ⑦ BCA 产品态验证（伊豆の踊子）：`_regress/agent-runs/bca-prod-001/{FINDINGS.md,RUNLOG.md}`；交接 §12.5；结论：qc 🟡→🟢、nav 13→11 条无重复、running_head 9→1（medium 假阳性不修）、目次由 nav 承载（compare real_loss 29 全为旧成品目次页行，非正文丢失）；待开发者验收。**
 
-**足注映射挂账（用户提出，BCA 高价值场景）：`docs/BCA-脚注映射-挂账.md`**
+**第五场结果与 DoD 对账：`docs/BCA-交接-2026-10-30.md` §12；工具台实测：`docs/BCA-工具台-v0.md` §11/§12；风格词汇：`docs/BCA-风格词汇.md`**
+
+**第五场验收包（用户抽读入口）：`output/BCA验收-第五场-2026-10-30/`**（defend EPUB + 275 页 PDF + md + `00-验收说明.md` + previews + evidence）
+
+**第四场验收包：`output/BCA验收-第四场-defend-2026-10-30/`**（defend EPUB + 273 页 PDF + `00-验收说明.md` + evidence；独立复核 `_regress/agent-runs/bca-live-004/verify/ROUND4_VERDICT.md`）
+
+**第三场验收包（用户已看）：`output/BCA验收-2026-10-30/`**（3 本 EPUB + 3 本 TeX 编译 PDF）
+
+**脚注映射挂账（用户提出，BCA 高价值场景）：`docs/BCA-脚注映射-挂账.md`**
+
+**压轴案例（最后打）：《圣殿》（张向持）**——目录二字 OCR 丢失导致找不到目录页、标题锚定结构全崩，另有缺页/错页/跨页重复；gold 真值与旧产物都在，见 `docs/BCA-压轴案例-圣殿.md`（第 5–8 场之后做）。
 
 ## 被否掉的说法（2026-10-30 用户纠正，逐条作废）
 

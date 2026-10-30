@@ -83,6 +83,33 @@ PDF ──▶ Stage 1 解析引擎（云端 OCR/版面分析）
 （front matter 英文页、TOC 行、表格渲图等），全量 `consistent=false` 只作 review 信号；
 `bca_agent` 只把「脚注缺失/封面不一致/格式读失败」当关键不变量回滚。
 
+### 风格通道（style channel，2026-10-31 第 5 场，FIXLOG 074）
+
+书里的特殊排版（章首提要框/诗歌/书信体/长引文…）原先一律退化为普通段落。第 5 场加了一条
+**模型可传达、渲染器可支持**的通道——规则不猜版式，由模型读页图判断语义后标注：
+
+- **数据面**：popo_blocks 新增两个**可选**字段（旧产物零影响）：
+  `style`（语义风格名，白名单见 `popo/styles.py`，首批只有 `epigraph`）；
+  `style_group`（分组；连续同 `(style, group)` 的文本块合成一个容器；缺组=单块自成一组）。
+- **写通道**：`bca.popo_update` 字段白名单增加这两个字段（未知 style 非空→拒绝写盘；空串/null=清除；
+  不改 content 不需要 evidence；dry_run/快照/审计不变）。不新增工具。
+- **渲染**（三端共用 `popo/styles.py` 判定，避免说法不一）：
+  EPUB `<div class="epigraph">` + 逐行 `<p class="epigraph-line">`（CSS 居中/斜体/细边框/无缩进）；
+  TeX `center+fbox+minipage{0.85\linewidth}+centering+itshape` 居中方框（模板零新宏包）；
+  md `>` 引用块逐行。未知 style → 普通段落（逐字节同旧行为）；合法 style + 非法/缺组 → 单块成组（内容不丢）。
+  组内读序：同页且 bbox 有效时按 y0 升序（p212 实测 OCR 块序与垂直序相反）。
+- **扩展位**：verse / letter / quote_block 已在词汇表登记语义、**未实现渲染**（不做半成品）；
+  标题特殊显示（title_style）另案。词汇表/判断依据/验收读法：`docs/BCA-风格词汇.md`。
+- 回归：`tests/test_style_channel.py`（36）+ defend 11 组 43 块活任务（内容零改，见验收包第五场）。
+
+### TeX 成对引号显示层（2026-10-30 第四场，FIXLOG 071）
+
+`stage3_export` 的 TeX 发射器新增英文成对引号窄守卫：`_tex_escape(quotes=True)` 用于标题/heading/TOC/caption/
+脚注/孤儿尾注/`	itle`/`author`；正文 `_emit_tokens_tex` 先统计整段 ASCII 引号总数，偶数才跨 math 占位符状态机
+交替转换 LaTeX 开/闭引号，奇数整段不动作、数学区不碰（失败方向=不动作）。只影响 tex→PDF 显示，md/EPUB 发射器不动。
+回归：`tests/test_stage3_export.py`（含 19 条引号用例）；真书 defend PDF 首屏引号成对、全文无 ASCII 直引号；
+残留奇数引号段落（源文缺引号）按铁律 0 保留并登记为验收残留。
+
 ## LLM 调用约定
 
 所有 chat.completions 调用必须经 `llm_thinking.chat_create` 包装（5 处：
@@ -109,6 +136,8 @@ image_caption/table_caption/page_footnote…）、`text`、`text_level`
 `id`（阅读顺序）。Stage 2 追加标注：`level`（LLM 首票→锚点校正）、
 `level_raw`、`contd`/`image`/`table_merge`、`_anchored`、`rescued`、
 `_pos_anchor`/`_pos_num`（泛名书签位置锚定标记）。
+第 5 场起另有**可选**风格字段 `style`/`style_group`（由 BCA 模型读页图后标注，不是规则产物；
+缺省=普通渲染），见下"风格通道"。
 
 > ⚠️ `source_id` 必须与 `content` 同步：锚点富化/合成改写 content 时若保留
 > 旧 source_id，译文会取回原文本的译文（病例 019 的幻影'抑郁'分区即

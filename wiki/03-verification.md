@@ -14,6 +14,7 @@
 | `test_stage3_footnote.py` | 脚注锚定/悬空链接防护 |
 | `test_stage3_annotation.py` | 渲染标注（图注/表注/页脚注归属） |
 | `test_stage3_render_consistency.py` | 渲染层一致性：`_display_title`(P3a)、裸上标白名单(P3b)、前后页 page_footnote(P5)、封面就位 |
+| `test_style_channel.py` | 风格通道（第 5 场）：epigraph 三格式（EPUB 容器/CSS、TeX fbox 真实 xelatex 编译、md 引用块）、组内 bbox y 排序(p212)、未知 style 逐字节回退、非法组口径、无 style 真实副本零变化 |
 | `test_stage4_translate.py` | 翻译批响应全覆盖校验（病例 020） |
 
 跑法：`.venv/Scripts/python.exe tests/<文件>`（或 `pytest tests/`）。
@@ -61,6 +62,19 @@
 - 四种判定 `pass / fail / unknown / error`；`unknown` 绝不算 pass，不为数字好看放宽口径。
 - 当前基线见 `wiki/12-exam.md` 第 9 节（**NOT GOLD**，2026-10-18 管线产物）。
 
+## BCA 工具测试（`bca/**`）
+
+```bash
+.venv/Scripts/python.exe -m unittest discover -s tests -p "test_bca_*.py"
+```
+
+- 第 5 场后模型面工具 **22 个**（`python -m bca list`）、**323 tests**；契约门禁在 `tests/test_bca_contract.py`
+  （工具名集合/旧名清零/参数分派/未知参数拒绝/CLI UTF-8）。
+- 工具面预算 **≈20 是参考线不是硬指标**（用户 2026-10-31：“质量是最不能牺牲的东西”）；准入规则见
+  `docs/BCA-工具台-v0.md` §11。
+- 巡检类只读工具合并为 `readability_scan(checks=[running_head/chapter_boundary/note_block/quote/readability_sample])`；
+  页图读取 `render_page`（page/stitch/contact + bbox 归一化 + binarize）。
+
 ## 产物亲读清单（QC 绿之后必做）
 
 1. 解包 EPUB 读 `EPUB/nav.xhtml`：层级嵌套是否与书的目录一致；垃圾条目
@@ -70,3 +84,17 @@
 3. 抽查双目录：同章是否出现编号版+无编号版两条。
 4. 抽查分区：Part/Chapter 嵌套是否符合书的真实结构。
 5. 翻译书另查：章题译文是否与内容对位（译文错位病例 020）。
+6. 特殊排版（第 5 场起）：章首提要框等 `style` 标注是否三格式一致还原——EPUB 解包看
+   `div.epigraph`（居中/斜体/边框 CSS）、PDF 看章首居中方框、md 看 `>` 引用块；并确认文字逐字未改。
+
+## 规则层轮测试（第 6 场，2026-10-31）
+
+新增/相关测试（AGENTS 强制链之外）：
+
+- tests/test_convert_rules.py（13）：_unescape_md 正反例 + header 几何分类（运行头/正文位/首现去重/篇形状）。
+- tests/test_stage2_rules_p2b_p1b.py（8）：P2-B 页簇去重（跨章重名/同簇重复/目录页/无页码锚点）、P1-B' 篇题救援、正文位 header 闸门豁免。
+- tests/test_stage2_rules_notes_boundary.py（22）：R3 章末注识别（数值/①/全角括号/跳号/乱序/长注/目录页/尾部守卫）、R4 前后页边界（收窄/对齐/证据不足）、目录页 title 降格。
+- tests/test_stage3_rules_pages.py（4）：R5 前后页 popo 类型对齐（同页匹配/范围外/无 popo/后页）。
+
+实跑：AGENTS 链 11 文件 + 上述 4 文件全部 exit 0；test_structure_rescue 65 过/0 挂。
+真书：baci IMPROVED（0 变坏）、born/defend NO_CHANGE；三格式 footnote：defend 213/213、baci 153/153、born 1/1 全找到。

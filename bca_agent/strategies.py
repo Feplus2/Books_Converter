@@ -278,8 +278,9 @@ class MdUnescape:
 
     def plan(self, ctx, case, detection):
         return [{
-            "tool": "popo_unescape",
+            "tool": "popo_update",
             "params": {
+                "op": "unescape",
                 "ids": detection["ids"],
                 "fields": ["content"],
                 "reason": "BCA loop/md_unescape：Stage1/MinerU markdown 转义工件，机械反转义（非生成式改写）",

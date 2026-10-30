@@ -134,7 +134,8 @@ def _rollback(ctx, journal, budget, snapshot, reason):
         return None
     try:
         budget.tick()
-        result = call_tool("rollback", {"snapshot": snapshot, "dry_run": False}, ctx)
+        result = call_tool(
+            "snapshot", {"action": "rollback", "snapshot": snapshot, "dry_run": False}, ctx)
         journal.write("rollback", snapshot=snapshot, reason=reason,
                       ok=bool(result.get("ok")), error=result.get("error"))
         return result
@@ -250,36 +251,39 @@ def run_case(ctx, case, apply=False):
             result["mutations"].append({"tool": tool, "params": params, "ok": True})
 
         if snapshot:
-            diff = _call(ctx, journal, budget, "diff_report",
-                         {"snapshot": snapshot}, note="改动 diff")
+            diff = _call(ctx, journal, budget, "snapshot",
+                         {"action": "diff", "snapshot": snapshot},
+                         note="改动 diff")
             if diff.get("ok"):
                 result["diff"] = {"count": diff.get("count"),
                                   "truncated": diff.get("truncated"),
                                   "changes": diff.get("changes")}
 
-        if case.get("render", True) and "render_epub" in TOOLS:
-            rendered = _call(ctx, journal, budget, "render_epub",
-                             {"dry_run": False}, note="重渲染 EPUB")
-            if not rendered.get("ok"):
-                rollback = _rollback(ctx, journal, budget, snapshot, "render 失败")
-                result["rollback"] = rollback
-                return _escalate(
-                    ctx, journal, result,
-                    "重渲染失败并已回滚：{}".format(rendered.get("error")))
-            result["render"] = {"epub_path": rendered.get("epub_path"),
-                                "bytes": rendered.get("bytes")}
-
-        if case.get("refresh_exports") and "refresh_exports" in TOOLS:
-            exported = _call(ctx, journal, budget, "refresh_exports",
-                             {"dry_run": False}, note="刷新 md/tex")
-            if not exported.get("ok"):
+        # 渲染 + 导出合并为一个工具 render_outputs（第 5 场工具治理）：
+        # 一次调用固定「先 EPUB 后 md/tex」，顺手防 md/tex 过期。
+        render_formats = []
+        if case.get("render", True):
+            render_formats.append("epub")
+        if case.get("refresh_exports"):
+            render_formats.extend(["md", "tex"])
+        if render_formats and "render_outputs" in TOOLS:
+            produced = _call(ctx, journal, budget, "render_outputs",
+                             {"formats": render_formats, "dry_run": False},
+                             note="重渲染/刷新 {}".format("/".join(render_formats)))
+            if not produced.get("ok"):
                 rollback = _rollback(ctx, journal, budget, snapshot,
-                                     "refresh_exports 失败")
+                                     "render_outputs 失败")
                 result["rollback"] = rollback
                 return _escalate(
                     ctx, journal, result,
-                    "刷新导出失败并已回滚：{}".format(exported.get("error")))
-            result["exports"] = exported.get("produced")
+                    "重渲染/导出失败并已回滚：{}".format(produced.get("error")))
+            epub_out = produced.get("epub") or {}
+            result["render"] = {
+                "formats": render_formats,
+                "epub_path": epub_out.get("epub_path"),
+                "bytes": epub_out.get("bytes"),
+            }
+            result["exports"] = produced.get("produced")
 
         if case.get("content_check", True) and "compare_epub_text" in TOOLS:
             compare = _call(ctx, journal, budget, "compare_epub_text",
@@ -377,8 +381,8 @@ def run_case(ctx, case, apply=False):
                              "改后体检出现新增嫌疑，已回滚", new_findings=new)
 
         if case.get("verify"):
-            verified = _call(ctx, journal, budget, "verify", case["verify"],
-                             note="改前改后验收")
+            verified = _call(ctx, journal, budget, "verify",
+                             case["verify"] or {}, note="改前改后验收")
             result["verify"] = {
                 "ok": verified.get("ok"),
                 "accepted": verified.get("accepted"),

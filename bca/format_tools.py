@@ -1,6 +1,11 @@
-"""BCA 渲染层工具：三格式（EPUB / md / tex）一致性体检。
+"""BCA 渲染层工具：check_format_consistency（三格式一致性体检）。
 
-check_format_consistency 对同一本书的三种产物做只读对照，暴露渲染层格式间
+为什么保持独立工具（第 5 场工具治理审计结论）：本工具是"同一本书三种格式之间"的
+不变量体检（文本覆盖/标题/脚注/封面），而 compare_epub_text 是"改前/改后两版 EPUB"
+的差异归因（real_loss/boundary），语义、输入、返回契约完全不同；硬塞成
+format_audit(mode=...) 只会让两者契约都变糊。质量优先，故不合并。
+
+本工具对同一本书的三种产物做只读对照，暴露渲染层格式间
 不一致（P5：EPUB 前页脚注丢失；P3a：标题/目录残留上标；封面行缺失；文本块丢失等）：
 - 文本覆盖：popo 指定类型块归一后取前 40 字 needle，在各格式纯文本里找；
 - 标题：popo title 块是否出现在 EPUB nav anchor + h1-6、MD 标题行、TEX 标题命令实参里；
@@ -207,6 +212,10 @@ def _tex_to_text(body):
     body = body.replace("{", " ").replace("}", " ").replace("~", " ")
     for sentinel, original in _TEX_SENTINEL_BACK.items():
         body = body.replace(sentinel, original)
+    # TeX 成对引号 ligature：第四场 FIXLOG 071 后 tex 导出把 ASCII " 转成
+    # ``…''，不还原成直引号会让含引号的正文/脚注在跨格式比对里被误报 missing
+    # （与 normalize 把 “” 折成直引号同口径；单反引号 → 单引号）。
+    body = body.replace("``", '"').replace("''", '"').replace("`", "'")
     return _strip_tags(body)
 
 
@@ -513,37 +522,7 @@ _NOTE = (
 )
 
 
-@tool(
-    name="check_format_consistency",
-    summary="三格式（EPUB/md/tex）一致性体检：文本覆盖/标题/脚注/封面，暴露格式间不一致（P5/P3a）",
-    params={
-        "formats": {"type": "list[str]", "required": False,
-                    "default": ["epub", "md", "tex"],
-                    "desc": "要检查的格式，取值 epub/md/tex（可只查部分）"},
-        "include_titles": {"type": "bool", "required": False, "default": True,
-                           "desc": "是否检查 popo title 块在三种格式里的标题存在性"},
-        "include_footnotes": {"type": "bool", "required": False, "default": True,
-                              "desc": "是否检查 page_footnote 块在三种格式里的存在性"},
-        "include_cover": {"type": "bool", "required": False, "default": True,
-                          "desc": "是否检查三格式封面引用一致性"},
-        "min_block_chars": {"type": "int", "required": False, "default": 10,
-                            "desc": "popo 块归一后短于该长度不参与文本覆盖"},
-        "max_samples": {"type": "int", "required": False, "default": 10,
-                        "desc": "每个 missing 列表最多列多少条（总数另见 *_total）"},
-    },
-    returns={
-        "formats": "dict{epub|md|tex: {source, blocks_checked, missing_blocks_total, "
-                   "missing_blocks:[{id,page,type,snippet}], missing_titles_total, "
-                   "missing_titles:[{page,text}], error}}",
-        "cover": "dict{checked, epub|md|tex: {present, detail}, consistent}",
-        "footnotes": "dict{checked, expected_total, epub|md|tex: {found, missing_total, "
-                     "missing_samples:[{id,page,snippet}]}}",
-        "consistent": "bool：所有被请求格式无 error、无 missing、脚注齐全、封面一致",
-        "note": "str：比较口径说明",
-    },
-    tags=("format", "read"),
-)
-def check_format_consistency(ctx, params):
+def _consistency_impl(ctx, params):
     raw_formats = optional_str_list(params, "formats")
     if raw_formats is None:
         formats = list(FORMATS)
@@ -670,3 +649,41 @@ def check_format_consistency(ctx, params):
         "consistent": consistent,
         "note": _NOTE,
     }
+
+# ---------------------------------------------------------------------------
+# 工具：check_format_consistency（三格式一致性体检；独立工具，不并进 compare_epub_text）
+# ---------------------------------------------------------------------------
+
+@tool(
+    name="check_format_consistency",
+    summary="三格式（EPUB/md/tex）一致性体检：文本覆盖/标题/脚注/封面，暴露格式间不一致（P5/P3a）",
+    params={
+        "formats": {"type": "list[str]", "required": False,
+                    "default": ["epub", "md", "tex"],
+                    "desc": "要检查的格式，取值 epub/md/tex（可只查部分）"},
+        "include_titles": {"type": "bool", "required": False, "default": True,
+                           "desc": "是否检查 popo title 块在三种格式里的标题存在性"},
+        "include_footnotes": {"type": "bool", "required": False, "default": True,
+                              "desc": "是否检查 page_footnote 块在三种格式里的存在性"},
+        "include_cover": {"type": "bool", "required": False, "default": True,
+                          "desc": "是否检查三格式封面引用一致性"},
+        "min_block_chars": {"type": "int", "required": False, "default": 10,
+                            "desc": "popo 块归一后短于该长度不参与文本覆盖"},
+        "max_samples": {"type": "int", "required": False, "default": 10,
+                        "desc": "每个 missing 列表最多列多少条（总数另见 *_total）"},
+    },
+    returns={
+        "formats": "dict{epub|md|tex: {source, blocks_checked, missing_blocks_total, "
+                   "missing_blocks:[{id,page,type,snippet}], missing_titles_total, "
+                   "missing_titles:[{page,text}], error}}",
+        "cover": "dict{checked, epub|md|tex: {present, detail}, consistent}",
+        "footnotes": "dict{checked, expected_total, epub|md|tex: {found, missing_total, "
+                     "missing_samples:[{id,page,snippet}]}}",
+        "consistent": "bool：所有被请求格式无 error、无 missing、脚注齐全、封面一致",
+        "note": "str：比较口径说明",
+    },
+    tags=("format", "read"),
+)
+def check_format_consistency(ctx, params):
+    return _consistency_impl(ctx, params)
+

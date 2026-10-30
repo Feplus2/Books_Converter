@@ -1,7 +1,8 @@
 # 第四场入口：defend 用户验收暴露的问题（2026-10-30 晚）
 
 > 用户验收 `output/BCA验收-2026-10-30/03-defend-必须保卫社会.epub/.pdf` 时实测发现的问题。
-> 本文只做**取证 + 根因候选 + 修复计划**，未修改任何产物；第四场（新对话）以此为目标。
+> 本文只做**取证 + 根因候选 + 修复计划**；
+> **2026-10-30 晚更新：4 类问题已在产物层修复并通过独立复核（见 §6 与 `output/BCA验收-第四场-defend-2026-10-30/`）。**
 
 ## 0. 一句话
 
@@ -70,18 +71,44 @@ defend 的 EPUB/PDF 暴露了 **4 类结构性缺陷**（不是排版微瑕）�
 3. **重渲染 + 验收**：exam（应不回归）+ 三格式一致性 + 新增可读性巡检 + 用户抽读；
 4. **规则层候选**（另案，需批准）：`popo/convert.py` header 处理、front/back matter 边界、引号转换。
 
-## 4. 第四场 DoD（建议）
+## 4. 第四场 DoD（建议）—— 2026-10-30 晚对账（详见 §6）
 
-- [ ] defend EPUB：One 章标题出现且与前页断开（nav 有 One、正文 p24 起）；
-- [ ] Introduction 不再吞 One；26 条注文以「注文」形态呈现（不黏连正文、不被当正文段落），
-      页面/章末位置合理（具体形态由脚注映射设计定）；
-- [ ] 正文无页眉串混入（running head 全部归档/不渲染）；
-- [ ] PDF：标题页引号方向正确（“…” 成对）；EPUB 文本引号可接受（直/弯统一）；
-- [ ] exam 不回归（defend 15/15、prop 不新增）；三格式一致性关键字段干净；
-- [ ] 独立验收（新 verifier）+ 用户抽读 20 页确认「像一本正常的书」。
+- [x] defend EPUB：One 章标题出现且与前页断开（nav chapter_000 = `one 7 JANUARY 1976`、body (24,287)）；
+- [x] Introduction 不再吞 One；26 条注文以「注文」形态呈现（front_04 末尾 aside）；
+      （同源扩展：全书 13 区 241 条章末注统一 page_footnote；具体绑定形态仍由脚注映射另案定）；
+- [x] 正文无页眉串混入（24 条归档；running_head_scan 24→0）；
+- [x] PDF：标题页引号方向正确（`“Society Must Be Defended”` 成对；PDF ASCII 直引号=0）；
+      （EPUB 直/弯混用为源样，按 DoD 可接受；13 处奇数段同侧残留已登记）；
+- [x] exam 不回归（defend 15/15、prop 不新增、compare NO_CHANGE）；三格式关键字段干净（脚注 257/257/257、封面一致）；qc 绿；
+- [x] 独立验收（`_regress/agent-runs/bca-live-004/verify/ROUND4_VERDICT.md`）；[ ] 用户抽读 20 页确认「像一本正常的书」（待用户）。
 
 ## 5. 备注
 
 - 本文件是**第四场目标**，当前未修；第三场（渲染层收拢）本身已独立 ACCEPT（23/23），
   但这些验收问题说明「渲染层正确 ≠ 书读起来正常」——草稿结构问题需要 BCA 继续修；
 - 相关挂账：`docs/BCA-脚注映射-挂账.md`（26 条 text 型注文正是该设计的真实用例）。
+
+---
+
+## 6. 第四场结果（2026-10-30 晚，产物层已修复）
+
+> 执行副本：`_regress/agent-runs/bca-live-004/defend-run/defend`（改前基线 = bca-live-003 第三场验收态）；
+> 修复记录：`_regress/agent-runs/bca-live-004/repair/REPAIR_REPORT.md`；独立复核：`_regress/agent-runs/bca-live-004/verify/ROUND4_VERDICT.md`；
+> 交付：`output/BCA验收-第四场-defend-2026-10-30/`（EPUB + PDF + 00-验收说明 + evidence）。
+
+### 6.1 DoD 对账（对应 §4）
+
+- [x] **defend EPUB：One 章标题出现且与前页断开**：nav 第一章 = `one 7 JANUARY 1976`（chapter_000），body 范围 (24,287)；原「书名伪章」消失。
+- [x] **Introduction 不再吞 One；26 条注文以注文形态呈现**：Introduction 13–23，front_04 不再含 One 正文；
+      26 条注文进章末 `<aside class="footnotes">`；同源扩展：全书 241 条章末注统一 page_footnote（13 区），内容零删改。
+- [x] **正文无页眉串混入**：Stage1 header/footer/page_number ↔ popo 同页对照，24 条泄漏块归档移除；running_head_scan 改前 24 → 改后 0。
+- [x] **PDF 标题页引号方向正确**：`“Society Must Be Defended”` 左右成对；全文 PDF ASCII 直引号=0；
+      残留 13 处同侧右引号来自 14 个奇数引号段落（源文缺引号/跨段引号，铁律 0 整段保留，已登记验收包 §4）。
+- [x] **exam 不回归**：defend toc 15/15、prop 0、recall 不变；nav_rate 0.8667 → **0.9333**（One 进 nav）；compare = NO_CHANGE；qc_book 绿。
+- [x] **独立验收**：fresh verifier **ACCEPT（62/62 required 断言、0 FAIL）**，见 `verify/ROUND4_VERDICT.md`；用户抽读 20 页待用户。
+
+### 6.2 本轮新增能力与扩展
+
+- 可读性巡检 5 工具固化：`running_head_scan / chapter_boundary_audit / note_block_scan / quote_scan / readability_sample`（bca 27→32 tools，61 tests；FIXLOG 072）。
+- 同源根因扩展：全书章末注当正文 + back_matter 边界错位（FIXLOG 073）；back_matter 修成 appendix 288–295 / afterword 296–317 / index 318–333。
+- 规则层（仍需批准）：`popo/convert.py` header/边界识别、Stage1 text 型注文识别、前后页渲染优先 popo type —— 否则下本书复现。

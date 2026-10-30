@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """test_bca_read_tools.py —— BCA 只读工具层（pdf / stage1 / popo / read）回归测试。
 
-覆盖 9 个工具：
-  pdf_text_page / pdf_text_search / stage1_list / stage1_search / popo_list /
+覆盖 7 个工具（第 5 场工具治理后）：
+  pdf_text(mode=page|search) / stage1(mode=list|search) / popo_list /
   popo_diff_stage1 / search_everywhere / page_dossier / extract_facts
 
 主要用 tempfile 合成一本 4 页小书（structure.json / popo_blocks.json /
@@ -44,10 +44,8 @@ from bca.registry import TOOLS, call_tool  # noqa: E402
 
 
 EXPECTED_TOOLS = {
-    "pdf_text_page": ("pdf", "read"),
-    "pdf_text_search": ("pdf", "read"),
-    "stage1_list": ("stage1", "read"),
-    "stage1_search": ("stage1", "read"),
+    "pdf_text": ("pdf", "read"),
+    "stage1": ("stage1", "read"),
     "popo_list": ("popo", "read"),
     "popo_diff_stage1": ("popo", "stage1", "read"),
     "search_everywhere": ("read",),
@@ -219,7 +217,7 @@ class BcaReadToolsTestBase(unittest.TestCase):
 
 class TestRegistryContract(BcaReadToolsTestBase):
 
-    def test_nine_tools_registered_with_tags(self):
+    def test_seven_tools_registered_with_tags(self):
         missing = sorted(set(EXPECTED_TOOLS) - set(TOOLS))
         self.assertEqual(missing, [], "缺工具: {}".format(missing))
         for name, tags in EXPECTED_TOOLS.items():
@@ -230,20 +228,60 @@ class TestRegistryContract(BcaReadToolsTestBase):
             self.assertTrue(spec.returns, name)
 
     def test_unknown_param_is_readable_error(self):
-        result = self.call("pdf_text_page", {"pages": [1], "bogus": 1})
+        result = self.call("pdf_text", {"mode": "page", "pages": [1], "bogus": 1})
         self.assertFalse(result["ok"])
         self.assertIn("未知参数", result["error"])
         self.assertIn("bogus", result["error"])
         self.assertIn("pages", result["error"])
 
     def test_missing_required_param_is_readable_error(self):
-        result = self.call("pdf_text_page", {"max_chars_per_page": 10})
+        # mode=page 的 pages 是按模式必填（registry 只强制 mode 必填）
+        result = self.call("pdf_text", {"mode": "page", "max_chars_per_page": 10})
         self.assertFalse(result["ok"])
-        self.assertIn("缺少必填参数", result["error"])
         self.assertIn("pages", result["error"])
         result = self.call("popo_diff_stage1", {})
         self.assertFalse(result["ok"])
         self.assertIn("pages", result["error"])
+
+    def test_pdf_text_mode_dispatch_and_cross_params(self):
+        result = self.call("pdf_text", {"pages": [1]})
+        self.assertFalse(result["ok"])
+        self.assertIn("mode", result["error"])
+        result = self.call("pdf_text", {"mode": "page"})
+        self.assertFalse(result["ok"])
+        self.assertIn("pages", result["error"])
+        result = self.call("pdf_text", {"mode": "search"})
+        self.assertFalse(result["ok"])
+        self.assertIn("query", result["error"])
+        result = self.call("pdf_text", {"mode": "page", "pages": [1],
+                                        "query": "x"})
+        self.assertFalse(result["ok"])
+        self.assertIn("query", result["error"])
+        result = self.call("pdf_text", {"mode": "search", "query": "x",
+                                        "max_chars_per_page": 10})
+        self.assertFalse(result["ok"])
+        self.assertIn("max_chars_per_page", result["error"])
+
+    def test_stage1_mode_dispatch_and_cross_params(self):
+        result = self.call("stage1", {})
+        self.assertFalse(result["ok"])
+        self.assertIn("mode", result["error"])
+        result = self.call("stage1", {"mode": "search"})
+        self.assertFalse(result["ok"])
+        self.assertIn("query", result["error"])
+        result = self.call("stage1", {"mode": "list", "query": "x"})
+        self.assertFalse(result["ok"])
+        self.assertIn("query", result["error"])
+        result = self.call("stage1", {"mode": "search", "query": "x",
+                                      "types": ["text"]})
+        self.assertFalse(result["ok"])
+        self.assertIn("types", result["error"])
+
+    def test_pdf_text_mode_echoed(self):
+        page = self.call("pdf_text", {"mode": "page", "pages": [1]})
+        self.assertEqual(page["mode"], "page")
+        listing = self.call("stage1", {"mode": "list", "limit": 1})
+        self.assertEqual(listing["mode"], "list")
 
     def test_expected_bca_error_is_soft_and_readable(self):
         result = self.call("popo_list", {})
@@ -252,20 +290,20 @@ class TestRegistryContract(BcaReadToolsTestBase):
         self.assertFalse(result["needs_human"])
 
     def test_bad_param_type_is_readable_error(self):
-        result = self.call("pdf_text_page", {"pages": "251"})
+        result = self.call("pdf_text", {"mode": "page", "pages": "251"})
         self.assertFalse(result["ok"])
         self.assertIn("pages", result["error"])
         self.assertIn("整数列表", result["error"])
 
     def test_bad_limit_rejected(self):
-        result = self.call("pdf_text_search", {"query": "中国", "limit": 0})
+        result = self.call("pdf_text", {"mode": "search", "query": "中国", "limit": 0})
         self.assertFalse(result["ok"])
         self.assertIn("limit", result["error"])
         self.assertIn("不能小于", result["error"])
 
     def test_unconfigured_pdf_is_readable_error(self):
         ctx = self.require_ctx_without_pdf()
-        result = self.call("pdf_text_page", {"pages": [1]}, ctx=ctx)
+        result = self.call("pdf_text", {"mode": "page", "pages": [1]}, ctx=ctx)
         self.assertFalse(result["ok"])
         self.assertIn("未配置真值 PDF", result["error"])
 
@@ -277,7 +315,7 @@ class TestRegistryContract(BcaReadToolsTestBase):
 class TestPdfTools(BcaReadToolsTestBase):
 
     def test_text_page_normal(self):
-        result = self.call("pdf_text_page", {"pages": [1, 2, 3, 4]})
+        result = self.call("pdf_text", {"mode": "page", "pages": [1, 2, 3, 4]})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["page_count"], 4)
         self.assertEqual(Path(result["pdf"]).resolve(), Path(self.pdf_path).resolve())
@@ -295,7 +333,7 @@ class TestPdfTools(BcaReadToolsTestBase):
         self.assertEqual(p4["chars"], 0)
 
     def test_text_page_truncation(self):
-        result = self.call("pdf_text_page", {"pages": [1], "max_chars_per_page": 10})
+        result = self.call("pdf_text", {"mode": "page", "pages": [1], "max_chars_per_page": 10})
         page = result["pages"][0]
         self.assertTrue(page["truncated"])
         self.assertEqual(len(page["text"]), 10)
@@ -303,7 +341,7 @@ class TestPdfTools(BcaReadToolsTestBase):
         self.assertEqual(page["quality"], "ok")  # quality 按全页字符数，不按返回截断
 
     def test_text_page_out_of_range_is_soft(self):
-        result = self.call("pdf_text_page", {"pages": [0, 999]})
+        result = self.call("pdf_text", {"mode": "page", "pages": [0, 999]})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(len(result["pages"]), 2)
         for entry, requested in zip(result["pages"], (0, 999)):
@@ -311,7 +349,7 @@ class TestPdfTools(BcaReadToolsTestBase):
             self.assertEqual(entry["error"], "page_out_of_range")
 
     def test_search_whitespace_tolerant(self):
-        result = self.call("pdf_text_search", {"query": "关于全球危机 与中国对策研究"})
+        result = self.call("pdf_text", {"mode": "search", "query": "关于全球危机 与中国对策研究"})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["scanned_pages"], 4)
         self.assertEqual([hit["page"] for hit in result["hits"]], [2])
@@ -322,31 +360,31 @@ class TestPdfTools(BcaReadToolsTestBase):
         self.assertIsInstance(result["hits"][0]["offset"], int)
 
     def test_search_ascii_case_insensitive(self):
-        result = self.call("pdf_text_search", {"query": "panorama of abc crisis"})
+        result = self.call("pdf_text", {"mode": "search", "query": "panorama of abc crisis"})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual([hit["page"] for hit in result["hits"]], [1])
 
     def test_search_pages_scope(self):
-        result = self.call("pdf_text_search", {"query": "中国", "pages": [2]})
+        result = self.call("pdf_text", {"mode": "search", "query": "中国", "pages": [2]})
         self.assertEqual(result["scanned_pages"], 1)
         self.assertTrue(all(hit["page"] == 2 for hit in result["hits"]))
         self.assertTrue(result["hits"])
 
     def test_search_limit_truncation(self):
-        result = self.call("pdf_text_search", {"query": "中国", "limit": 1})
+        result = self.call("pdf_text", {"mode": "search", "query": "中国", "limit": 1})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(len(result["hits"]), 1)
         self.assertTrue(result["truncated"])
 
     def test_search_no_hit(self):
-        result = self.call("pdf_text_search", {"query": "不存在的词组"})
+        result = self.call("pdf_text", {"mode": "search", "query": "不存在的词组"})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["hits"], [])
         self.assertFalse(result["truncated"])
         self.assertEqual(result["scanned_pages"], 4)
 
     def test_search_out_of_range_pages_rejected(self):
-        result = self.call("pdf_text_search", {"query": "中国", "pages": [99]})
+        result = self.call("pdf_text", {"mode": "search", "query": "中国", "pages": [99]})
         self.assertFalse(result["ok"])
         self.assertIn("越界", result["error"])
 
@@ -358,7 +396,7 @@ class TestPdfTools(BcaReadToolsTestBase):
 class TestStage1Tools(BcaReadToolsTestBase):
 
     def test_list_all_blocks(self):
-        result = self.call("stage1_list", {})
+        result = self.call("stage1", {"mode": "list", })
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["engine"], "paddleocr")
         self.assertEqual(result["total_matched"], len(CONTENT_LIST))
@@ -376,37 +414,37 @@ class TestStage1Tools(BcaReadToolsTestBase):
         self.assertNotIn("text_level", result["blocks"][1])
 
     def test_list_filter_pages_and_types(self):
-        result = self.call("stage1_list", {"pages": [3]})
+        result = self.call("stage1", {"mode": "list", "pages": [3]})
         self.assertEqual([b["idx"] for b in result["blocks"]], [5, 6])
         self.assertTrue(all(b["page"] == 3 for b in result["blocks"]))
         self.assertEqual(result["total_matched"], 2)
 
-        result = self.call("stage1_list", {"types": ["header"]})
+        result = self.call("stage1", {"mode": "list", "types": ["header"]})
         self.assertEqual([b["idx"] for b in result["blocks"]], [7])
 
-        result = self.call("stage1_list", {"pages": [4], "types": ["text"]})
+        result = self.call("stage1", {"mode": "list", "pages": [4], "types": ["text"]})
         self.assertEqual([b["idx"] for b in result["blocks"]], [8])
 
     def test_list_limit_and_max_chars(self):
-        result = self.call("stage1_list", {"limit": 2})
+        result = self.call("stage1", {"mode": "list", "limit": 2})
         self.assertEqual(result["total_matched"], len(CONTENT_LIST))
         self.assertEqual(len(result["blocks"]), 2)
         self.assertTrue(result["truncated"])
 
-        result = self.call("stage1_list", {"pages": [1], "max_chars": 6})
+        result = self.call("stage1", {"mode": "list", "pages": [1], "max_chars": 6})
         block = result["blocks"][0]
         self.assertEqual(len(block["text"]), 6)
         self.assertTrue(block["truncated"])
 
     def test_list_no_match_page(self):
-        result = self.call("stage1_list", {"pages": [99]})
+        result = self.call("stage1", {"mode": "list", "pages": [99]})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["total_matched"], 0)
         self.assertEqual(result["blocks"], [])
         self.assertFalse(result["truncated"])
 
     def test_search_content_list_and_markdown(self):
-        result = self.call("stage1_search", {"query": "全球危机"})
+        result = self.call("stage1", {"mode": "search", "query": "全球危机"})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["engine"], "paddleocr")
         hit_indexes = [hit["idx"] for hit in result["content_list_hits"]]
@@ -418,24 +456,24 @@ class TestStage1Tools(BcaReadToolsTestBase):
             self.assertNotIn(" ", hit["snippet"])
 
     def test_search_can_skip_markdown(self):
-        result = self.call("stage1_search", {"query": "全球危机", "include_markdown": False})
+        result = self.call("stage1", {"mode": "search", "query": "全球危机", "include_markdown": False})
         self.assertEqual(result["markdown_hits"], [])
         self.assertTrue(result["content_list_hits"])
 
     def test_search_limit_truncation(self):
-        result = self.call("stage1_search", {"query": "全球危机", "limit": 1})
+        result = self.call("stage1", {"mode": "search", "query": "全球危机", "limit": 1})
         self.assertEqual(len(result["content_list_hits"]), 1)
         self.assertEqual(len(result["markdown_hits"]), 1)
         self.assertTrue(result["truncated"])
 
     def test_search_ascii_case_insensitive(self):
-        result = self.call("stage1_search", {"query": "panorama OF abc"})
+        result = self.call("stage1", {"mode": "search", "query": "panorama OF abc"})
         self.assertEqual([hit["idx"] for hit in result["content_list_hits"]], [1])
         self.assertTrue(any("Panorama" in hit["snippet"]
                             for hit in result["markdown_hits"]))
 
     def test_search_no_hit(self):
-        result = self.call("stage1_search", {"query": "不存在的词组"})
+        result = self.call("stage1", {"mode": "search", "query": "不存在的词组"})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["content_list_hits"], [])
         self.assertEqual(result["markdown_hits"], [])
@@ -820,8 +858,8 @@ class TestBaciLiveAfterFix(unittest.TestCase):
             raise unittest.SkipTest("baci 真值 PDF 不可用: {}".format(pdf))
 
     def test_pdf_text_layer_p251_facts_still_there(self):
-        result = call_tool("pdf_text_page",
-                           {"pages": [251, 254], "max_chars_per_page": 3000}, self.ctx)
+        result = call_tool("pdf_text",
+                           {"mode": "page", "pages": [251, 254], "max_chars_per_page": 3000}, self.ctx)
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["page_count"], 350)
         p251, p254 = result["pages"]
@@ -865,8 +903,8 @@ class TestBaciLiveAfterFix(unittest.TestCase):
         self.assertEqual(popo_by_id[1490]["level"], 1)
 
         # PDF 真值层仍能搜到同一串（证据链未断）
-        search = call_tool("pdf_text_search",
-                           {"query": "第二部分", "pages": [251]}, self.ctx)
+        search = call_tool("pdf_text",
+                           {"mode": "search", "query": "第二部分", "pages": [251]}, self.ctx)
         self.assertTrue(search["ok"], search.get("error"))
         self.assertTrue(search["hits"])
 
@@ -907,10 +945,10 @@ class TestBaciLiveAfterFix(unittest.TestCase):
     def test_read_tools_do_not_modify_artifacts(self):
         paths = [BACI_LIVE / "structure.json", BACI_LIVE / "popo_blocks.json"]
         before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
-        call_tool("pdf_text_page", {"pages": [251]}, self.ctx)
-        call_tool("pdf_text_search", {"query": "第二部分", "pages": [251, 254]}, self.ctx)
-        call_tool("stage1_list", {"pages": [251]}, self.ctx)
-        call_tool("stage1_search", {"query": "第二部分", "limit": 2}, self.ctx)
+        call_tool("pdf_text", {"mode": "page", "pages": [251]}, self.ctx)
+        call_tool("pdf_text", {"mode": "search", "query": "第二部分", "pages": [251, 254]}, self.ctx)
+        call_tool("stage1", {"mode": "list", "pages": [251]}, self.ctx)
+        call_tool("stage1", {"mode": "search", "query": "第二部分", "limit": 2}, self.ctx)
         call_tool("popo_list", {"pages": [251]}, self.ctx)
         call_tool("popo_diff_stage1", {"pages": [251, 254]}, self.ctx)
         call_tool("search_everywhere", {"query": "第二部分", "limit": 2}, self.ctx)

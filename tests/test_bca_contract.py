@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
-"""tests/test_bca_contract.py — BCA 工具包契约层测试：context / registry / cli。
+"""tests/test_bca_contract.py — BCA 工具包契约层测试：context / registry / cli / 工具面。
+
+第 5 场工具治理后的契约门禁（质量优先，数量只作参考线）：
+- 模型面工具预算 ≈20 是「防无限扩张」的参考线，不是硬性 DoD；当前 22 个，
+  其中 diagnose/verify、check_format_consistency/compare_epub_text 因语义不同保持独立；
+- 旧工具名必须从注册表移除（调用返回"未知工具"）；
+- 合并工具的分派参数（mode/action/op/checks/formats）与跨参数拒绝仍在；
+- 未知参数依旧被 registry 拒绝；
+- CLI list 输出 count=22，且 Windows GBK 控制台不再 UnicodeEncodeError
+  （第 5 场实测修复：stdout 统一 UTF-8 reconfigure + 兜底）。
 
 不依赖真实书；全部用 tempfile 合成最小产物。
 """
@@ -20,7 +29,6 @@ import bca  # noqa: E402
 from bca.context import BcaContext, BcaError  # noqa: E402
 from bca.registry import TOOLS, ToolSpec, call_tool, get_tool, list_tools  # noqa: E402
 from bca.cli import main as cli_main  # noqa: E402
-import bca.diagnose_tools  # noqa: E402,F401
 
 
 def _write_json(path, data):
@@ -52,6 +60,69 @@ def _make_book(root, name="book"):
     (engine / "images").mkdir(exist_ok=True)
     (work / "epub").mkdir(exist_ok=True)
     return work
+
+
+#: 第 5 场治理后的模型面工具（22 个；预算≈20 是参考线，质量优先于数字）
+EXPECTED_TOOL_NAMES = (
+    "backup",
+    "check_format_consistency",
+    "compare_epub_text",
+    "diagnose",
+    "epub_inspect",
+    "extract_facts",
+    "page_dossier",
+    "pdf_text",
+    "popo_diff_stage1",
+    "popo_insert",
+    "popo_list",
+    "popo_remove",
+    "popo_update",
+    "readability_scan",
+    "render_outputs",
+    "render_page",
+    "search_everywhere",
+    "snapshot",
+    "stage1",
+    "structure_get",
+    "structure_set",
+    "verify",
+)
+
+#: 第 4 场结束时存在、第 5 场被合并/降级掉的旧工具名（必须从注册表消失）
+LEGACY_TOOL_NAMES = (
+    "rollback",              # -> snapshot(action=rollback)
+    "diff_report",           # -> snapshot(action=diff)
+    "pdf_text_page",         # -> pdf_text(mode=page)
+    "pdf_text_search",       # -> pdf_text(mode=search)
+    "stage1_list",           # -> stage1(mode=list)
+    "stage1_search",         # -> stage1(mode=search)
+    "render_epub",           # -> render_outputs(formats=[epub])
+    "refresh_exports",       # -> render_outputs(formats=[md,tex])
+    "nav_dump",              # -> epub_inspect(mode=nav)
+    "validate_epub",         # -> epub_inspect(mode=validate)
+    "epub_locate",           # -> epub_inspect(mode=locate)
+    "running_head_scan",     # -> readability_scan(checks=[running_head])
+    "chapter_boundary_audit",  # -> readability_scan(checks=[chapter_boundary])
+    "note_block_scan",       # -> readability_scan(checks=[note_block])
+    "quote_scan",            # -> readability_scan(checks=[quote])
+    "readability_sample",    # -> readability_scan(checks=[readability_sample])
+    "popo_unescape",         # -> popo_update(op=unescape)
+)
+
+#: 保持独立（第 5 场审计：语义/输入/返回不同，不合并）；它们是合法工具名
+INDEPENDENT_AFTER_AUDIT = ("diagnose", "verify", "check_format_consistency",
+                           "compare_epub_text")
+
+#: 合并工具的分派参数（name -> (param, enum 值集合)）
+DISPATCH_PARAMS = {
+    "snapshot": ("action", {"diff", "rollback", "list"}),
+    "pdf_text": ("mode", {"page", "search"}),
+    "stage1": ("mode", {"list", "search"}),
+    "render_outputs": ("formats", None),
+    "epub_inspect": ("mode", {"nav", "validate", "locate"}),
+    "readability_scan": ("checks", None),
+    "popo_update": ("op", {"update", "unescape"}),
+}
 
 
 class ContextTest(unittest.TestCase):
@@ -113,17 +184,135 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(record["tool"], "unit_test")
 
 
-@bca.registry.tool(
-    name="unit_dummy",
-    summary="测试用假工具",
-    params={
-        "need": {"type": "int", "required": True, "desc": "必填"},
-        "opt": {"type": "int", "default": 1, "desc": "可选"},
-    },
-    returns={},
-    tags=("test",),
-)
-def _dummy_tool(ctx, params):
+class ToolSurfaceContractTest(unittest.TestCase):
+    """工具面门禁：数量参考线、旧名清零、契约完整、分派参数在。"""
+
+    def test_tool_surface_matches_budgeted_list(self):
+        names = sorted(spec.name for spec in list_tools())
+        self.assertEqual(tuple(names), EXPECTED_TOOL_NAMES)
+        self.assertEqual(len(TOOLS), 22)
+        self.assertEqual([spec.name for spec in list_tools()],
+                         list(EXPECTED_TOOL_NAMES))
+
+    def test_legacy_tool_names_removed(self):
+        for name in LEGACY_TOOL_NAMES:
+            with self.subTest(name=name):
+                self.assertNotIn(name, TOOLS)
+                with self.assertRaises(BcaError):
+                    get_tool(name)
+                result = call_tool(name, {}, None)
+                self.assertFalse(result["ok"])
+                self.assertIn("未知工具", result["error"])
+
+    def test_independent_tools_kept_after_audit(self):
+        for name in INDEPENDENT_AFTER_AUDIT:
+            spec = get_tool(name)
+            self.assertNotIn("mode", spec.params, name)
+            self.assertNotIn("action", spec.params, name)
+            self.assertTrue(spec.summary)
+
+    def test_every_tool_has_complete_contract(self):
+        for spec in list_tools():
+            with self.subTest(tool=spec.name):
+                self.assertIsInstance(spec, ToolSpec)
+                self.assertRegex(spec.name, r"^[a-z][a-z0-9_]*$")
+                self.assertIsInstance(spec.summary, str)
+                self.assertGreaterEqual(len(spec.summary), 8)
+                self.assertIsInstance(spec.params, dict)
+                self.assertTrue(spec.params)
+                self.assertIsInstance(spec.returns, dict)
+                self.assertTrue(spec.returns)
+                self.assertTrue(spec.tags)
+                self.assertTrue(callable(spec.fn))
+                for param_name, meta in spec.params.items():
+                    self.assertIsInstance(meta, dict, (spec.name, param_name))
+                    self.assertIn("type", meta, (spec.name, param_name))
+                    self.assertIn("desc", meta, (spec.name, param_name))
+
+    def test_merged_tool_dispatch_params(self):
+        for name, (param, allowed) in DISPATCH_PARAMS.items():
+            with self.subTest(tool=name):
+                spec = get_tool(name)
+                self.assertIn(param, spec.params, name)
+                meta = spec.params[param]
+                if allowed is not None:
+                    self.assertIsInstance(meta.get("enum"), list, name)
+                    self.assertEqual(set(meta["enum"]), allowed, name)
+
+    def test_write_tools_have_write_tag_and_dry_run(self):
+        write_tools = {spec.name for spec in list_tools()
+                       if "write" in spec.tags}
+        self.assertEqual(write_tools, {
+            "backup", "snapshot", "popo_update", "popo_insert", "popo_remove",
+            "structure_set", "render_outputs",
+        })
+        for spec in list_tools():
+            if "read" in spec.tags and "write" in spec.tags:
+                self.assertIn("dry_run", spec.params, spec.name)
+
+    def test_unknown_param_still_rejected(self):
+        cases = (
+            ("pdf_text", {"mode": "page", "pages": [1], "bogus": 1}),
+            ("stage1", {"mode": "list", "bogus": 1}),
+            ("diagnose", {"bogus": 1}),
+            ("verify", {"bogus": 1}),
+            ("snapshot", {"action": "list", "bogus": 1}),
+            ("popo_update", {"op": "update", "edits": [], "bogus": 1}),
+            ("readability_scan", {"checks": ["quote"], "bogus": 1}),
+            ("epub_inspect", {"mode": "nav", "bogus": 1}),
+            ("check_format_consistency", {"bogus": 1}),
+            ("compare_epub_text", {"bogus": 1}),
+            ("render_page", {"pages": [1], "bogus": 1}),
+            ("render_outputs", {"formats": ["epub"], "bogus": 1}),
+        )
+        for name, params in cases:
+            with self.subTest(tool=name):
+                result = call_tool(name, params, None)
+                self.assertFalse(result["ok"])
+                self.assertIn("未知参数", result["error"])
+                self.assertIn("bogus", result["error"])
+
+    def test_missing_required_dispatch_param(self):
+        for name in ("pdf_text", "stage1", "render_outputs", "readability_scan"):
+            with self.subTest(tool=name):
+                result = call_tool(name, {}, None)
+                self.assertFalse(result["ok"])
+                self.assertIn("缺少必填参数", result["error"])
+
+    def test_mode_cross_param_rejected(self):
+        cases = (
+            ("pdf_text", {"mode": "page", "pages": [1], "query": "x"}),
+            ("pdf_text", {"mode": "search", "query": "x", "max_chars_per_page": 1}),
+            ("stage1", {"mode": "list", "query": "x"}),
+            ("stage1", {"mode": "search", "query": "x", "types": ["text"]}),
+            ("epub_inspect", {"mode": "nav", "pages": [1]}),
+            ("readability_scan", {"checks": ["quote"], "count": 3}),
+            ("popo_update", {"op": "update", "ids": [1], "reason": "x"}),
+            ("snapshot", {"action": "diff", "dry_run": True}),
+        )
+        for name, params in cases:
+            with self.subTest(tool=name):
+                result = call_tool(name, params, None)
+                self.assertFalse(result["ok"])
+                self.assertIn("不接受参数", result["error"])
+
+    def test_render_page_is_the_only_new_tool(self):
+        spec = get_tool("render_page")
+        self.assertEqual(tuple(spec.tags), ("render", "image", "read"))
+        self.assertNotIn("write", spec.tags)  # 只写预览图，不是产物写工具
+        for param in ("pages", "dpi", "bbox", "mode", "cols",
+                      "binarize", "out_dir"):
+            self.assertIn(param, spec.params)
+        self.assertEqual(set(spec.params["mode"]["enum"]),
+                         {"page", "stitch", "contact"})
+
+
+# ── registry 行为（测试专用假工具，用后即从注册表移除，不影响工具面门禁）──
+
+_UNIT_TOOL_NAME = "unit_dummy"
+
+
+def _unit_tool_fn(ctx, params):
     if params.get("need") == 13:
         raise BcaError("故意失败", needs_human=True)
     if params.get("need") == 14:
@@ -132,6 +321,23 @@ def _dummy_tool(ctx, params):
 
 
 class RegistryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        bca.registry.tool(
+            name=_UNIT_TOOL_NAME,
+            summary="测试用假工具",
+            params={
+                "need": {"type": "int", "required": True, "desc": "必填"},
+                "opt": {"type": "int", "default": 1, "desc": "可选"},
+            },
+            returns={},
+            tags=("test",),
+        )(_unit_tool_fn)
+
+    @classmethod
+    def tearDownClass(cls):
+        TOOLS.pop(_UNIT_TOOL_NAME, None)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -143,65 +349,105 @@ class RegistryTest(unittest.TestCase):
 
     def test_list_and_describe(self):
         names = [spec.name for spec in list_tools()]
-        self.assertIn("diagnose", names)
-        self.assertIn("unit_dummy", names)
-        spec = get_tool("unit_dummy")
+        self.assertIn("pdf_text", names)
+        self.assertIn(_UNIT_TOOL_NAME, names)
+        spec = get_tool(_UNIT_TOOL_NAME)
         self.assertIsInstance(spec, ToolSpec)
         self.assertEqual(spec.params["need"]["required"], True)
-        self.assertIn("unit_dummy", TOOLS)
+        self.assertIn(_UNIT_TOOL_NAME, TOOLS)
 
     def test_unknown_tool(self):
         with self.assertRaises(BcaError):
             get_tool("no_such_tool")
 
     def test_missing_required_param(self):
-        result = call_tool("unit_dummy", {}, self.ctx)
+        result = call_tool(_UNIT_TOOL_NAME, {}, self.ctx)
         self.assertFalse(result["ok"])
         self.assertIn("缺少必填参数", result["error"])
 
     def test_unknown_param(self):
-        result = call_tool("unit_dummy", {"need": 1, "oops": 2}, self.ctx)
+        result = call_tool(_UNIT_TOOL_NAME, {"need": 1, "oops": 2}, self.ctx)
         self.assertFalse(result["ok"])
         self.assertIn("未知参数", result["error"])
 
     def test_ok_result(self):
-        result = call_tool("unit_dummy", {"need": 7}, self.ctx)
+        result = call_tool(_UNIT_TOOL_NAME, {"need": 7}, self.ctx)
         self.assertTrue(result["ok"])
         self.assertEqual(result["echo"], 7)
-        self.assertEqual(result["tool"], "unit_dummy")
+        self.assertEqual(result["tool"], _UNIT_TOOL_NAME)
 
     def test_bca_error_wrapped(self):
-        result = call_tool("unit_dummy", {"need": 13}, self.ctx)
+        result = call_tool(_UNIT_TOOL_NAME, {"need": 13}, self.ctx)
         self.assertFalse(result["ok"])
         self.assertTrue(result["needs_human"])
         self.assertIn("故意失败", result["error"])
 
     def test_unexpected_exception_wrapped(self):
-        result = call_tool("unit_dummy", {"need": 14}, self.ctx)
+        result = call_tool(_UNIT_TOOL_NAME, {"need": 14}, self.ctx)
         self.assertFalse(result["ok"])
         self.assertIn("internal error", result["error"])
 
 
-class CliTest(unittest.TestCase):
-    def test_cli_list_contains_diagnose(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = cli_main(["list"])
-        self.assertEqual(code, 0)
-        payload = json.loads(buf.getvalue())
-        self.assertTrue(payload["ok"])
-        names = [item["name"] for item in payload["tools"]]
-        self.assertIn("diagnose", names)
-        self.assertIn("verify", names)
+def _cli_json(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli_main(argv)
+    return code, json.loads(buf.getvalue())
 
-    def test_cli_describe(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = cli_main(["describe", "diagnose"])
+
+class CliTest(unittest.TestCase):
+    def test_cli_list_count_and_names(self):
+        code, payload = _cli_json(["list"])
         self.assertEqual(code, 0)
-        payload = json.loads(buf.getvalue())
-        self.assertEqual(payload["tool"]["name"], "diagnose")
-        self.assertIn("source_text_policy", payload["tool"]["params"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["count"], 22)
+        names = [item["name"] for item in payload["tools"]]
+        self.assertEqual(tuple(sorted(names)), EXPECTED_TOOL_NAMES)
+        for name in LEGACY_TOOL_NAMES:
+            self.assertNotIn(name, names)
+
+    def test_cli_describe_merged_tool(self):
+        code, payload = _cli_json(["describe", "readability_scan"])
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["tool"]["name"], "readability_scan")
+        self.assertIn("checks", payload["tool"]["params"])
+        self.assertEqual(payload["tool"]["params"]["checks"].get("type"),
+                         "list[str]")
+
+    def test_cli_describe_legacy_name_fails_cleanly(self):
+        code, payload = _cli_json(["describe", "nav_dump"])
+        self.assertEqual(code, 2)
+        self.assertFalse(payload["ok"])
+        self.assertIn("未知工具", payload["error"])
+
+    def test_cli_list_survives_gbk_console(self):
+        """回归：Windows GBK 控制台下 list 曾因 ⑳ 抛 UnicodeEncodeError。
+
+        用 errors="strict" 的 gbk TextIOWrapper 模拟旧控制台：若不 reconfigure 成
+        UTF-8，write 一定抛 UnicodeEncodeError；修复后输出必须是可解析的 UTF-8 JSON。
+        """
+        raw = io.BytesIO()
+        fake = io.TextIOWrapper(raw, encoding="gbk", errors="strict",
+                                newline="")
+        old_stdout = sys.stdout
+        sys.stdout = fake
+        try:
+            code = cli_main(["list"])
+            fake.flush()
+        finally:
+            sys.stdout = old_stdout
+        self.assertEqual(code, 0)
+        payload = json.loads(raw.getvalue().decode("utf-8"))
+        self.assertEqual(payload["count"], 22)
+        text = json.dumps(payload, ensure_ascii=False)
+        # 证明本用例真的覆盖旧 bug：输出里含 GBK 不能编码的字符（⑳）
+        with self.assertRaises(UnicodeEncodeError):
+            text.encode("gbk")
+
+    def test_cli_write_to_plain_stringio_still_works(self):
+        code, payload = _cli_json(["describe", "render_page"])
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["tool"]["name"], "render_page")
 
 
 if __name__ == "__main__":

@@ -309,6 +309,19 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
                 for td in tr.find_all(["th", "td"])])
         if rows:
             events.append(("table", rows))
+    elif name == "div" and "epigraph" in (node.get("class") or []):
+        # 风格通道：div.epigraph → 事件 ("epigraph", [行内 HTML…])，每行一个 p
+        # （行内 HTML 交发射器走各自的内联通道，公式/脚注引用不丢）
+        lines = []
+        for p in node.find_all("p"):
+            lines.append("".join(str(c) for c in p.children))
+        if not lines:  # 防御：非标准容器不丢内容
+            lines = [str(c) for c in node.children]
+        events.append(("epigraph", lines))
+    elif name == "pre" and "code-block" in (node.get("class") or []):
+        # 风格通道：code_block → 事件 ("code", 原样文本)，行/换行不动
+        # （发射器：md 围栏代码块、TeX verbatim，均不做文本转义/改写）
+        events.append(("code", _text_of(node)))
     elif name in ("p", "blockquote", "li"):
         html_inner = "".join(str(c) for c in node.children)
         kind = {"p": "p", "blockquote": "quote", "li": "li"}[name]
@@ -340,6 +353,10 @@ def _inline_html_to_text(s: str) -> str:
 
 _MARK_RE = re.compile(r"\x00(MATHI|MATHB|FNREF)\x00(.*?)\x00", re.S)
 
+# md 围栏代码块内容的换行占位符：render_unit_md 末尾会把连续空行折叠
+# （旧行为），代码块内容必须逐行原样，故先占位、拼接折叠后再还原。
+_MD_CODE_NL = "\x00CODE_NL\x00"
+
 
 def _emit_tokens_md(txt: str) -> str:
     def rep(m):
@@ -356,12 +373,25 @@ def _emit_tokens_md(txt: str) -> str:
 
 def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> str:
     parts = _MARK_RE.split(txt)
+    # 成对 ASCII 双引号可能跨 math 段（如 "the value $x$"）：先对整段文本
+    # 统计总数，偶数才按顺序交替转换文本段；奇数整段不动作（失败方向），
+    # math 占位符内部一律不碰（数学区引号不动，病例 071）
+    quote_total = sum(p.count('"') for p in parts[0::3])
+    convert_quotes = quote_total > 0 and quote_total % 2 == 0
+    quote_open = True
+
+    def _escape_text(seg: str) -> str:
+        nonlocal quote_open
+        if convert_quotes:
+            seg, quote_open = _tex_quotes_span(seg, quote_open)
+        return _tex_escape(seg)
+
     out = []
     # split 结果：[text, kind, body, text, kind, body, ...]
     i = 0
     while i < len(parts):
         if i + 2 <= len(parts) - 1 and parts[i + 1] in ("MATHI", "MATHB", "FNREF"):
-            out.append(_tex_escape(parts[i]))
+            out.append(_escape_text(parts[i]))
             kind, body = parts[i + 1], parts[i + 2]
             if kind == "MATHI":
                 out.append(f"${_tex_math_sanitize(body)}$")
@@ -373,10 +403,10 @@ def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> st
                 else:
                     out.append(f"\n\\[{_tex_math_sanitize(body)}\\]\n")
             else:
-                out.append(f"\\footnote{{{_tex_escape(fns.get(body, ''))}}}")
+                out.append(f"\\footnote{{{_tex_escape(fns.get(body, ''), quotes=True)}}}")
             i += 3
         else:
-            out.append(_tex_escape(parts[i]))
+            out.append(_escape_text(parts[i]))
             i += 1
     return "".join(out)
 
@@ -453,6 +483,26 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
         elif ev[0] == "quote":
             t = inline(ev[1]).strip()
             out.append("> " + t.replace("\n", "\n> ") + "\n")
+        elif ev[0] == "epigraph":
+            # 风格通道：epigraph → 引用块；逐行一个 > 行，行末两空格硬换行
+            lines = [inline(x).strip().replace("\n", " ") for x in ev[1]]
+            lines = [ln for ln in lines if ln]
+            if lines:
+                out.append("")
+                for ln in lines:
+                    out.append(f"> {ln}  ")
+                out.append("")
+        elif ev[0] == "code":
+            # 风格通道：code_block → 围栏代码块（语言留空），前后空行
+            text = ev[1].replace("\r\n", "\n").rstrip("\n")
+            fence = "```"
+            while fence in text:   # 内容自带反引号围栏 → 加长围栏，绝不改内容
+                fence += "`"
+            out.append("")
+            out.append(fence)
+            out.append(text.replace("\n", _MD_CODE_NL))
+            out.append(fence)
+            out.append("")
         elif ev[0] == "li":
             out.append("- " + inline(ev[1]).strip())
         elif ev[0] == "math":
@@ -487,7 +537,8 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
         out.append(f"\n**{_notes_label(lang)}**\n")
         for t in orphans:
             out.append(f"- {t}")
-    return "\n".join(out).replace("\n\n\n", "\n\n").strip() + "\n"
+    rendered = "\n".join(out).replace("\n\n\n", "\n\n").strip()
+    return rendered.replace(_MD_CODE_NL, "\n") + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +582,43 @@ _TEX_LEVEL = {1: "chapter", 2: "section", 3: "subsection", 4: "subsubsection", 5
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
-def _tex_escape(s: str) -> str:
+# 英文成对引号（病例 071）：ASCII " 进 xelatex 文本模式被渲染成右双引号
+# （defend PDF 首屏 ”Society Must Be Defended”：左右两个引号同侧实测）。
+# 显示层窄守卫：仅 TeX 导出转 LaTeX 开/闭引号；落单（奇数个）整串不动作，
+# 宁可保留原样也不制造半对引号。数学区不经过此路径（math 占位符独立发射）。
+_TEX_QUOTE_OPEN = "``"
+_TEX_QUOTE_CLOSE = "''"
+
+
+def _tex_quotes(s: str) -> str:
+    """纯函数：整串成对 ASCII 双引号 → ``…''；奇数个整串原样返回。"""
+    if s.count('"') % 2:
+        return s
+    return _tex_quotes_span(s, True)[0]
+
+
+def _tex_quotes_span(s: str, opening: bool) -> tuple[str, bool]:
+    """按开口状态交替转换一段文本的双引号，返回 (结果, 余下状态)。
+
+    正文被 math 占位符切成多段：逐段独立统计奇偶会误判（"the value $x$"
+    的开口/闭口分属两段），故 _emit_tokens_tex 先整段统计总数（偶数才转），
+    再按顺序跨段共享本函数的开口状态。失败方向 = 不动作。
+    """
+    out = []
+    for ch in s:
+        if ch == '"':
+            out.append(_TEX_QUOTE_OPEN if opening else _TEX_QUOTE_CLOSE)
+            opening = not opening
+        else:
+            out.append(ch)
+    return "".join(out), opening
+
+
+def _tex_escape(s: str, *, quotes: bool = False) -> str:
+    # quotes=True：单串路径（标题/作者/caption/脚注）整串成对转换；正文由
+    # _emit_tokens_tex 跨 math 段统一处理，此处不得二次转换（否则半对引号）
+    if quotes:
+        s = _tex_quotes(s)
     # C0 控制字符是 VLM 输出的工件（must_defend U+0019 实测），进 tex 即
     # "Text line contains an invalid character"——剥除，内容无损
     return _CTRL_CHARS_RE.sub("", s).translate(_TEX_SPECIAL)
@@ -561,10 +648,10 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     import stage3_epub as _s3
     title_display = unit.get("title_display") or _s3._display_title(unit.get("title", ""))
     if unit.get("kind") == "divider":
-        t = _tex_escape(title_display)
+        t = _tex_escape(title_display, quotes=True)
         out.append(f"\\part*{{{t}}}\n\\addcontentsline{{toc}}{{part}}{{{t}}}\n")
     else:
-        t = _tex_escape(title_display)
+        t = _tex_escape(title_display, quotes=True)
         out.append(f"\\chapter*{{{t}}}\n\\addcontentsline{{toc}}{{chapter}}{{{t}}}\n"
                    f"\\markboth{{{t}}}{{}}\n")
 
@@ -577,7 +664,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             if re.sub(r"\s+", "", ev[2]) == title_key:
                 continue
             cmd = _TEX_LEVEL.get(min(ev[1], 5), "paragraph")
-            t = _tex_escape(ev[2])
+            t = _tex_escape(ev[2], quotes=True)
             line = f"\\{cmd}*{{{t}}}\n"
             if cmd in ("section", "subsection"):
                 line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"
@@ -588,6 +675,41 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                 out.append(t + "\n")
         elif ev[0] == "quote":
             out.append("\\begin{quote}\n" + inline(ev[1]).strip() + "\n\\end{quote}\n")
+        elif ev[0] == "epigraph":
+            # 风格通道：epigraph → 居中方框（fbox + minipage 属 LaTeX 内核，
+            # 模板无需新宏包）；逐行 _tex_escape(quotes=True)，行间 \\\\ 换行。
+            # 行内有公式/脚注（占位符）时走内联通道，不丢内容。
+            lines = []
+            for line_html in ev[1]:
+                txt = _inline_html_to_text(line_html)
+                if "\x00" in txt:
+                    rendered = _emit_tokens_tex(txt, fns).strip()
+                else:
+                    rendered = _tex_escape(txt.strip(), quotes=True)
+                if rendered:
+                    lines.append(rendered)
+            if lines:
+                body = " \\\\\n".join(lines)
+                out.append(
+                    "\\begin{center}\n"
+                    "\\fbox{\\begin{minipage}{0.85\\linewidth}\n"
+                    "\\centering\\itshape\n"
+                    + body + "\n"
+                    "\\end{minipage}}\n"
+                    "\\end{center}\n")
+        elif ev[0] == "code":
+            # 风格通道：code_block → verbatim 原样（LaTeX 内核，无需新宏包）；
+            # 不做 _tex_escape（代码/式子的 & % _ 等要按字面显示）
+            text = ev[1].replace("\r\n", "\n").rstrip("\n")
+            if "\\end{verbatim}" in text:
+                # 兜底：内容自带环境结束标记会把 verbatim 提前截断 → 转义行
+                # （内容不丢、可编译；绝不留下截断的 LaTeX）
+                out.append("\\begin{quote}\n"
+                           + "\\\\\n".join(_tex_escape(line)
+                                             for line in text.split("\n"))
+                           + "\n\\end{quote}\n")
+            else:
+                out.append("\\begin{verbatim}\n" + text + "\n\\end{verbatim}\n")
         elif ev[0] == "li":
             out.append("\\begin{itemize}\n\\item " + inline(ev[1]).strip() + "\n\\end{itemize}\n")
         elif ev[0] == "math":
@@ -596,7 +718,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                        else f"${_tex_math_sanitize(latex)}$")
         elif ev[0] == "img":
             src, alt = ev[1], ev[2]
-            cap = f"\\caption*{{{_tex_escape(alt)}}}" if alt else ""
+            cap = f"\\caption*{{{_tex_escape(alt, quotes=True)}}}" if alt else ""
             # [H] 精确就位 + \caption*（书自带图号"图 1-7"，自动编号叠加成
             # "图 11: 图 1-7" 实测；caption 宏包提供星号形式）
             out.append("\\begin{figure}[H]\n\\centering\n"
@@ -629,7 +751,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
         # 未锚定尾注：章末显式注释列表（内容不丢）
         out.append(f"\n\\paragraph{{{_notes_label(lang)}}}\n\\begin{{itemize}}")
         for t in orphans:
-            out.append("\\item " + _tex_escape(t))
+            out.append("\\item " + _tex_escape(t, quotes=True))
         out.append("\\end{itemize}\n")
     return "\n".join(out).replace("\n\n\n", "\n\n")
 
@@ -791,8 +913,8 @@ def export_tex(units: list, out_dir: Path, book_name: str, title: str,
         cover = ("\\begin{center}\\includegraphics[width=0.8\\linewidth]"
                  "{images/cover.jpg}\\end{center}\n"
                  if (out_dir / "images" / "cover.jpg").is_file() else "")
-        doc = (pre + f"\\title{{{_tex_escape(title)}}}\n"
-               + (f"\\author{{{_tex_escape(author)}}}\n" if author else "")
+        doc = (pre + f"\\title{{{_tex_escape(title, quotes=True)}}}\n"
+               + (f"\\author{{{_tex_escape(author, quotes=True)}}}\n" if author else "")
                + "\\begin{document}\n\\maketitle\n" + cover
                + "\\tableofcontents\n"
                + body + "\n\\end{document}\n")

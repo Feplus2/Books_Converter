@@ -1,4 +1,7 @@
-"""export_tools.py — 平行导出刷新：refresh_exports（md/tex 与当前结构/块表同口径重建）。
+"""export_tools.py — md/tex 导出刷新（render_outputs(formats=md/tex) 的内部实现）。
+
+工具面只有 render_tools.render_outputs 一个入口；本模块的 _refresh_exports_impl
+负责把 md/tex 与当前 structure/popo 同口径重建（旧目录归档、可回滚）。
 
 第一场遗留：修完 structure/popo 后只重渲染了 EPUB，md/tex 仍是旧产物。
 本工具用官方 stage3_export.export_book 从磁盘重读 structure.json / popo_blocks.json /
@@ -23,7 +26,6 @@ import time
 from pathlib import Path
 
 from .context import BcaError
-from .registry import tool
 from .safety_tools import create_snapshot
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -313,41 +315,12 @@ def _restore_archived_dirs(workdir, archive_dir, archived_formats):
             pass
 
 
-# ── refresh_exports ───────────────────────────────────────────
+# ── refresh_exports（render_outputs(formats=md/tex) 的实现）──
 
-@tool(
-    name="refresh_exports",
-    summary="结构/块表改动后按当前内容重新导出 md/tex（旧目录先归档，可回滚）",
-    params={
-        "formats": {"type": "list[str]", "required": False,
-                    "desc": "要刷新的格式，默认 ['md','tex']"},
-        "dry_run": {"type": "bool", "required": False,
-                    "desc": "true 只报告现状不写盘（默认 true）"},
-        "md_split": {"type": "bool", "required": False,
-                     "desc": "Markdown 按章拆分（index.md+chapters/），默认 false"},
-        "md_dialect": {"type": "str", "required": False,
-                       "desc": "Markdown 方言 gfm|pandoc，默认 gfm"},
-        "tex_full": {"type": "bool", "required": False,
-                     "desc": "TeX 完整可编译文档，默认 true"},
-        "export_lang": {"type": "str", "required": False,
-                        "desc": "导出语言 auto|orig|trans|both，默认 orig"},
-        "trans_lang": {"type": "str", "required": False,
-                       "desc": "译文语言后缀（默认 zh）"},
-    },
-    returns={
-        "dry_run": "bool",
-        "formats": "list[str]",
-        "produced": "dict fmt -> list[产物路径]（真写时）",
-        "archived": "str|null 旧 md/tex 归档目录",
-        "backup": "str|null 快照名",
-        "log_tail": "list[str] stage3_export 最后约 20 行日志",
-        "cover": "{provided: bool, source: 'existing_md'|'pdf'|'existing_root'|null}",
-        "would_provide_cover": "str|null（dry_run：封面将取自哪里）",
-        "note": "str（仅封面不可用时）",
-    },
-    tags=("export", "write"),
-)
-def refresh_exports(ctx, params):
+_REFRESH_FORMAT_CHOICES = ("md", "tex")
+
+
+def _refresh_exports_impl(ctx, params):
     raw_formats = params.get("formats", ["md", "tex"])
     if not isinstance(raw_formats, list) or not raw_formats:
         raise BcaError("formats 必须是非空字符串数组")

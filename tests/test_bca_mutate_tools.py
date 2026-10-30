@@ -1,6 +1,8 @@
 """BCA 变更/安全/渲染层单测（tests/test_bca_mutate_tools.py）。
 
-覆盖结构读写、备份/回滚/diff、受控改块/移除块、EPUB 渲染与 nav/合法性检查。
+覆盖结构读写、快照（backup/snapshot diff·rollback·list）、受控改块/移除块（含
+style/style_group 风格通道写入）、render_outputs 的 EPUB 渲染与 epub_inspect 的
+nav/合法性检查。
 全部用 tempfile 合成小书（structure.json + popo_blocks.json + paddleocr content_list
 + 3 页 fitz 小 PDF），只写 tempdir，不碰仓库既有产物。
 
@@ -325,7 +327,7 @@ class StructureToolsTest(BcaToolTestCase):
         })
 
 
-# ── backup / rollback / diff_report ────────────────────────────
+# ── backup / snapshot(action=diff|rollback|list) ───────────────
 
 class SafetyToolsTest(BcaToolTestCase):
     def test_backup_creates_snapshot_and_manifest(self):
@@ -372,14 +374,14 @@ class SafetyToolsTest(BcaToolTestCase):
         changed = self.read_structure()
         self.assertNotEqual(changed, original)
 
-        dry = self.ok("rollback", {"snapshot": snapshot})
+        dry = self.ok("snapshot", {"action": "rollback", "snapshot": snapshot})
         self.assertTrue(dry["dry_run"])
         self.assertEqual(sorted(dry["restored"]),
                          ["popo_blocks.json", "structure.json"])
         self.assertIsNone(dry["pre_rollback_snapshot"])
         self.assertEqual(self.read_structure(), changed)  # dry_run 不写盘
 
-        real = self.ok("rollback", {"snapshot": snapshot, "dry_run": False})
+        real = self.ok("snapshot", {"action": "rollback", "snapshot": snapshot, "dry_run": False})
         self.assertFalse(real["dry_run"])
         self.assertIsNotNone(real["pre_rollback_snapshot"])
         self.assertTrue((self.backups_dir() / real["pre_rollback_snapshot"]).is_dir())
@@ -395,17 +397,17 @@ class SafetyToolsTest(BcaToolTestCase):
         snapshot_file = self.backups_dir() / snapshot / "structure.json"
         snapshot_file.write_bytes(snapshot_file.read_bytes() + b"tampered")
         before = self.structure_bytes()
-        result = self.bad("rollback", {"snapshot": snapshot, "dry_run": False})
+        result = self.bad("snapshot", {"action": "rollback", "snapshot": snapshot, "dry_run": False})
         self.assertIn("快照", result["error"])
         self.assertEqual(self.structure_bytes(), before)
 
     def test_rollback_rejects_unknown_or_escaping_snapshot(self):
-        self.bad("rollback", {"snapshot": "no-such-snapshot"})
-        self.bad("rollback", {"snapshot": "../outside"})
+        self.bad("snapshot", {"action": "rollback", "snapshot": "no-such-snapshot"})
+        self.bad("snapshot", {"action": "rollback", "snapshot": "../outside"})
 
     def test_diff_report_latest_and_changed_paths(self):
         snapshot = self.ok("backup", {"label": "diff 基线"})["snapshot"]
-        empty = self.ok("diff_report", {"snapshot": snapshot})
+        empty = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         self.assertEqual(empty["count"], 0)
         self.assertEqual(empty["changes"], [])
         self.assertFalse(empty["truncated"])
@@ -415,7 +417,7 @@ class SafetyToolsTest(BcaToolTestCase):
             "reason": "制造 diff",
             "dry_run": False,
         })
-        report = self.ok("diff_report", {"snapshot": snapshot})
+        report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         self.assertGreaterEqual(report["count"], 1)
         target = next(c for c in report["changes"]
                       if c["path"] == "toc_entries[0].text")
@@ -424,7 +426,7 @@ class SafetyToolsTest(BcaToolTestCase):
         self.assertEqual(target["before"], "第一章 开始")
         self.assertEqual(target["after"], "第一章 改过")
 
-        latest = self.ok("diff_report", {})
+        latest = self.ok("snapshot", {"action": "diff", })
         self.assertEqual(latest["snapshot"], written["backup"])
         self.assertGreaterEqual(latest["count"], 1)
 
@@ -450,7 +452,7 @@ class SafetyToolsTest(BcaToolTestCase):
             "reason": "测试改字段", "dry_run": False,
         })
 
-        report = self.ok("diff_report", {"snapshot": snapshot})
+        report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         paths = [change["path"] for change in report["changes"]]
         self.assertEqual(set(paths), {"popo_blocks[id=3]",
                                       "popo_blocks[id=6].level"})
@@ -480,7 +482,7 @@ class SafetyToolsTest(BcaToolTestCase):
         })
         _write_json(self.workdir / "popo_blocks.json", remaining)
 
-        report = self.ok("diff_report", {"snapshot": snapshot})
+        report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         paths = [change["path"] for change in report["changes"]]
         self.assertEqual(set(paths), {"popo_blocks[id=3]",
                                       "popo_blocks[id=99]"})
@@ -504,7 +506,7 @@ class SafetyToolsTest(BcaToolTestCase):
         snapshot = self.ok("backup", {})["snapshot"]
         duplicate[1]["content"] = "B"
         _write_json(self.workdir / "popo_blocks.json", duplicate)
-        report = self.ok("diff_report", {"snapshot": snapshot})
+        report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         self.assertEqual([c["path"] for c in report["changes"]], ["[1].content"])
         self.assertEqual(report["changes"][0]["before"], "b")
         self.assertEqual(report["changes"][0]["after"], "B")
@@ -514,7 +516,7 @@ class SafetyToolsTest(BcaToolTestCase):
         binary.write_bytes(b"\x00\x01\x02")
         snapshot = self.ok("backup", {"files": ["notes.bin"]})["snapshot"]
         binary.write_bytes(b"\x03\x04\x05")
-        report = self.ok("diff_report", {"snapshot": snapshot})
+        report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         self.assertEqual(report["count"], 1)
         change = report["changes"][0]
         self.assertEqual(change["file"], "notes.bin")
@@ -522,7 +524,7 @@ class SafetyToolsTest(BcaToolTestCase):
         self.assertEqual(change["note"], "binary/non-json")
 
     def test_diff_report_without_snapshots(self):
-        self.bad("diff_report", {})
+        self.bad("snapshot", {"action": "diff", })
 
 
 # ── popo_update / popo_remove ─────────────────────────────────
@@ -837,7 +839,7 @@ class PopoInsertTest(BcaToolTestCase):
         self.assertEqual(blocks[0]["type"], "title")
 
 
-# ── render_epub / nav_dump / validate_epub ─────────────────────
+# ── render_outputs / epub_inspect(mode=nav|validate) ───────────
 
 class RenderToolsTest(BcaToolTestCase):
     def _render_ctx(self):
@@ -845,6 +847,21 @@ class RenderToolsTest(BcaToolTestCase):
             self.skipTest("PyMuPDF 不可用，跳过渲染用例")
         _make_pdf(self.pdf)
         return BcaContext(self.workdir, run_dir=self.base, pdf_path=str(self.pdf))
+
+    # ── render_outputs(formats=["epub"]) helper：返回旧 render_epub 契约 payload ──
+
+    def render(self, params=None, ctx=None):
+        payload = dict(params or {})
+        payload.setdefault("formats", ["epub"])
+        payload.setdefault("dry_run", False)
+        result = self.ok("render_outputs", payload, ctx)
+        return result["epub"]
+
+    def render_bad(self, params=None, ctx=None):
+        payload = dict(params or {})
+        payload.setdefault("formats", ["epub"])
+        payload.setdefault("dry_run", False)
+        return self.bad("render_outputs", payload, ctx)
 
     # ── 合成最小 EPUB（不渲染，专测 nav/validate） ──
 
@@ -887,7 +904,7 @@ class RenderToolsTest(BcaToolTestCase):
     # ── render_epub ──
 
     def test_render_dry_run_does_not_write(self):
-        result = self.ok("render_epub", {"dry_run": True})
+        result = self.render({"dry_run": True})
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["book"], TITLE)
         self.assertEqual(result["content_blocks"], 5)
@@ -904,7 +921,7 @@ class RenderToolsTest(BcaToolTestCase):
 
     def test_render_epub_end_to_end(self):
         ctx = self._render_ctx()
-        result = self.ok("render_epub", {}, ctx)
+        result = self.render({}, ctx)
         self.assertFalse(result["dry_run"])
         epub_path = Path(result["epub_path"])
         self.assertTrue(epub_path.is_file())
@@ -923,7 +940,7 @@ class RenderToolsTest(BcaToolTestCase):
         archive_dir = Path(result["archive_dir"])
         self.assertTrue((archive_dir / "cover.jpg").is_file())
 
-        nav = self.ok("nav_dump", {})
+        nav = self.ok("epub_inspect", {"mode": "nav", })
         titles = [entry["title"] for entry in nav["nav"]]
         self.assertIn("第一章 开始", titles)
         self.assertIn("后记", titles)
@@ -931,7 +948,7 @@ class RenderToolsTest(BcaToolTestCase):
         self.assertTrue(all(entry["depth"] == 0 for entry in nav["nav"]))
         self.assertEqual(Path(nav["epub"]), epub_path)
 
-        validation = self.ok("validate_epub", {})
+        validation = self.ok("epub_inspect", {"mode": "validate", })
         self.assertTrue(validation["valid"], msg="issues: {}".format(validation["issues"]))
         self.assertEqual(validation["issues"], [])
         self.assertEqual(Path(validation["epub"]), epub_path)
@@ -944,7 +961,7 @@ class RenderToolsTest(BcaToolTestCase):
         copy.write_bytes(content)
         old_time = time.time() - 3600
         os.utime(str(copy), (old_time, old_time))
-        dump = self.ok("nav_dump", {})
+        dump = self.ok("epub_inspect", {"mode": "nav", })
         self.assertEqual(Path(dump["epub"]), epub_path)
         self.assertIn(str(copy), dump["others"])
 
@@ -966,22 +983,22 @@ class RenderToolsTest(BcaToolTestCase):
             "evidence": "PDF p2 无此行",
             "dry_run": False,
         }, ctx)
-        result = self.ok("render_epub", {}, ctx)
+        result = self.render({}, ctx)
         self.assertTrue(Path(result["epub_path"]).is_file())
-        nav = self.ok("nav_dump", {})
+        nav = self.ok("epub_inspect", {"mode": "nav", })
         titles = [entry["title"] for entry in nav["nav"]]
         self.assertIn("第二章 晋升", titles)
         self.assertEqual(nav["flat_count"], 3)
-        validation = self.ok("validate_epub", {})
+        validation = self.ok("epub_inspect", {"mode": "validate", })
         self.assertTrue(validation["valid"], msg=validation["issues"])
 
     def test_render_epub_archives_previous_and_failure_keeps_old(self):
         ctx = self._render_ctx()
-        first = self.ok("render_epub", {}, ctx)
+        first = self.render({}, ctx)
         first_path = Path(first["epub_path"])
         first_bytes = first_path.read_bytes()
 
-        second = self.ok("render_epub", {}, ctx)
+        second = self.render({}, ctx)
         self.assertTrue(second["previous_epub_archived"])
         archive_dir = Path(second["archive_dir"])
         archived = list(archive_dir.glob("*.epub"))
@@ -994,7 +1011,7 @@ class RenderToolsTest(BcaToolTestCase):
         good_popo = popo_path.read_bytes()
         popo_path.write_text("{broken json", encoding="utf-8")
         try:
-            result = self.bad("render_epub", {}, ctx)
+            result = self.render_bad({}, ctx)
         finally:
             popo_path.write_bytes(good_popo)
         self.assertIn("渲染失败", result["error"])
@@ -1012,7 +1029,7 @@ class RenderToolsTest(BcaToolTestCase):
             '<ol><li><a href="chapter_0.xhtml#sec1">第一节 子标题</a></li></ol></li>'
             '<li><a href="chapter_0.xhtml#sec1">第二章</a></li>')
         self._write_fake_epub(path, nav_items)
-        result = self.ok("nav_dump", {})
+        result = self.ok("epub_inspect", {"mode": "nav", })
         self.assertEqual(Path(result["epub"]), path)
         self.assertEqual(result["flat_count"], 3)
         self.assertEqual(result["nav"], [
@@ -1029,7 +1046,7 @@ class RenderToolsTest(BcaToolTestCase):
         self._write_fake_epub(old, '<li><a href="chapter_0.xhtml">旧</a></li>')
         self._write_fake_epub(new, '<li><a href="chapter_0.xhtml">新</a></li>')
         os.utime(str(old), (time.time() - 3600, time.time() - 3600))
-        result = self.ok("nav_dump", {})
+        result = self.ok("epub_inspect", {"mode": "nav", })
         self.assertEqual(Path(result["epub"]), new)
         self.assertEqual([entry["title"] for entry in result["nav"]], ["新"])
         self.assertIn(str(old), result["others"])
@@ -1037,8 +1054,8 @@ class RenderToolsTest(BcaToolTestCase):
     def test_nav_dump_rejects_bad_zip(self):
         broken = self.base / "broken.epub"
         broken.write_bytes(b"not a zip at all")
-        self.bad("nav_dump", {"epub_path": str(broken)})
-        self.bad("nav_dump", {"epub_path": str(self.base / "missing.epub")})
+        self.bad("epub_inspect", {"mode": "nav", "epub_path": str(broken)})
+        self.bad("epub_inspect", {"mode": "nav", "epub_path": str(self.base / "missing.epub")})
 
     # ── validate_epub ──
 
@@ -1047,7 +1064,7 @@ class RenderToolsTest(BcaToolTestCase):
         self._write_fake_epub(
             path, '<li><a href="chapter_0.xhtml">第一章</a>'
                   '<ol><li><a href="chapter_0.xhtml#sec1">第一节</a></li></ol></li>')
-        result = self.ok("validate_epub", {"epub_path": str(path)})
+        result = self.ok("epub_inspect", {"mode": "validate", "epub_path": str(path)})
         self.assertTrue(result["valid"], msg="issues: {}".format(result["issues"]))
         self.assertEqual(result["issues"], [])
         self.assertEqual(result["stats"]["nav_links"], 2)
@@ -1057,7 +1074,7 @@ class RenderToolsTest(BcaToolTestCase):
     def test_validate_epub_detects_broken_link_and_missing_anchor(self):
         broken = self.base / "broken-link.epub"
         self._write_fake_epub(broken, '<li><a href="missing_0.xhtml">坏链</a></li>')
-        result = self.ok("validate_epub", {"epub_path": str(broken)})
+        result = self.ok("epub_inspect", {"mode": "validate", "epub_path": str(broken)})
         self.assertFalse(result["valid"])
         kinds = [issue["kind"] for issue in result["issues"]]
         self.assertIn("broken_link", kinds)
@@ -1065,7 +1082,7 @@ class RenderToolsTest(BcaToolTestCase):
 
         anchor = self.base / "missing-anchor.epub"
         self._write_fake_epub(anchor, '<li><a href="chapter_0.xhtml#nope">锚</a></li>')
-        result = self.ok("validate_epub", {"epub_path": str(anchor)})
+        result = self.ok("epub_inspect", {"mode": "validate", "epub_path": str(anchor)})
         self.assertFalse(result["valid"])
         kinds = [issue["kind"] for issue in result["issues"]]
         self.assertIn("missing_anchor", kinds)
@@ -1074,7 +1091,7 @@ class RenderToolsTest(BcaToolTestCase):
     def test_validate_epub_detects_missing_nav(self):
         path = self.base / "no-nav.epub"
         self._write_fake_epub(path, "", with_nav=False)
-        result = self.ok("validate_epub", {"epub_path": str(path)})
+        result = self.ok("epub_inspect", {"mode": "validate", "epub_path": str(path)})
         self.assertFalse(result["valid"])
         kinds = [issue["kind"] for issue in result["issues"]]
         self.assertIn("nav", kinds)
@@ -1082,11 +1099,181 @@ class RenderToolsTest(BcaToolTestCase):
     def test_validate_epub_bad_zip_is_soft_failure(self):
         broken = self.base / "garbage.epub"
         broken.write_bytes(b"this is definitely not a zip archive")
-        result = self.ok("validate_epub", {"epub_path": str(broken)})
+        result = self.ok("epub_inspect", {"mode": "validate", "epub_path": str(broken)})
         self.assertFalse(result["valid"])
         self.assertEqual(result["issues"][0]["kind"], "zip")
         self.assertEqual(result["stats"], {})
 
 
+
+
+# ── snapshot(action=list) 新能力 ───────────────────────────────
+
+class SnapshotListTest(BcaToolTestCase):
+    def test_list_empty_then_after_backup(self):
+        empty = self.ok("snapshot", {"action": "list"})
+        self.assertEqual(empty["action"], "list")
+        self.assertEqual(empty["count"], 0)
+        self.assertIsNone(empty["latest"])
+        self.assertTrue(Path(empty["root"]).name == "backups")
+
+        created = self.ok("backup", {"label": "list 测试"})
+        listing = self.ok("snapshot", {"action": "list"})
+        self.assertEqual(listing["count"], 1)
+        self.assertEqual(listing["latest"], created["snapshot"])
+        entry = listing["snapshots"][0]
+        self.assertEqual(entry["snapshot"], created["snapshot"])
+        self.assertEqual(entry["label"], "list 测试")
+        self.assertEqual([item["name"] for item in entry["files"]],
+                         ["structure.json", "popo_blocks.json"])
+
+    def test_snapshot_action_and_param_validation(self):
+        for params in ({"action": "nope"}, {"action": "diff", "dry_run": True},
+                       {"action": "list", "snapshot": "x"}, {"action": 1}):
+            with self.subTest(params=params):
+                self.bad("snapshot", params)
+
+
+# ── popo_update op=update|unescape（第 5 场合并）────────────────
+
+class PopoUpdateOpTest(BcaToolTestCase):
+    def test_op_defaults_to_update(self):
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"level": 2}}], "reason": "默认 op",
+        })
+        self.assertEqual(result["op"], "update")
+
+    def test_op_cross_params_rejected(self):
+        self.bad("popo_update", {
+            "op": "unescape", "edits": [{"id": 2, "set": {"level": 2}}],
+            "reason": "x", "evidence": "y",
+        })
+        self.bad("popo_update", {
+            "op": "update", "ids": [1], "reason": "x",
+        })
+        self.bad("popo_update", {"op": "nope", "reason": "x"})
+
+    def test_unescape_requires_evidence(self):
+        result = self.bad("popo_update", {"op": "unescape", "reason": "x"})
+        self.assertIn("evidence", result["error"])
+
+
+# ── 风格通道写入（popo_update 字段白名单 style/style_group）────
+
+class StyleChannelWriteTest(BcaToolTestCase):
+    """style/style_group 写入通道：白名单校验、空串/null 清除、不改 content 不要 evidence。"""
+
+    def _blocks(self):
+        return {block["id"]: block for block in self.read_popo()}
+
+    def test_style_dry_run_diff_without_evidence(self):
+        before = self.popo_bytes()
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"style": "epigraph",
+                                        "style_group": "ch-one"}}],
+            "reason": "标注章首提要框（只加风格注解，不改内容）",
+        })
+        self.assertEqual(result["op"], "update")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["changes"], [
+            {"id": 2, "field": "style", "before": None, "after": "epigraph"},
+            {"id": 2, "field": "style_group", "before": None, "after": "ch-one"},
+        ])
+        self.assertEqual(self.popo_bytes(), before)
+
+    def test_style_write_keeps_content_unchanged(self):
+        original = {block_id: block["content"]
+                    for block_id, block in self._blocks().items()}
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"style": "epigraph",
+                                        "style_group": "ch-one"}}],
+            "reason": "标注章首提要框",
+            "dry_run": False,
+        })
+        self.assertTrue(result["written"])
+        self.assertIsNotNone(result["backup"])
+        blocks = self._blocks()
+        self.assertEqual(blocks[2]["style"], "epigraph")
+        self.assertEqual(blocks[2]["style_group"], "ch-one")
+        self.assertEqual({bid: b["content"] for bid, b in blocks.items()},
+                         original)
+        log = (self.base / "bca_actions.jsonl").read_text(encoding="utf-8")
+        self.assertIn("popo_update", log)
+
+    def test_style_normalized_case_insensitively(self):
+        self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"style": "  EPIGRAPH  "}}],
+            "reason": "大小写/空白规范化",
+            "dry_run": False,
+        })
+        self.assertEqual(self._blocks()[2]["style"], "epigraph")
+
+    def test_unknown_style_rejected_and_no_write(self):
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"style": "fancy_frame"}}],
+            "reason": "未知风格",
+            "dry_run": False,
+        })
+        self.assertIn("未知 style", result["error"])
+        self.assertIn("epigraph", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse((self.base / "backups").exists())
+
+    def test_style_group_too_long_rejected(self):
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"style_group": "x" * 65}}],
+            "reason": "组名超长",
+            "dry_run": False,
+        })
+        self.assertIn("64", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+
+    def test_style_group_non_string_rejected(self):
+        self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"style_group": 123}}],
+            "reason": "类型错误",
+        })
+        self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"style": 123}}],
+            "reason": "类型错误",
+        })
+
+    def test_style_clear_with_null_and_empty_string(self):
+        self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"style": "epigraph",
+                                        "style_group": "ch-one"}}],
+            "reason": "先标注",
+            "dry_run": False,
+        })
+        self.assertIn("style", self._blocks()[2])
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"style": None, "style_group": ""}}],
+            "reason": "清除风格注解",
+            "dry_run": False,
+        })
+        self.assertTrue(result["written"])
+        blocks = self._blocks()
+        self.assertNotIn("style", blocks[2])
+        self.assertNotIn("style_group", blocks[2])
+
+    def test_style_with_content_still_requires_evidence(self):
+        result = self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"style": "epigraph",
+                                        "content": "新内容"}}],
+            "reason": "混改内容",
+        })
+        self.assertIn("改 content 必须给 evidence", result["error"])
+
+    def test_style_unknown_field_whitelist_unchanged(self):
+        result = self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"style_name": "epigraph"}}],
+            "reason": "未知字段",
+        })
+        self.assertIn("不允许修改字段", result["error"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

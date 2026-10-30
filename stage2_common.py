@@ -928,8 +928,20 @@ def _calibrate_levels(blocks: list, toc_entries: list,
         m = _match_anchor(text, anchors)
         if m is None:
             continue
+        # 正文位 header 豁免位置闸门（病例 066 补充）：convert 把正文位的
+        # header（bbox 下缘 > 0.10，非页顶运行头带）转成 text 后，这些块其实
+        # 带"引擎视觉标题证据"（baci p35 真节标题"引言"曾被 header 首现去重
+        # 吞掉；恢复为 text 后又可能因目录页码错（221 vs 35）被位置闸门挡下）。
+        # 仅当精确命中锚点时才豁免——模糊/前缀命中仍受闸门约束。
+        body_header = (
+            b.get("source_label") == "header"
+            and isinstance(b.get("bbox"), (list, tuple))
+            and len(b.get("bbox")) >= 4
+            and b["bbox"][3] > 0.10
+        )
         if b.get("type") != "title" and page_offset is not None \
-                and m[3] is not None and b.get("page"):
+                and m[3] is not None and b.get("page") \
+                and not (body_header and exact):
             if abs(b["page"] - (m[3] + page_offset)) > 8:
                 continue
         b["type"] = "title"
@@ -1540,7 +1552,7 @@ def _height_ladder_map(titled: list) -> dict:
     return out
 
 
-def _dedup_anchored_titles(blocks: list, toc_entries: list) -> int:
+def _dedup_anchored_titles(blocks: list, toc_entries: list, toc_pages=None) -> int:
     """锚点身份查重：命中同一目录条目的多个标题块只留一个，其余降回正文
     （type=text, level=-1）。
 
@@ -1564,6 +1576,7 @@ def _dedup_anchored_titles(blocks: list, toc_entries: list) -> int:
         order.setdefault(a[0], i)
 
     groups: dict = {}
+    anchor_meta: dict = {}
     for b in blocks:
         if b.get("type") != "title" or b.get("level", -1) <= 0:
             continue
@@ -1573,6 +1586,7 @@ def _dedup_anchored_titles(blocks: list, toc_entries: list) -> int:
         m = _match_anchor(text, anchors)
         if m:
             groups.setdefault(m[0], []).append(b)
+            anchor_meta.setdefault(m[0], []).append(m)
 
     # 可信骨架：唯一命中的锚点块（无竞争的锚定），按扫描页排序
     skeleton = sorted(
@@ -1580,33 +1594,65 @@ def _dedup_anchored_titles(blocks: list, toc_entries: list) -> int:
         for key, bs in groups.items() if len(bs) == 1 and bs[0].get("page")
     )
 
+    # P2-B（病例 066）：同名锚点组先按扫描页团簇细分——跨章重名的真标题
+    # （baci 两处“引言”p35/p253）不应按文本互杀；只有相邻页差 <= CLUSTER_GAP
+    # 的团簇内才是“章题页/章首页重复”式真重复。单元素团簇 = 无竞争，保持标题。
+    # 失败方向 = 不动作：分不清就不合并（保留标题，不降格）。
+    CLUSTER_GAP = 8
+
+    def _page_clusters(items):
+        ordered = sorted(items, key=lambda x: (x.get("page") or 0))
+        out, cur = [], []
+        for x in ordered:
+            pg = x.get("page") or 0
+            if cur and pg - (cur[-1].get("page") or 0) > CLUSTER_GAP:
+                out.append(cur)
+                cur = [x]
+            else:
+                cur.append(x)
+        if cur:
+            out.append(cur)
+        return out
+
     n = 0
     for key, bs in groups.items():
         if len(bs) < 2:
             continue
         my = order[key]
-        keep = None
-        for b in bs:
-            pg = b.get("page") or 0
-            prev_idx = max((oi for sp, oi in skeleton if sp < pg),
-                           default=None)
-            next_idx = min((oi for sp, oi in skeleton if sp > pg),
-                           default=None)
-            if (prev_idx is None or prev_idx <= my) and \
-                    (next_idx is None or my <= next_idx):
-                keep = b          # 阅读顺序上首个位置一致者
-                break
-        if keep is None:
-            keep = bs[0]          # 骨架太稀无从判定 → 留首个
-        for b in bs:
-            if b is not keep:
-                b["type"] = "text"
-                b["level"] = -1
-                b.pop("_anchored", None)
-                n += 1
+        # 细分的适用条件（失败方向=不动作）：同一锚点组内 level 一致（同类标题）
+        # 且锚点自带页码。level 不同 = 引用框/小节混入案例（FG 幻影 level 3 vs 真章
+        # level 2），沿用旧的目录序择优；锚点无页码 = 无从判断重复关系，沿用留首个。
+        _levels = {(b.get("level"), ) for b in bs}
+        _pages = [m[3] for m in anchor_meta.get(key, []) if m[3] is not None]
+        # 目录页上的"标题"是目录行（baci p27 TOC 行被 Stage2 抬成 title），
+        # 与正文真标题重名时必须按旧逻辑降格，不能享受 P2-B 的跨章保留。
+        _on_toc = bool(toc_pages) and any(b.get("page") in toc_pages for b in bs)
+        _split = len(_levels) == 1 and bool(_pages) and not _on_toc
+        for cluster in (_page_clusters(bs) if _split else [bs]):
+            if len(cluster) < 2:
+                continue          # 跨章重名：各自保留（P2-B）
+            keep = None
+            for b in cluster:
+                pg = b.get("page") or 0
+                prev_idx = max((oi for sp, oi in skeleton if sp < pg),
+                               default=None)
+                next_idx = min((oi for sp, oi in skeleton if sp > pg),
+                               default=None)
+                if (prev_idx is None or prev_idx <= my) and \
+                        (next_idx is None or my <= next_idx):
+                    keep = b          # 阅读顺序上首个位置一致者
+                    break
+            if keep is None:
+                keep = cluster[0]     # 骨架太稀无从判定 → 留首个
+            for b in cluster:
+                if b is not keep:
+                    b["type"] = "text"
+                    b["level"] = -1
+                    b.pop("_anchored", None)
+                    n += 1
     if n:
         logger.info(f"  锚点查重: {n} 个同条目重复标题块降回正文"
-                    f"（目录序一致性择优）")
+                    f"（页簇内目录序一致性择优）")
     return n
 
 
@@ -1622,6 +1668,387 @@ _JUNK_SINGLE_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'’-]*$")
 # 真标题绝不带（第 N 页）后缀——高数 p412（附录答案区）实测幻影标题。
 _JUNK_RUNNING_HEAD_RE = re.compile(
     r"^第[一二三四五六七八九十百零〇0-9]+章\s*\S.*（第\s*\d+\s*页）\s*$")
+
+
+#: 正文型注文（章末注）标记：'1.' / '[1]' / '①' / '（1）'
+_NOTE_NUM_RE = re.compile(r"^\[\s*(\d{1,3})\s*\]")
+_NOTE_DOT_RE = re.compile(r"^(\d{1,3})\s*[.\u3001\ufe52:\uff1a]\s*")
+_NOTE_CIRCLED_RE = re.compile(r"^([\u2460-\u2473])")
+_NOTE_PAREN_RE = re.compile(r"^[\uff08(]\s*(\d{1,3}|[\u2460-\u2473])\s*[\uff09)]")
+
+
+def _note_marker(text: str):
+    """返回注文编号（1 起）或 None。只认行首标记。"""
+    if not isinstance(text, str):
+        return None
+    s = text.lstrip()
+    m = _NOTE_NUM_RE.match(s)
+    if m:
+        return int(m.group(1))
+    m = _NOTE_DOT_RE.match(s)
+    if m:
+        return int(m.group(1))
+    m = _NOTE_PAREN_RE.match(s)
+    if m:
+        g = m.group(1)
+        if g.isascii() and g.isdigit():
+            return int(g)
+        return ord(g) - 0x2460 + 1
+    m = _NOTE_CIRCLED_RE.match(s)
+    if m:
+        return ord(m.group(1)) - 0x2460 + 1
+    return None
+
+
+#: 注文块允许的最大长度（defend 实测最长注文 534 字；超过多半是正文段落恰以编号开头）
+_NOTE_BLOCK_MAX_LEN = 1200
+#: 注文连跑最短长度（<3 不动作，失败方向=不动作）
+_NOTE_RUN_MIN = 3
+
+
+def _text_note_candidate(b) -> bool:
+    """注文连跑候选：text 型（待改）或已标注的 page_footnote（序列连续性）。"""
+    if not isinstance(b, dict):
+        return False
+    if b.get("type") not in ("text", "paragraph", "", "page_footnote"):
+        return False
+    if b.get("level", -1) > 0:
+        return False
+    text = (b.get("content") or "").strip()
+    # 注文块本身不设长度上限（defend 有 >1200 字的长注）；长度阈值只用于
+    # tail 扫描判定"非编号长正文 = 已离开注区"。
+    return bool(text)
+
+
+def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
+    """R3：把章末连续编号的 text 型注文块识别为 page_footnote（病例 070/073）。
+
+    背景：defend 13 个章末注区 241 条注文是 type=text（形如 '1. …'/'26. Ibid.'），
+    此前只能在产物层用 BCA 逐条改；izuno p294-297 同型。规则层下沉方案：
+
+    触发（全部满足，失败方向=不动作）：
+    1. 连续 >=3 块都是 text 型、非标题、长度 <= _NOTE_BLOCK_MAX_LEN；
+    2. 每块行首有编号标记，且编号严格 1..k 连续（k=块数）；混合标记族只认同一族；
+    3. 不是目录页（toc_pages 跳过）；
+    4. 块群位于"章末/注区"：其后紧跟 level>0 的 title 块，或已到 blocks 末尾。
+       否则视为正文里的编号列表，不动作。
+    动作：只改这些块的 type -> page_footnote（level=-1），content 一字不改。
+    """
+    if not blocks:
+        return 0
+    toc_pages = set(toc_pages or ())
+    n = 0
+    i = 0
+    total = len(blocks)
+    while i < total:
+        b = blocks[i]
+        if not _text_note_candidate(b) or (b.get("page") in toc_pages):
+            i += 1
+            continue
+        start_marker = _note_marker((b.get("content") or "").strip())
+        if start_marker != 1:
+            i += 1
+            continue
+        run = [b]
+        expect = 2
+        j = i + 1
+        while j < total:
+            nb = blocks[j]
+            if not _text_note_candidate(nb) or (nb.get("page") in toc_pages):
+                break
+            marker = _note_marker((nb.get("content") or "").strip())
+            page_prev = run[-1].get("page") or 0
+            page_cur = nb.get("page") or 0
+            if marker != expect:
+                # 容忍 1-2 个无编号续行块（注文被 OCR 拆块）：向后找下一个编号，
+                # 编号接上则跨过续行继续同一序列；接不上则本序列到此为止。
+                skipped = 0
+                k = j
+                found = None
+                while k + 1 < total and skipped < 2:
+                    k += 1
+                    cb = blocks[k]
+                    cm = _note_marker((cb.get("content") or "").strip())
+                    if cm == expect:
+                        found = k
+                        break
+                    if not _text_note_candidate(cb):
+                        break
+                    skipped += 1
+                if found is None:
+                    break
+                j = found
+                nb = blocks[j]
+                page_cur = nb.get("page") or 0
+            if page_cur < page_prev or page_cur - page_prev > 2:
+                break
+            run.append(nb)
+            expect += 1
+            j += 1
+        # 章末守卫 + 续扫：run 之后沿块流寻找下一个 level>0 标题（限 40 块），
+        # 期间允许：短续行/运行头/页码零碎块；跳号 <=1 时接受并继续（OCR 丢编号，
+        # defend p135 缺 11 号）；乱序编号块跳过不转换；遇到长正文（>1200 字）即
+        # 判定已离开注区。找到标题 = 章末注区成立；否则本序列不动作。
+        tail_ok = False
+        scan = j
+        missing = 0
+        while scan < total and scan < j + 120:
+            nb = blocks[scan]
+            ntype = nb.get("type")
+            ntext = (nb.get("content") or "").strip()
+            if ntype == "title" and nb.get("level", -1) > 0:
+                tail_ok = True
+                break
+            if ntype in ("text", "paragraph", "") and len(ntext) > _NOTE_BLOCK_MAX_LEN:
+                break                  # 长正文 = 已离开注区
+            if not _text_note_candidate(nb):
+                scan += 1
+                continue
+            marker = _note_marker(ntext)
+            if marker is None:
+                if len(ntext) > _NOTE_BLOCK_MAX_LEN:
+                    break
+                scan += 1
+                continue
+            if marker == expect:
+                run.append(nb)
+                expect += 1
+                scan += 1
+                continue
+            if marker == expect + 1 and missing == 0:
+                missing += 1
+                expect = marker + 1
+                run.append(nb)
+                scan += 1
+                continue
+            if marker < expect:
+                scan += 1          # 乱序/重复块：跳过不转换，继续找后续编号
+                continue
+            break
+        if not tail_ok or len(run) < _NOTE_RUN_MIN:
+            i += 1
+            continue
+        i = scan
+        changed = 0
+        for nb in run:
+            if nb.get("type") in ("text", "paragraph", ""):
+                nb["type"] = "page_footnote"
+                nb["level"] = -1
+                changed += 1
+        if changed < 1:
+            # 全是已标注 page_footnote：无可转换文本，静默略过（失败方向=不动作）
+            i = j
+            continue
+        n += changed
+        logger.info("  章末注识别: %d 条 text 型编号注文改 page_footnote（p%d-p%d，序列 %d 块）",
+                    changed, run[0].get("page"), run[-1].get("page"), len(run))
+        i = j
+    return n
+
+
+def _fix_matter_boundaries_by_titles(blocks: list, front_matter, back_matter,
+                                    toc_entries: list) -> dict:
+    """R4（病例 070/073）：用正文标题/目录锚点交叉校验前后页边界。
+
+    两个窄规则（证据不足一律不动作）：
+
+    A. **前页收窄**：若某个 front_matter 条目的页码区间内部出现 level>0 的正文标题，
+       且该标题锚定到目录条目（锚点页码存在时须与块页相差 <=8），说明边界吞了正文章，
+       把该条目 page_end 收窄到该标题页之前。只收窄、不扩大。
+    B. **后页对齐**：若 back_matter 条目标签（归一化）唯一地出现在某个正文标题里，
+       且该标题页早于条目 page_start，则把 page_start 对齐到标题页，并把前一条的
+       page_end 同步到标题页-1。只提前、不推后。
+
+    返回 {"front": [...], "back": [...]} 变更清单；无证据时为空。
+    """
+    changed = {"front": [], "back": []}
+    if not isinstance(blocks, list):
+        return changed
+    anchors = _build_anchors(toc_entries or [])
+
+    # A. front_matter 收窄
+    if isinstance(front_matter, list):
+        for item in front_matter:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ps = int(item.get("page_start"))
+                pe = int(item.get("page_end"))
+            except (TypeError, ValueError):
+                continue
+            if pe <= ps:
+                continue
+            body_pages = []
+            for b in blocks:
+                if b.get("type") != "title" or b.get("level", -1) <= 0:
+                    continue
+                pg = b.get("page")
+                if not isinstance(pg, int) or isinstance(pg, bool):
+                    continue
+                if not (ps < pg <= pe):
+                    continue
+                text = (b.get("content") or "").strip()
+                m = _match_anchor(text, anchors)
+                if m is None or not isinstance(m[1], int) or m[1] <= 0:
+                    continue
+                exact = m[0] == _normalize_title(text)
+                if (not exact) and m[3] is not None and abs(pg - int(m[3])) > 8:
+                    continue        # 模糊命中且页码对不上 → 证据弱，不动作
+                body_pages.append(pg)
+            if body_pages:
+                new_end = min(body_pages) - 1
+                if new_end >= ps:
+                    changed["front"].append((item.get("label"), pe, new_end))
+                    item["page_end"] = new_end
+
+    # B. back_matter 对齐
+    if isinstance(back_matter, list):
+        titles = [(b.get("page"), (b.get("content") or "").strip())
+                  for b in blocks
+                  if b.get("type") == "title"
+                  and b.get("level", -1) > 0
+                  and isinstance(b.get("page"), int)
+                  and not isinstance(b.get("page"), bool)]
+        for idx, item in enumerate(back_matter):
+            if not isinstance(item, dict):
+                continue
+            lk = _normalize_title(item.get("label") or "")
+            if not lk:
+                continue
+            hits = [pg for pg, txt in titles if lk in _normalize_title(txt)]
+            if len(hits) != 1:
+                continue            # 无匹配或多义 → 不动作
+            pg = hits[0]
+            try:
+                ps = int(item.get("page_start"))
+            except (TypeError, ValueError):
+                continue
+            if pg >= ps:
+                continue            # 只提前、不推后
+            changed["back"].append((item.get("label"), ps, pg))
+            item["page_start"] = pg
+            if idx > 0 and isinstance(back_matter[idx - 1], dict):
+                prev = back_matter[idx - 1]
+                try:
+                    prev_ps = int(prev.get("page_start"))
+                except (TypeError, ValueError):
+                    prev_ps = 1
+                if pg - 1 >= prev_ps:
+                    prev["page_end"] = pg - 1
+
+    if changed["front"] or changed["back"]:
+        logger.info("  前后页边界交叉校验: front %s / back %s",
+                    changed["front"], changed["back"])
+    return changed
+
+
+def _demote_titles_on_toc_pages(blocks: list, toc_pages) -> int:
+    """R2 收尾守卫：目录页上的 title 块一律降回正文。
+
+    目录页整页都是目录行（章名+页码），Stage2 的锚点/全局定级可能把某几行
+    抬成 title（baci p27『第三章 … 077』被抬成 title → 幻影标题/未锚上/边界
+    巡检新增）；目录页不可能是正文章节起点，降格是确定性动作。
+    失败方向 = 不动作：只在已知目录页范围内降格，不碰其他页。
+    """
+    if not blocks or not toc_pages:
+        return 0
+    n = 0
+    for b in blocks:
+        if b.get("type") != "title":
+            continue
+        if b.get("page") in toc_pages:
+            b["type"] = "text"
+            b["level"] = -1
+            b.pop("_anchored", None)
+            n += 1
+    if n:
+        logger.info("  目录页标题降格: %d 个目录页 title 块降回正文", n)
+    return n
+
+
+#: 篇分隔页标题形态（与 popo/convert.py 的 _PART_HEADER 同口径；此层独立定义避免跨模块私名）
+_PART_TITLE_RE = re.compile(
+    r"^第[一二三四五六七八九十百零〇0-9]+[编篇卷部]"
+    r"|^(part|volume|book|teil|partie|tome)\b",
+    re.I,
+)
+
+#: 篇分隔页标题允许的最大长度（'第二部分' / 'Part III' 都很短；超长不像截断篇题）
+_PART_TITLE_MAX_LEN = 16
+
+
+def _rescue_truncated_part_titles(blocks: list, toc_entries: list) -> int:
+    """P1-B'（病例 065）：把被 OCR 截断成 text 的篇分隔页标题提升为 title。
+
+    场景（baci p251）：印刷篇分隔页 = '第二部分' + 副题 '关于全球危机与中国对策研究的
+    简报和会议记录选辑'；OCR 把 '第二部分' 读成 text（无 text_level）、副题读成
+    title level=-1；目录条目 page=None（stage1 丢了篇题首行）。
+    旧 P1-B 依赖运行头 header 做截断锚点，R2 P1-A 已把运行头跳过，故改为结构化判据：
+
+    触发（全部满足，失败方向=不动作）：
+    1. 存在 page=None 的顶层目录条目（level 最低）；
+    2. text 块是 '第X部分/编/篇/卷/部' 或 'Part X' 形状且短（<= _PART_TITLE_MAX_LEN）；
+    3. 同页紧随其后的 3 块内有一块包含该目录条目的归一化键；
+    4. 候选对全表唯一（多义不动作）。
+    动作：只改该块 type/level；不改 content、不新增 toc_entries。
+    """
+    candidates = []
+    for e in toc_entries or []:
+        if not isinstance(e, dict):
+            continue
+        raw = e.get("text")
+        raw = raw.strip() if isinstance(raw, str) else ""
+        if not raw or e.get("page") is not None:
+            continue
+        try:
+            level = int(e.get("level", 0))
+        except (TypeError, ValueError):
+            continue
+        key = _normalize_title(raw)
+        if level > 0 and key:
+            candidates.append((level, key))
+    if not candidates:
+        return 0
+    top_level = min(level for level, _k in candidates)
+    top = [(level, key) for level, key in candidates if level == top_level]
+    if not top:
+        return 0
+
+    def _entry_of(text):
+        key = _normalize_title(text)
+        for _level, ekey in top:
+            if ekey and ekey in key:
+                return ekey
+        return None
+
+    matches = []
+    for i, b in enumerate(blocks):
+        if b.get("type") != "text" or b.get("level", -1) > 0:
+            continue
+        text = (b.get("content") or "").strip()
+        if not text or len(text) > _PART_TITLE_MAX_LEN:
+            continue
+        if not _PART_TITLE_RE.match(text):
+            continue
+        for nb in blocks[i + 1:i + 4]:
+            if nb.get("page") != b.get("page"):
+                continue
+            if nb.get("type") not in ("text", "title", ""):
+                continue
+            ekey = _entry_of((nb.get("content") or "").strip())
+            if ekey:
+                matches.append((b, top_level, ekey))
+                break
+    if len(matches) != 1:
+        if len(matches) > 1:
+            logger.info(f"  篇题救援: {len(matches)} 个候选不唯一，不动作")
+        return 0
+    block, level, ekey = matches[0]
+    block["type"] = "title"
+    block["level"] = level
+    logger.info("  篇题救援: 截断篇题 %r 提升为 title L%d（目录条目键 %r）",
+                (block.get("content") or "").strip(), level, ekey)
+    return 1
 
 
 def _veto_junk_titles(blocks: list, toc_entries: list) -> int:
@@ -2372,8 +2799,24 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
     # ── 页码救援/回补未锚上的目录条目（章扉页被 OCR 整块漏识别等） ──
     _rescue_by_page(blocks, light.get("toc_entries", []))
 
-    # ── 锚点身份查重 + 无锚垃圾标题否决（救援后、下沉前） ──
-    _dedup_anchored_titles(blocks, light.get("toc_entries", []))
+    # 最终目录页集合（1-based）：repair 检测 ∪ front_matter 中 type=toc 的区间。
+    # baci 目录 23-31 的检测只覆盖部分页，必须以后页边界为准，否则目录行标题清不干净。
+    toc_guard = {p + 1 for p in toc_pages}
+    for _fm in light.get("front_matter") or []:
+        if not isinstance(_fm, dict) or _fm.get("type") != "toc":
+            continue
+        try:
+            _ps = int(_fm.get("page_start"))
+            _pe = int(_fm.get("page_end"))
+        except (TypeError, ValueError):
+            continue
+        if _pe >= _ps:
+            toc_guard |= set(range(_ps, _pe + 1))
+
+    # ── 锚点身份查重 + 切断篇题救援 + 无锚垃圾标题否决（救援后、下沉前） ──
+    _dedup_anchored_titles(blocks, light.get("toc_entries", []),
+                           toc_pages=toc_guard)
+    _rescue_truncated_part_titles(blocks, light.get("toc_entries", []))
     _veto_junk_titles(blocks, light.get("toc_entries", []))
 
     # ── 无编号无锚标题下沉（救援完成后执行：系列块如'答学友问2..12'
@@ -2390,6 +2833,13 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
     # 的免费真值；最后执行，层级不再被任何后续机制覆盖。目录页跳过——
     # 词表条目在目录页上是罗列行不是标题；toc_pages 此处为 0 起页码） ──
     _anchor_frontmatter_lexicon(blocks, toc_pages={p + 1 for p in toc_pages})
+
+    # ── 规则层 R3/R4：text 型章末注识别 + 前后页边界交叉校验（在落盘前） ──
+    _classify_text_note_runs(blocks, toc_pages=toc_guard)
+    _fix_matter_boundaries_by_titles(
+        blocks, light.get("front_matter"), light.get("back_matter"),
+        light.get("toc_entries", []))
+    _demote_titles_on_toc_pages(blocks, toc_guard)
 
     blocks_path = work_dir / "popo_blocks.json"
     with open(blocks_path, "w", encoding="utf-8") as f:

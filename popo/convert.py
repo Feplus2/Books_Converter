@@ -18,6 +18,7 @@ xyxy，page_idx 从 0 起）转成 Popo 推理所需的按页分组结构：
 
 import logging
 import re
+from collections import Counter
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,30 @@ def _norm_bbox(bbox) -> list[float] | None:
     return vals
 
 
+#: MinerU/PaddleOCR 带出的 Markdown 转义工件（病例 068）
+_MD_ESCAPE_TRIGGER = ("\\$", "\\_")
+
+
+def _unescape_md(text):
+    """保守反转义 `\\$` / `\\_` 工件（病例 068 born）。
+
+    失败方向 = 不动作：
+    - 没有工件 token → 原样返回；
+    - 文本里仍有未转义 `$`（可能数学区）或含 `\\(`/`\\[` 数学定界 → 混排拿不准，整段原样；
+    - 否则 `\\$`→`$`、`\\_`→`_`。
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    if not any(tok in text for tok in _MD_ESCAPE_TRIGGER):
+        return text
+    # 只替换"未被反斜杠转义的 +$ / +_"（双反斜杠 \$/\\_ 不属于目标工件）
+    without = re.sub(r"(?<!\\)\\\$", "$", text)
+    # 去掉转义后仍有未转义 $ / LaTeX 数学定界 → 拿不准，原样（不破坏 LaTeX）
+    if re.search(r"(?<!\\)\$", text) or "\\(" in text or "\\[" in text:
+        return text
+    return re.sub(r"(?<!\\)\\_", "_", without)
+
+
 def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict[str, list[dict]]:
     """
     把 MinerU content_list 转成 Popo 的 pages dict。
@@ -59,7 +84,15 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
     """
     page_map: dict[int, list[dict]] = {}
     n_skipped = 0
-    seen_part_headers: set[str] = set()
+    seen_header_texts: set[str] = set()
+    # R2：页眉文本全书出现次数。重复出现 = 运行头 → 整类丢弃；
+    # 只出现一次 = 可能是章节首页的真实标题 → 保留首现为 text 交 stage2 裁决（旧行为）。
+    header_counts: Counter = Counter()
+    for _b in content_list:
+        if isinstance(_b, dict) and str(_b.get("type", "")) == "header":
+            _t = _b.get("text") or ""
+            if isinstance(_t, str) and _t.strip():
+                header_counts[re.sub(r"\s+", "", _t)] += 1
 
     for idx, block in enumerate(content_list):
         bbox = _norm_bbox(block.get("bbox"))
@@ -77,6 +110,9 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
             if btype not in ("image", "table"):
                 if not isinstance(content, str) or not content.strip():
                     return
+            if btype == "text" and isinstance(content, str):
+                # 规则层 R1：文本类块的反转义工件修复（失败方向=不动作）
+                content = _unescape_md(content)
             out = {
                 "type": btype,
                 "content": content.strip() if isinstance(content, str) else content,
@@ -144,20 +180,37 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
             emit("page_footnote", block.get("text"))
 
         elif src_type in _SKIP_TYPES:
-            # 页眉的每种文本只保留首次出现（防每页运行的页眉重复）：
-            # - 编/篇/卷/部 形状：常被引擎误标为 header，直接捞回为标题
-            # - 其余页眉：首次出现保留为 text（它可能其实是节起始页的标题，
-            #   如'参考文献'的章节首页页眉，交给 stage2 锚点晋升裁决）
+            # 页眉分类（R2 规则层；病例 065 P1-A / 066 P2-A / 070 / 073）：
+            # 1) 页顶运行头带（bbox[3] <= 0.10）：
+            #    - 编/篇/卷/部 形状 → 运行头，跳过（P1-A，防幻影篇题）；
+            #    - 同文本全书出现 ≥2 次 → 运行头，整类跳过（防每页书眉重复入正文）；
+            #    - 只出现 1 次 → 可能是章节首页真实标题，保留首现为 text 交 stage2 裁决。
+            # 2) 正文位 header（bbox[3] > 0.10）：
+            #    - 编/篇/卷/部 形状 → 保留 title（真实分隔页）；
+            #    - 其余 → 一律 text，且不参与首现去重（P2-A：防"引言"这类正文位真节标题被吞）。
+            # 失败方向 = 不动作：证据不足时退回旧行为，不删正文内容。
             if src_type == "header":
                 htext = (block.get("text") or "").strip()
                 if htext:
                     key = re.sub(r"\s+", "", htext)
-                    if key not in seen_part_headers:
-                        seen_part_headers.add(key)
-                        if _PART_HEADER.match(htext):
+                    y2 = bbox[3]
+                    is_part = bool(_PART_HEADER.match(htext))
+                    if y2 > 0.10:
+                        if is_part:
                             emit("title", htext)
                         else:
                             emit("text", htext)
+                        seen_header_texts.add(key)
+                        continue
+                    if is_part:
+                        n_skipped += 1
+                        continue
+                    if header_counts.get(key, 1) >= 2:
+                        n_skipped += 1
+                        continue
+                    if key not in seen_header_texts:
+                        seen_header_texts.add(key)
+                        emit("text", htext)
                         continue
             n_skipped += 1
             continue

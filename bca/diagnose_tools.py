@@ -1,4 +1,10 @@
-"""BCA 诊断/验收层：diagnose（判卷器体检）与 verify（改前/改后验收）。
+"""BCA 诊断/验收层：diagnose（判卷器体检）与 verify（改前/改后验收）两个独立工具。
+
+为什么保持两个工具（第 5 场工具治理审计结论）：两者输入与生命周期不同——
+- diagnose 扫当前 workdir 产物出 findings（无输入文件，可随时跑）；
+- verify 对比两份已存在的 exam.run_all 报告（before/after 文件，改完才跑）。
+参数零重叠、返回契约完全不同，合成 action 分派只是硬塞 union 参数、让契约变糊；
+质量优先，故不合并（详见 bca/README.md「工具治理」与第 5 场 REPORT）。
 
 diagnose：复用 exam.prop_checks 的"无金标体检"（标记泄漏/跨页重复/页眉泄漏/EPUB 残留），
 并补一份全局健康摘要（页覆盖、块型分布、低文本页、目录条目数、PDF 页数），帮 BCA 判断
@@ -142,36 +148,15 @@ def _global_summary(ctx, blocks, structure):
     }
 
 
-@tool(
-    name="diagnose",
-    summary="判卷器体检：扫产物输出结构化 findings（带分类/建议动作）+ 全局健康摘要",
-    params={
-        "source_text_policy": {
-            "type": "str",
-            "default": "conservative",
-            "enum": list(POLICY_CHOICES),
-            "desc": "源字错更正力度（silent/conservative/aggressive）；首场只记录，不实现",
-        },
-        "include_global": {
-            "type": "bool",
-            "default": True,
-            "desc": "是否返回全局健康摘要（页覆盖/块型/低文本页/目录条目）",
-        },
-    },
-    returns={
-        "source_text_policy": "str",
-        "findings": "list[{check, category, severity, action, page, block_id, snippet, reason}]",
-        "counts": "dict[check -> int]",
-        "global": "dict | null（include_global=true 时）",
-        "warning": "str | null（判卷器不可用/出错时）",
-    },
-    tags=("diagnose", "read"),
-)
-def diagnose(ctx, params):
+def _diagnose(ctx, params):
     policy = params.get("source_text_policy") or "conservative"
     if policy not in POLICY_CHOICES:
         raise BcaError("source_text_policy 必须是 {}，收到 {}".format(
             "/".join(POLICY_CHOICES), policy))
+    include_global = params.get("include_global", True)
+    if not isinstance(include_global, bool):
+        raise BcaError("include_global 必须是 bool（true/false），收到 {!r}".format(
+            include_global))
 
     blocks = ctx.popo_blocks
     structure = ctx.structure
@@ -210,7 +195,7 @@ def diagnose(ctx, params):
         "findings": findings,
         "warning": warning,
     }
-    if params.get("include_global", True):
+    if include_global:
         payload["global"] = _global_summary(ctx, blocks, structure)
     return payload
 
@@ -227,35 +212,7 @@ def _resolve_report_path(ctx, raw, default_name):
     return Path.cwd() / path
 
 
-@tool(
-    name="verify",
-    summary="验收器：对比改前/改后两份 exam 报告，给 ACCEPT/REJECT（不许变坏/新增嫌疑/召回退步）",
-    params={
-        "before": {
-            "type": "str",
-            "desc": "改前 exam.run_all 报告路径；缺省 <run_dir>/report_before.json",
-        },
-        "after": {
-            "type": "str",
-            "desc": "改后 exam.run_all 报告路径；缺省 <run_dir>/report_after.json",
-        },
-        "require_fixed": {
-            "type": "bool",
-            "default": True,
-            "desc": "是否要求至少修好一题/消除一条嫌疑（NO_CHANGE 不算通过）",
-        },
-    },
-    returns={
-        "accepted": "bool",
-        "verdict": "IMPROVED | NO_CHANGE | REGRESSION",
-        "toc_fixed/toc_broken/toc_still_fail/toc_missing": "list[str]",
-        "prop_new/prop_resolved": "list[dict]",
-        "recall_delta": "dict | null",
-        "acceptance_reasons": "list[str]",
-    },
-    tags=("verify", "read"),
-)
-def verify(ctx, params):
+def _verify(ctx, params):
     compare_fn = _load_compare()
     if compare_fn is None:
         raise BcaError("exam.compare 不可用（需要在仓库根目录运行），无法验收")
@@ -289,3 +246,76 @@ def verify(ctx, params):
     }
     payload.update(result)
     return payload
+
+# ---------------------------------------------------------------------------
+# 工具：diagnose（判卷器体检）
+# ---------------------------------------------------------------------------
+
+@tool(
+    name="diagnose",
+    summary="判卷器体检：扫当前产物输出结构化 findings（带分类/建议动作）+ 全局健康摘要",
+    params={
+        "source_text_policy": {
+            "type": "str",
+            "default": "conservative",
+            "enum": list(POLICY_CHOICES),
+            "desc": "源字错更正力度（silent/conservative/aggressive）；首场只记录，不实现",
+        },
+        "include_global": {
+            "type": "bool",
+            "default": True,
+            "desc": "是否返回全局健康摘要（页覆盖/块型/低文本页/目录条目）",
+        },
+    },
+    returns={
+        "source_text_policy": "str",
+        "policy_note": "str：保守保留口径说明",
+        "findings": "list[{check, category, severity, action, page, block_id, snippet, reason}]",
+        "counts": "dict[check -> int]",
+        "total": "int：findings 总数",
+        "global": "dict | null（include_global=true 时）",
+        "warning": "str | null（判卷器不可用/出错时）",
+    },
+    tags=("diagnose", "read"),
+)
+def diagnose(ctx, params):
+    return _diagnose(ctx, params)
+
+
+# ---------------------------------------------------------------------------
+# 工具：verify（改前/改后验收）
+# ---------------------------------------------------------------------------
+
+@tool(
+    name="verify",
+    summary="验收器：对比改前/改后两份 exam 报告，给 ACCEPT/REJECT（不许变坏/新增嫌疑/召回退步）",
+    params={
+        "before": {
+            "type": "str",
+            "desc": "改前 exam.run_all 报告路径；缺省 <run_dir>/report_before.json",
+        },
+        "after": {
+            "type": "str",
+            "desc": "改后 exam.run_all 报告路径；缺省 <run_dir>/report_after.json",
+        },
+        "require_fixed": {
+            "type": "bool",
+            "default": True,
+            "desc": "是否要求至少修好一题/消除一条嫌疑（NO_CHANGE 不算通过）",
+        },
+    },
+    returns={
+        "accepted": "bool",
+        "before": "str：改前报告路径",
+        "after": "str：改后报告路径",
+        "verdict": "IMPROVED | NO_CHANGE | REGRESSION",
+        "toc_fixed/toc_broken/toc_still_fail/toc_missing": "list[str]",
+        "prop_new/prop_resolved": "list[dict]",
+        "recall_delta": "dict | null",
+        "acceptance_reasons": "list[str]",
+    },
+    tags=("verify", "read"),
+)
+def verify(ctx, params):
+    return _verify(ctx, params)
+

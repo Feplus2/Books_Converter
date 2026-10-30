@@ -374,16 +374,16 @@ nav/validate 合法、qc_book 不新增红牌（baci 既有 1 红保持、born/d
 
 ---
 
-## 9. 挂账：可读性巡检（BCA 的「像人一样读 20 页」能力）
+## 9. 可读性巡检（BCA 的「像人一样读 20 页」能力）——2026-10-30 第四场已落地
 
 > 来源：2026-10-30 用户验收 defend 时，人工读 20 页就发现 4 类明显问题（章节吞并/页眉混入/注文黏连/引号方向），
 > 而判卷器全部漏检。用户明确：**这些明显问题应该在 BCA 范畴内，Agent 循环要能检出并修复。**
 
-### 9.1 新增工具愿望（并列 backlog，优先级高）
+### 9.1 工具清单（2026-10-30 已实现：bca/scan_tools.py，5 个只读工具 + 61 tests）
 
 | 工具 | 作用 | 证据形态 |
 |---|---|---|
-| `running_head_scan` | 多页页顶/页底重复短串 → running head 候选 | 页/bbox/重复次数 |
+| `running_head_scan` | Stage1 header/footer/page_number 与 popo 同页对照 + 多页页顶重复短串 → running head/页码泄漏候选 | 页/block_id/Stage1 类型/重复证据 |
 | `chapter_boundary_audit` | structure front/back matter 边界 vs 正文标题/目录页码 → 可疑边界 | 边界页/被吞标题/目录依据 |
 | `note_block_scan` | 连续 `N.`/`①`/`[1]` 短块（尤其页底/章末）→ 注文候选 | 页/块 id/形状 |
 | `quote_scan` | 成对引号方向/直弯混用/同侧引号（EPUB/md/tex 三格式） | 文件/行/原文 |
@@ -398,9 +398,169 @@ nav/validate 合法、qc_book 不新增红牌（baci 既有 1 红保持、born/d
   由 BCA 决定是否进入修复策略；
 - 判卷器扩展（readability prop checks）需单独一轮 exam 改动。
 
-### 9.3 第四场第一个目标
+### 9.3 第四场实测（defend，2026-10-30 晚）
 
-- defend：用上述巡检工具出完整可疑清单（用户已人工发现 4 类），
-- 然后按「边界→页眉→注文→引号」顺序做产物层修复 + 重渲染 + 抽读验收；
-- 详细取证与 DoD：`docs/BCA-第四场-defend体检.md`。
+5 工具全部落地并对同一本书做「改前/改后」双向验证（证据：`_regress/agent-runs/bca-live-004/scans/`）：
+
+| 工具 | 改前（冻结基线 live-003） | 改后（live-004 修复态） |
+|---|---|---|
+| running_head_scan | 24（21 页眉 + 3 页码；含 p25/165、p26/168） | **0** |
+| chapter_boundary_audit | 3（front 吞章 1 + back 边界 2；body_start=29） | **0**（body_start=24） |
+| note_block_scan | 15 candidate + 1 info（23 段 text 型注文 run） | **0 candidate + 24 info**（全 page_footnote） |
+| quote_scan | 同侧 230 / tex 裸 ASCII 178 行 | 同侧 **13** / tex 裸 ASCII **14 行**（奇数引号段落残留） |
+| readability_sample | p24 boundary+dup_title、p25/26 running_head_like | p24–26 flags **[]**；全量可疑页 13→11（余为固有 dup_title/short_fragment） |
+
+**口径教训**：header_leak 类问题只靠「同一串 ≥6 页重复」会漏（每章页眉只 1–3 次），必须补「Stage1 类型 ↔ popo 同页对照」信号；
+注文识别靠「标题分隔 + 编号 1..k 连续 + marker 占比 + continuation 片段」区域规则，纯 regex 单块判定会碎；
+quote_scan 是**显示层近似巡检**（EPUB 直/弯混用按 DoD 只记 info；同侧/失衡/裸 ASCII 才 candidate），tex 裸 ASCII 与 PDF 同侧需分开计数。
+
+---
+
+## 10. 第四场实测记录：defend 结构修复（2026-10-30 晚）
+
+> 用户验收第三场 defend 产物时读 20 页发现 4 类结构问题（判卷器 exam 全绿却一个没检出）。
+> 本场按「住进去再装修」：先修（产物层），把过程中反复伸手的动作固化成 5 个只读巡检工具，再用同一批工具做改前/改后验收。
+> 完整修复记录：`_regress/agent-runs/bca-live-004/repair/REPAIR_REPORT.md`；独立复核：`_regress/agent-runs/bca-live-004/verify/ROUND4_VERDICT.md`。
+
+### 10.1 修复链路（22+ 步，零 API）
+
+1. 基线冻结 + 改前证据：副本 bca-live-004、exam 改前报告、diagnose/nav/validate/format 快照、sha256 manifest；
+2. 可读性巡检（5 工具）出「可疑清单」：24 running head、3 边界、23 段注文 run、230 同侧引号；
+3. 产物层修：`structure_set`（front_matter 13–23 + back_matter 4 path）→ `popo_remove`（24 条页眉/页码，归档）→
+   `popo_update`（241 条 text→page_footnote；66 条 Stage1 content_list 同步）→ `render_epub` → `refresh_exports` → xelatex 编译 PDF；
+4. 改后齐检：exam compare（NO_CHANGE）、qc 绿、三格式关键字段（脚注 257/257/257、封面一致）、内容不丢归因、5 工具复跑、EPUB/PDF 亲读。
+
+### 10.2 结果
+- nav：第一章 `one 7 JANUARY 1976`；front_04 Introduction 不再含 One 正文、末尾 26 条注文 aside；各章末注 263 条全部进 aside；
+- PDF 273 页：首屏 `“Society Must Be Defended”` 成对；全文无 ASCII 直引号；
+- exam：15/15、prop 0、recall 不变、nav_rate 0.8667→0.9333；qc 绿；内容 strict preserved=True；
+- 工具台：27→32 tools；bca 266 tests 全绿；新增 `format_tools` 的 TeX 引号 ligature 归一（三格式比对口径，避免引号显示层改动误报缺失）；
+- 独立复核：fresh verifier **ACCEPT（62/62 required 断言、0 FAIL）**，报告 `_regress/agent-runs/bca-live-004/verify/ROUND4_VERDICT.md`。
+
+### 10.3 教训与下一场
+- **判卷器盲区要专门补工具**：可读性巡检与 exam 是互补（exam 管机械不变量，巡检管「像不像书」）；下一轮可把其中高置信 check 沉淀成 exam prop（单独一轮 exam 改动）。
+- **产物层修复必须能回滚/可审计**：本轮 289 条结构 diff、24 条归档、66 条 Stage1 类型改动全部有 archive/backup；曾试的注文片段合并因 qc 黄牌回滚——教训：qc 口径也是产品契约。
+- **同源根因要追到底**：用户报 Introduction 26 条注文，实际全书 241 条 + 后页边界错位；BCA 的价值是顺手把同根因的清干净，而不是只修被点名的那一处。
+- 规则层（Stage1 注文识别、convert 边界/header、前后页渲染优先 popo type）仍需批准后单独一轮，否则下本书复现（FIXLOG 073）。
+
+---
+
+## 11. 工具治理（2026-10-30 深夜用户指示后新增，长期规则）
+
+> 背景：第四场结束时模型面工具已 **32 个**，用户明确敲警钟——工具不是免费的，加工具要审慎；不应由用户提醒一次才收敛一次，要沉淀为规则。
+> 完整任务书/审计表：`docs/BCA-第5场-工具治理与风格通道.md` §3。
+
+### 11.1 准入原则
+
+1. **默认不封装**：通用能力（读写文件/运行命令/读页图/网络）+ 文档处理依赖（PyMuPDF、ebooklib、lxml、BeautifulSoup、MiKTeX 等）能稳定做到的，不新增领域工具；
+2. **四选一才升级为工具**：① 实际使用 ≥2 次；② 需要安全护栏（写/备份/回滚/审计）；③ 需要稳定 JSON 契约供模型判断/组合；④ 通用方式做不稳；
+3. **合并优先于新增**：同一件事的不同侧面做一个工具的模式/参数，而不是多个工具；
+4. **每个工具必须有**：一句话语义、参数/返回契约、失败方向、测试、文档条目；
+5. **模型面工具预算 ≈20 是参考线，不是硬指标**（2026-10-31 用户拍板：“20 个工具只是上一个 Agent 画的红线而已…质量是最不能牺牲的东西”）。
+   预算的作用是防无限扩张；**质量（语义清晰/契约自然/安全护栏/可测试/可发现）优先于数字**。合并必须让工具更好用，
+   不许为凑数字硬塞 union 参数/混合语义——那种情况宁可拆回独立工具（第 5 场就拆回了 2 组）。
+6. **每场收尾审计**：list 一遍，新增/合并/降级/删除都登记（含收益/代价/能力映射）；工具目录牌（MCP catalog）暂不做，等核心稳定后只做增量暴露。
+
+### 11.2 第 5 场执行结果（32 → 22，质量优先）
+
+**最终模型面 22 个**（`python -m bca list` → count=22；Windows GBK 控制台不再 UnicodeEncodeError）：
+
+| 组 | 工具 | 说明 |
+|---|---|---|
+| 安全 | backup / snapshot(action=diff\|rollback\|list) | 3→2；rollback/diff 同属快照管理，新增 list |
+| 读真值 | pdf_text(mode=page\|search) / stage1(mode=list\|search) / search_everywhere / page_dossier / extract_facts / render_page | 前两组各 2→1（同一数据层两种读法）；**render_page 新增** |
+| 块/结构写 | popo_list / popo_diff_stage1 / popo_update(op=update\|unescape；style/style_group) / popo_insert / popo_remove / structure_get / structure_set | unescape 降级为 op；风格写入扩白名单；读写分离保留 |
+| 渲染/产物 | render_outputs(formats=epub/md/tex) / epub_inspect(mode=nav\|validate\|locate) | 合并两对，且 render_outputs 一次调用固定 epub→md→tex（防 md/tex 过期） |
+| 巡检/判卷 | readability_scan(checks=[running_head/chapter_boundary/note_block/quote/readability_sample]) / diagnose / verify / check_format_consistency / compare_epub_text | 5 巡检→1；**diagnose/verify、check_format_consistency/compare_epub_text 质量门拆回独立**（语义/输入/生命周期不同，硬合并会让契约变糊） |
+
+- **质量门自审结论**：保留 6 组合并（snapshot / pdf_text / stage1 / epub_inspect / render_outputs / readability_scan / popo_update op）：语义自然、参数共享、旧契约平铺保留；拆回 2 组（diagnose/verify、check_format_consistency/compare_epub_text）：union 参数互斥、语义混杂。
+- **能力不丢**：17 个旧工具名移除并逐名断言“未知工具”；每条旧能力都有迁移测试（映射矩阵见 `bca/README.md`、`_regress/agent-runs/bca-live-005/toolsmith/REPORT.md` §3）；测试 266 → **323 全绿**（未删/未弱化旧断言）。
+- **render_page 规格**：fitz+Pillow；`mode=page|stitch|contact`；`bbox` 页内归一化 0..1（与 popo bbox 同口径，磅值明确拒绝）；`binarize`；dpi 36..600、单次≤64 页、单页>20MP 自动降 dpi、画布>40MP 按比例缩；越界页软失败；返回每页 `page_px` 有效像素元数据；只写 `<run_dir>/_bca_previews/`。
+  实测：defend 11 个章首页一次渲染（dpi130，1105×1430/页）+ 4×3 缩略图墙；第 5 场验收包 previews 即其产物。
+- **CLI 修复**：`python -m bca list` 在 Windows GBK 控制台因摘要含 ⑳ 抛 UnicodeEncodeError → `bca/cli.py` 入口 stdout reconfigure UTF-8 + 兜底，附回归测试。
+- 残余 papercut（挂账）：`--args-file` 目前要求无 BOM JSON（PowerShell `Out-File` 默认带 BOM 会报 “Unexpected UTF-8 BOM”）；可用 `--args` 内联或 write 工具落文件。
+
+### 11.3 经验流程（沉淀）
+
+ad-hoc 脚本 →（第二次实际使用）→ Python 函数/内部 API →（满足四条件）→ 模型面工具（契约+测试+README）→ 每场审计。
+反例（第四场教训）：区域判定/批量改型写成 repair/ 一次性脚本；正确做法「判断靠读、脚本只做机械执行」。
+
+### 11.4 自主发现与修复循环（2026-10-31 用户校准，长期规则）
+
+> **角色区分（2026-10-31 开发者纠正）**：本节的“无报告环”只适用于 **BCA 产品形态对最终非技术用户**；
+> 开发阶段 DSH/开发 Lead 与开发者之间**必须汇报**（发现/方案/风险）。不得把产品态自主环套到开发协作上。
+> 第 6 场本轮误用已纠正，见 `docs/BCA-交接-2026-10-30.md` §12.3。
+
+- **BCA 主循环**：巡检 → 发现（现象+证据+置信度）→ 决策（修/不修/如何修）→ 动手（dry_run+备份）→ 自验（守恒/不回归/亲读）→ 固化（FIXLOG/playbook/工具或风格扩展）；**环内没有"向用户报告/请示"**；用户只在任务入口与交付验收出现（方向文档 §12）。
+- **风格通道是常规能力**（与结构修复同级）：巡检时模型主动发现疑似特殊版式、自行决定标注/修复；拿不准不标（失败方向=不动作）。
+- **"偏好"要固化**：什么值得修/修到什么程度/什么宁可不动，写进 FIXLOG 判例与 playbook；每场收尾审计时把新经验写回文档。
+- 新工具/新风格仍按 §11.1 准入与"第二次出现才固化"；不做半成品。
+
+## 12. 风格通道（style channel）——已落地（第 5 场）
+
+> 用户原话：「style 字段是很有意思的方向，而且**不只是框**——还有其他没想到的特殊风格；希望**模型能传达、渲染器能支持**」。
+> 数据契约：`popo/styles.py`；词汇表：`docs/BCA-风格词汇.md`；设计/取证：`docs/BCA-第5场-工具治理与风格通道.md` §2/§5；首个落地样例：defend 章首提要框（FIXLOG 074）。
+
+- **数据面**：popo block 可选字段 `style`（语义风格名，白名单仅 `epigraph`）+ `style_group`（分组；缺省=单块自成一组；≤64 字）；缺省/未知 = 普通渲染（旧产物**文本/渲染零变化**：md/tex 逐字节一致；EPUB 全部 XHTML 逐字节一致，仅 `style/default.css` 新增未引用的 epigraph 规则——无 style 书不引用即无渲染影响）。
+- **写入通道**：`popo_update`（`_ALLOWED_FIELDS` 扩 style/style_group；未知 style 非空 **BcaError 拒绝写盘**；空串/null=清除；只加风格不需 content evidence；dry_run+快照+审计不变）。
+- **模型侧**：词汇表是文档不是工具；模型读页图/产物判断语义后标注，拿不准不标（失败方向=不动作）。
+- **渲染侧（三格式，共用 popo/styles.py 判定）**：
+  - EPUB：`<div class="epigraph" data-style-group="…">` + 逐行 `<p class="epigraph-line">`；CSS 居中/斜体/1px 细边框/无首行缩进；组内读序同页且 bbox 有效时按 y0 升序（p212 实测 OCR 块序与垂直序相反）。
+  - TeX：`center + fbox + minipage{0.85\linewidth} + centering + itshape`，行间 `\\`；模板零新宏包；xelatex 两遍真实编译通过。
+  - md：`> ` 引用块逐行 + 行末两空格硬换行。
+  - 未知 style → 逐字节回退普通段落；非法/缺组 → 单块成组（内容不丢），口径写入 `docs/BCA-风格词汇.md` §1.5。
+- **首批只上 epigraph**；verse/letter/quote_block 留注册表扩展位（不做半成品）；标题特殊显示（title_style）另案。
+- **实测（第 5 场活任务）**：defend 11 组 43 块标注 → 三格式还原；内容守恒 20/20 PASS（EPUB 字符多重集不变 / PDF 字母多重集旧⊆新 / 43 行全在）；exam/qc 与第 4 场逐字段相同；Lead 亲读 11 章 PDF 页 + EPUB XHTML + md 引用块。证据：`output/BCA验收-第五场-2026-10-30/evidence/`、`_regress/agent-runs/bca-live-005/`。
+
+---
+
+## 13. 页图阅读经验（用户 2026-10-30 补充，工具设计参数）
+
+> 用户原话：「多页拼成一页看会效率更高（但是要谨防字太小看不见，因此页数或许可以是变量）；还有二值化，让字变明显的操作。
+> 这些，只是经验而已，你需要的话可以考虑记下来。」——已记，供 `render_page / stitch_pages / contact_sheet` 设计使用。
+
+### 13.1 多页拼图（stitch）
+
+- **用途**：目录页对开、章首、页眉条带、可疑页对比——一次看多页，VLM 调用次数降一个量级；
+- **参数**：页数/行列是**变量**（2×1 / 2×2 / 4×1 / 4×4 / 8×1…），按任务选：目录页 2–4 页、页眉条带 8–14 页、缩略图墙 20–64 页；
+- **谨防字太小**：拼图后单页有效像素要够（目录小字/脚注尤其），宁可少拼几页 + 提高 dpi；参数上要能同时控制「页数」和「每页 dpi/缩放」；
+- 建议给每次拼图输出「每页有效宽度/高度」元数据，模型可判断是否看不清。
+
+### 13.2 缩略图墙（contact sheet）
+
+- 用途：371 页这种规模，先 20–64 页/张扫一遍找异常页（空白/旋转/重复/错页/图版），再对候选页放大；
+- 给每格标页码，模型能指认「第几张、第几格」。
+
+### 13.3 二值化（binarize）
+
+- 用途：扫描件发灰/透背/对比度低时，二值化后字更明显（找目录页、核对小字、认章节名）；
+- 参数：阈值/自适应要可调；先灰度→Otsu/自适应阈值→放大；保留原图与二值图两份，失败方向=原图回退；
+- 注意：二值化可能吃掉细笔画/装饰边框（比如章首框），核对版式时看原图、认字时看二值图。
+
+### 13.4 成本纪律
+
+- 先文字层/巡检工具定位，再对候选页读图（不要一上来全书读图）；页图调用计入预算，拿不准时优先拼图/缩略图。
+
+## 14. 规则层与 BCA 分工 / 第 6 场收口（2026-10-31）
+
+- **边界定则**：规则层只修"确定性缺陷"（可判定 + 有产物层已验证修法 + 修完 BCA 少一步），每轮预算 ≤5 条、修完即冻结；判断性最后一公里交给 BCA 产品态。详见 docs/BCA-方向-2026-10-30.md §13。
+- **第 6 场收口**：R1 born 转义 / R2 convert header 几何 + P2-B/P1-B' + 正文位 header 豁免 / R3 章末注识别 / R4 前后页边界 / R5 前后页优先 popo 类型；FIXLOG 病例 077；规则层已冻结。
+- **决定不做**（本轮验证后回滚/不扩）：后页按标题自动拆分（light 元数据页码 regime 方差下过触发，失败方向不安全）；为单本书特调规则；覆盖性启发式（TOC 表格化/特殊版式/字体装饰等 → BCA 产品态）。
+- **对 BCA 的输入**：规则层每清一类机械缺陷，BCA 的巡检/修复就少一类重复劳工；后续产品态轮次见 docs/BCA-第6场-规则层修复.md §2 验证协议与交接 §12.4。
+
+## 15. 交付约定与看图约定（2026-10-31 开发者反馈）
+
+### 15.1 验收交付：优先直接给 PDF
+
+- 以后让开发者验收产物，交付包内**必须包含由 TeX 渲染的 PDF**（xelatex 两遍；可附带 EPUB/md 对照），不要只给 EPUB/路径。
+- 交付包命名：output/BCA验收-<场次>-<主题>-<日期>/；内含 00-验收说明.md 指向"先看哪个、看点是什么"。
+- PDF 字体告警（如个别「○」「页」缺字形）如实写进验收说明；不因告警隐藏产物。
+
+### 15.2 看不清的图：用 render_page 局部放大，不新增工具
+
+- 现有 render_page 已覆盖：mode=page|stitch|contact、bbox（页内归一化 0..1）、dpi 36..600、binarize。
+- 局部放大配方：render_page(mode="page", pages=[N], bbox=[x0,y0,x1,y1], dpi=300~600, binarize=true) → 输出在 run_dir，直接 read_image 看。
+- 判断：**不新增放大工具**（工具预算与质量优先；bbox+dpi 已足够），把配方写进 playbook 即可；图仍不清时优先 binarize 与多 dpi 对比，不反复重渲染。
+- 成本：先 pdf_text/巡检定位，再对候选页读图；单页图调用计入预算。
+
 

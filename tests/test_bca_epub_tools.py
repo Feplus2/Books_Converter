@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""test_bca_epub_tools.py —— BCA EPUB 层只读工具（epub_locate / compare_epub_text）回归测试。
+"""test_bca_epub_tools.py —— BCA EPUB 层只读工具回归测试（第 5 场工具治理后）。
 
 合成小 EPUB（zipfile 手搓，不依赖 ebooklib）覆盖：
-  - epub_locate：块找到/找不到/过短不判/页级 missing/query 命中/nav_matches/默认与显式路径；
-  - compare_epub_text：真丢失(real_loss)/段落合并位移(boundary)/合法新增(real_added)/
+  - epub_inspect(mode=locate)：块找到/找不到/过短不判/页级 missing/query 命中/
+    nav_matches/默认与显式路径；
+  - compare_epub_text（独立工具，不并进三格式一致性）：
+    真丢失(real_loss)/段落合并位移(boundary)/合法新增(real_added)/
     默认前后路径/max_samples 截断/同版零差异。
 末尾是真实 baci 只读集成（目录不存在自动 skipTest）：
-  - epub_locate(block_ids=[1490]) found=true（P1 篇标题在产物里能找到）；
-  - epub_locate(pages=[9]) 有 missing（P5：page_footnote 被 convert 丢弃）；
-  - epub_locate(query='$^{①}$') 有命中（P3a：残留标记）；
+  - epub_inspect(mode=locate, block_ids=[1490]) found=true（P1 篇标题在产物里能找到）；
+  - epub_inspect(mode=locate, pages=[9]) 有 missing（P5：page_footnote 被 convert 丢弃）；
+  - epub_inspect(mode=locate, query='$^{①}$') 有命中（P3a：残留标记）；
   - compare_epub_text(round1 归档旧 EPUB -> bca-live-001 当前 EPUB) content_preserved=true；
   - 调用前后 EPUB / popo_blocks 哈希不变（只读）。
 
@@ -33,7 +35,7 @@ from bca.context import BcaContext  # noqa: E402
 from bca.registry import TOOLS, call_tool  # noqa: E402
 
 
-EXPECTED_TOOLS = {"epub_locate", "compare_epub_text"}
+EXPECTED_TOOLS = {"epub_inspect", "compare_epub_text"}
 
 CONTAINER_XML = (
     '<?xml version="1.0" encoding="utf-8"?>'
@@ -133,12 +135,33 @@ class TestEpubToolsContract(unittest.TestCase):
     def test_two_tools_registered(self):
         missing = sorted(EXPECTED_TOOLS - set(TOOLS))
         self.assertEqual(missing, [], "缺工具: {}".format(missing))
+        tags = {"epub_inspect": ("epub", "render", "read"),
+                "compare_epub_text": ("epub", "read")}
         for name in EXPECTED_TOOLS:
             spec = TOOLS[name]
-            self.assertEqual(tuple(spec.tags), ("epub", "read"))
+            self.assertEqual(tuple(spec.tags), tags[name])
             self.assertTrue(spec.summary)
             self.assertTrue(spec.params)
             self.assertTrue(spec.returns)
+
+    def test_mode_dispatch_contract(self):
+        spec = TOOLS["epub_inspect"]
+        self.assertIn("mode", spec.params)
+        self.assertEqual(spec.params["mode"].get("enum"),
+                         ["nav", "validate", "locate"])
+        compare = TOOLS["compare_epub_text"]
+        for param in ("before", "after", "max_samples"):
+            self.assertIn(param, compare.params)
+
+    def test_epub_inspect_rejects_locate_params_for_nav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = BcaContext(tmp, run_dir=Path(tmp) / "run")
+            result = call_tool("epub_inspect", {"mode": "nav", "block_ids": [1]},
+                               ctx)
+        self.assertFalse(result["ok"])
+        self.assertIn("block_ids", result["error"])
+        self.assertFalse(result["ok"])
+        self.assertIn("block_ids", result["error"])
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +182,9 @@ class TestEpubLocate(unittest.TestCase):
         cls._tmpdir.cleanup()
 
     def call(self, params):
-        return call_tool("epub_locate", params, self.ctx)
+        payload = dict(params or {})
+        payload.setdefault("mode", "locate")
+        return call_tool("epub_inspect", payload, self.ctx)
 
     def test_locate_block_ids_found_missing_too_short(self):
         result = self.call({"block_ids": [1, 4, 5]})
@@ -289,7 +314,7 @@ class TestCompareEpubText(unittest.TestCase):
         return BcaContext(book, run_dir=self.root / name / "run"), book
 
     def call(self, ctx, params):
-        return call_tool("compare_epub_text", params, ctx)
+        return call_tool("compare_epub_text", params or {}, ctx)
 
     def test_real_loss_detected(self):
         ctx, book = self.make_ctx("loss")
@@ -453,7 +478,7 @@ class TestBaciEpubRealEvidence(unittest.TestCase):
         return None
 
     def test_locate_p1_part_title_found(self):
-        result = call_tool("epub_locate", {"block_ids": [1490]}, self.ctx)
+        result = call_tool("epub_inspect", {"mode": "locate", "block_ids": [1490]}, self.ctx)
         self.assertTrue(result["ok"], result.get("error"))
         entry = result["blocks"][0]
         self.assertEqual(entry["block_id"], 1490)
@@ -463,7 +488,7 @@ class TestBaciEpubRealEvidence(unittest.TestCase):
         self.assertEqual(result["summary"]["found_blocks"], 1)
 
     def test_locate_p9_missing_footnote_is_p5_evidence(self):
-        result = call_tool("epub_locate", {"pages": [9]}, self.ctx)
+        result = call_tool("epub_inspect", {"mode": "locate", "pages": [9]}, self.ctx)
         self.assertTrue(result["ok"], result.get("error"))
         page = result["pages"][0]
         self.assertEqual(page["page"], 9)
@@ -476,7 +501,7 @@ class TestBaciEpubRealEvidence(unittest.TestCase):
         self.assertIn("中国经验解析", footnote["content_snippet"])
 
     def test_query_residue_marker_is_p3a_evidence(self):
-        result = call_tool("epub_locate", {"query": "$^{①}$"}, self.ctx)
+        result = call_tool("epub_inspect", {"mode": "locate", "query": "$^{①}$"}, self.ctx)
         self.assertTrue(result["ok"], result.get("error"))
         self.assertGreaterEqual(len(result["query_hits"]), 1)
         for hit in result["query_hits"]:
@@ -510,9 +535,9 @@ class TestBaciEpubRealEvidence(unittest.TestCase):
         watch = [before_epub, after_epub, BACI_BOOK / "popo_blocks.json"]
         before_hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                          for p in watch if p is not None}
-        call_tool("epub_locate", {"block_ids": [1490]}, self.ctx)
-        call_tool("epub_locate", {"pages": [9]}, self.ctx)
-        call_tool("epub_locate", {"query": "$^{①}$"}, self.ctx)
+        call_tool("epub_inspect", {"mode": "locate", "block_ids": [1490]}, self.ctx)
+        call_tool("epub_inspect", {"mode": "locate", "pages": [9]}, self.ctx)
+        call_tool("epub_inspect", {"mode": "locate", "query": "$^{①}$"}, self.ctx)
         call_tool("compare_epub_text",
                   {"before": str(before_epub), "after": str(after_epub)}, self.ctx)
         after_hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()

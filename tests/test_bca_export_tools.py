@@ -1,9 +1,11 @@
-"""tests/test_bca_export_tools.py — 写工具层 v0.2：popo_unescape + refresh_exports。
+"""tests/test_bca_export_tools.py — 写工具层：popo_update(op=unescape) + render_outputs。
 
-- popo_unescape（bca/text_tools.py）：保守机械反转义 MinerU 工件
+第 5 场工具治理后：
+- popo_unescape 降级为 popo_update(op="unescape")：保守机械反转义 MinerU 工件
   （'\\$' -> '$'、'\\_' -> '_'），no_escape / ambiguous_math / field_missing 跳过；
-- refresh_exports（bca/export_tools.py）：md/tex 与当前 structure/popo 同口径重导出，
-  旧目录归档、二次刷新、失败保留旧目录、md_split 布局。
+- refresh_exports 合并进 render_outputs(formats=["md","tex"])：md/tex 与当前
+  structure/popo 同口径重导出，旧目录归档、二次刷新、失败保留旧目录、md_split 布局。
+  （本文件 helper ok_export/bad_export 返回旧 refresh_exports 契约的 exports 子树。）
 
 全部 tempfile 合成小书，只写临时目录；不碰 _regress 真实 run 产物。
 
@@ -19,7 +21,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-import bca.text_tools  # noqa: F401,E402  —— import 触发 @tool 注册
+import bca.render_tools  # noqa: F401,E402  —— import 触发 render_outputs 注册
 import bca.export_tools  # noqa: F401,E402
 from bca.context import BcaContext  # noqa: E402
 from bca.registry import call_tool  # noqa: E402
@@ -139,6 +141,33 @@ class ExportToolTestCase(unittest.TestCase):
         self.assertFalse(result.get("ok"), msg="本应失败却成功: {}".format(result))
         return result
 
+    # ── 合并工具 helper（返回旧工具契约 payload）──
+
+    def ok_unescape(self, params=None, ctx=None):
+        payload = {"op": "unescape"}
+        payload.update(params or {})
+        return self.ok("popo_update", payload, ctx)
+
+    def bad_unescape(self, params=None, ctx=None):
+        payload = {"op": "unescape"}
+        payload.update(params or {})
+        return self.bad("popo_update", payload, ctx)
+
+    def call_export(self, params=None, ctx=None):
+        payload = dict(params or {})
+        payload.setdefault("formats", ["md", "tex"])
+        return self.call("render_outputs", payload, ctx)
+
+    def ok_export(self, params=None, ctx=None):
+        result = self.call_export(params, ctx)
+        self.assertTrue(result.get("ok"), msg="工具失败: {}".format(result))
+        return result["exports"]
+
+    def bad_export(self, params=None, ctx=None):
+        result = self.call_export(params, ctx)
+        self.assertFalse(result.get("ok"), msg="本应失败却成功: {}".format(result))
+        return result
+
     # ── 文件助手 ──
 
     def read_popo(self):
@@ -186,7 +215,7 @@ class PopoUnescapeTest(ExportToolTestCase):
 
     def test_dry_run_changes_and_skips(self):
         before = self.popo_bytes()
-        result = self.ok("popo_unescape", {
+        result = self.ok_unescape({
             "reason": "反转义 MinerU 工件",
             "evidence": "mineru markdown 原样写着 \\$3 / \\_",
         })
@@ -210,7 +239,7 @@ class PopoUnescapeTest(ExportToolTestCase):
         self.assertFalse((self.base / "backups").exists())
 
     def test_write_creates_backup_and_only_touches_safe_fields(self):
-        result = self.ok("popo_unescape", {
+        result = self.ok_unescape({
             "reason": "反转义 MinerU 工件",
             "evidence": "mineru markdown 原样写着 \\$3 / \\_",
             "dry_run": False,
@@ -226,10 +255,10 @@ class PopoUnescapeTest(ExportToolTestCase):
         self.assertEqual(blocks[3]["content"], "plain text with no escape")
         self.assertIn("\\$5", blocks[4]["content"])   # ambiguous -> 未动
         log = (self.base / "bca_actions.jsonl").read_text(encoding="utf-8")
-        self.assertIn("popo_unescape", log)
+        self.assertIn("popo_update", log)
 
     def test_ids_filter(self):
-        result = self.ok("popo_unescape", {
+        result = self.ok_unescape({
             "ids": [1, 3],
             "reason": "只处理指定块",
             "evidence": "测试",
@@ -239,7 +268,7 @@ class PopoUnescapeTest(ExportToolTestCase):
                          [(3, "no_escape")])
 
     def test_fields_with_missing_field(self):
-        result = self.ok("popo_unescape", {
+        result = self.ok_unescape({
             "fields": ["content", "no_such_field"],
             "reason": "多字段扫描",
             "evidence": "测试",
@@ -255,7 +284,7 @@ class PopoUnescapeTest(ExportToolTestCase):
                   for i in range(1, 400)]
         blocks.append(self._block(400, "inline math $x$ and price \\$5", 2))
         self.write_popo(blocks)
-        result = self.ok("popo_unescape", {
+        result = self.ok_unescape({
             "reason": "大范围扫描",
             "evidence": "测试：no_escape 折叠成计数",
         })
@@ -272,7 +301,7 @@ class PopoUnescapeTest(ExportToolTestCase):
 
     def test_no_safe_changes_does_not_write(self):
         before = self.popo_bytes()
-        result = self.ok("popo_unescape", {
+        result = self.ok_unescape({
             "ids": [3, 4],
             "reason": "只有不安全/无工件字段",
             "evidence": "测试",
@@ -286,7 +315,7 @@ class PopoUnescapeTest(ExportToolTestCase):
 
     def test_unknown_id_rejected(self):
         before = self.popo_bytes()
-        result = self.bad("popo_unescape", {
+        result = self.bad_unescape({
             "ids": [1, 999],
             "reason": "包含不存在的块",
             "evidence": "测试",
@@ -295,8 +324,8 @@ class PopoUnescapeTest(ExportToolTestCase):
         self.assertEqual(self.popo_bytes(), before)
 
     def test_required_params(self):
-        self.bad("popo_unescape", {"evidence": "测试"})
-        self.bad("popo_unescape", {"reason": "测试"})
+        self.bad_unescape({"evidence": "测试"})
+        self.bad_unescape({"reason": "测试"})
 
 
 # ── refresh_exports ────────────────────────────────────────────
@@ -305,7 +334,7 @@ class RefreshExportsTest(ExportToolTestCase):
     def test_dry_run_reports_state_no_write(self):
         md, tex = self.make_old_export_dirs()
         before_md = (md / "旧书.md").read_bytes()
-        result = self.ok("refresh_exports", {})
+        result = self.ok_export({})
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["formats"], ["md", "tex"])
         self.assertEqual(result["book"], TITLE)
@@ -331,7 +360,7 @@ class RefreshExportsTest(ExportToolTestCase):
 
     def test_refresh_writes_md_tex_and_archives_old(self):
         md, tex = self.make_old_export_dirs()
-        result = self.ok("refresh_exports", {"dry_run": False})
+        result = self.ok_export({"dry_run": False})
         self.assertFalse(result["dry_run"])
         self.assertTrue(result["written"])
 
@@ -385,10 +414,10 @@ class RefreshExportsTest(ExportToolTestCase):
 
     def test_second_refresh_archives_previous_output(self):
         self.make_old_export_dirs()
-        first = self.ok("refresh_exports", {"dry_run": False})
+        first = self.ok_export({"dry_run": False})
         first_md = Path(first["produced"]["md"][0])
         first_md_bytes = first_md.read_bytes()
-        second = self.ok("refresh_exports", {"dry_run": False})
+        second = self.ok_export({"dry_run": False})
         self.assertNotEqual(first["archived"], second["archived"])
         archived_previous = Path(second["archived"]) / "md" / first_md.name
         self.assertTrue(archived_previous.is_file())
@@ -399,7 +428,7 @@ class RefreshExportsTest(ExportToolTestCase):
 
     def test_formats_md_only_leaves_tex(self):
         md, tex = self.make_old_export_dirs()
-        result = self.ok("refresh_exports", {"formats": ["md"],
+        result = self.ok_export({"formats": ["md"],
                                              "dry_run": False})
         self.assertEqual(result["formats"], ["md"])
         md_file = self.workdir / "md" / (TITLE + ".md")
@@ -415,7 +444,7 @@ class RefreshExportsTest(ExportToolTestCase):
         self.assertNotIn("tex", result["produced"])
 
     def test_md_split_layout(self):
-        self.ok("refresh_exports", {"formats": ["md"], "md_split": True,
+        self.ok_export({"formats": ["md"], "md_split": True,
                                     "dry_run": False})
         md_dir = self.workdir / "md"
         self.assertTrue((md_dir / "index.md").is_file())
@@ -429,7 +458,7 @@ class RefreshExportsTest(ExportToolTestCase):
         # 合法 structure + 损坏 popo -> 导出阶段才失败（归档已做）
         (self.workdir / "popo_blocks.json").write_text(
             "{ this is not json", encoding="utf-8")
-        result = self.bad("refresh_exports", {"dry_run": False})
+        result = self.bad_export({"dry_run": False})
         self.assertIn("导出失败", result["error"])
         self.assertIn("归档", result["error"])
         self.assertEqual((md / "旧书.md").read_text(encoding="utf-8"),
@@ -449,10 +478,10 @@ class RefreshExportsTest(ExportToolTestCase):
         pdf = self.base / "source.pdf"
         _make_pdf(pdf)
         ctx = BcaContext(self.workdir, run_dir=self.base, pdf_path=str(pdf))
-        dry = self.ok("refresh_exports", {"formats": ["md"]}, ctx)
+        dry = self.ok_export({"formats": ["md"]}, ctx)
         self.assertEqual(dry["would_provide_cover"], "pdf")
         self.assertFalse((self.workdir / "cover.jpg").exists())
-        result = self.ok("refresh_exports", {"formats": ["md"],
+        result = self.ok_export({"formats": ["md"],
                                              "dry_run": False}, ctx)
         self.assertEqual(result["cover"], {"provided": True, "source": "pdf"})
         md_file = self.workdir / "md" / (TITLE + ".md")
@@ -464,12 +493,12 @@ class RefreshExportsTest(ExportToolTestCase):
 
     def test_no_cover_source_still_succeeds_with_note(self):
         # 无旧 md/tex 封面、ctx 无真值 PDF -> 不猜，继续导出但 note 说明
-        dry = self.ok("refresh_exports", {})
+        dry = self.ok_export({})
         self.assertIsNone(dry["would_provide_cover"])
         self.assertIn("封面", dry.get("note", ""))
         self.assertFalse((self.workdir / "cover.jpg").exists())
 
-        result = self.ok("refresh_exports", {"dry_run": False})
+        result = self.ok_export({"dry_run": False})
         self.assertTrue(result["written"])
         self.assertEqual(result["cover"], {"provided": False, "source": None})
         self.assertIn("封面", result.get("note", ""))
@@ -482,11 +511,34 @@ class RefreshExportsTest(ExportToolTestCase):
         self.assertFalse((self.workdir / "cover.jpg").exists())
 
     def test_invalid_params(self):
-        self.bad("refresh_exports", {"formats": ["epub"]})
-        self.bad("refresh_exports", {"formats": []})
-        self.bad("refresh_exports", {"md_dialect": "no_such_dialect"})
-        self.bad("refresh_exports", {"export_lang": "xx"})
-        self.bad("refresh_exports", {"dry_run": "yes-please"})
+        self.bad_export({"formats": ["pdf"]})       # 未知格式（epub 现在也是合法 formats）
+        self.bad_export({"formats": []})
+        self.bad_export({"md_dialect": "no_such_dialect"})
+        self.bad_export({"export_lang": "xx"})
+        self.bad_export({"dry_run": "yes-please"})
+        # 参数与 formats 不匹配也要拒绝（未知/无关参数一律拒绝）
+        result = self.call("render_outputs", {"formats": ["md"], "tex_full": True})
+        self.assertFalse(result["ok"])
+        self.assertIn("tex_full", result["error"])
+
+    def test_render_outputs_one_call_epub_md_tex(self):
+        """一次调用先 EPUB 后 md/tex：三格式同口径产出（防 md/tex 过期）。"""
+        result = self.call("render_outputs",
+                           {"formats": ["epub", "md", "tex"], "dry_run": False})
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result["formats"], ["epub", "md", "tex"])
+        self.assertTrue(result["written"])
+        self.assertEqual(set(result["produced"]), {"epub", "md", "tex"})
+        epub_path = Path(result["produced"]["epub"][0])
+        self.assertTrue(epub_path.is_file())
+        self.assertEqual(epub_path.parent, self.workdir / "epub")
+        self.assertIsNotNone(result["exports"])
+        self.assertTrue((self.workdir / "md" / (TITLE + ".md")).is_file())
+        self.assertTrue((self.workdir / "tex" / (TITLE + ".tex")).is_file())
+        log = (self.base / "bca_actions.jsonl").read_text(encoding="utf-8")
+        self.assertIn("render_epub", log)
+        self.assertIn("refresh_exports", log)
+        self.assertIn("render_outputs", log)
 
 
 if __name__ == "__main__":
