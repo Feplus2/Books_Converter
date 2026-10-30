@@ -355,3 +355,13 @@ nav/validate 合法、qc_book 不新增红牌（baci 既有 1 红保持、born/d
 2. 产品化：GUI「AI 检修」入口 / Agent 循环接模型 / 打包；
 3. 第三本书之后继续扩书验证（saint/minfa）与三格式抽检。
 
+
+### 8.6 独立复核结论（verifier，对 HEAD 61f0abf）
+
+- **ACCEPT**：23/23 required 断言 PASS、0 条真实回归、无正文内容丢失；529 tests 全绿；
+- 封面三格式图 **sha256 完全相同**；P5 注文 baci 7/7、defend 9/9（含 p288）且无重复/悬空链接；
+- 内容级 5-gram 删除 0/0；baci/defend 新增文本 100% 归因注文（571/571、1205/1205）；
+- 校准审查：全量 `consistent=false` 为前置页/TOC/表格的固有表示差异（关键字段全清，脚注 0/0/0、封面一致、无 error）；
+  建议下一版给工具补显式 `critical_consistent` 字段 + 格式级覆盖率阈值门禁；
+- 剩余风险：P5 注文无 noteref（严格 sup↔注文编号映射未逐条验证）、护栏快照未覆盖 wiki/FIXLOG（最后提交已用 git show 单独证明）。
+
