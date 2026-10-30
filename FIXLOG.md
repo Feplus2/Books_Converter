@@ -2344,3 +2344,33 @@
   或至少把前后页 page_footnote 收集后按章末渲染；必须带正反例测试（噪音页眉仍丢、真注文保留）。
 - **回归**：三本书 EPUB 全文搜注文、与 md 对照；exam epub_residue 不应新增；亲读前页。
 - **状态**：**已修复并验证（2026-10-30 第三阶段源码修复，stage3-render-consistency）**：`_render_pages_html` 不再丢弃前后页 `page_footnote`，收集后按注文渲染（编号+注文，不造 noteref/悬空链接）；baci 7 条、defend 9 条（含 p288 后记）在 EPUB 全部恢复，与 md/tex 内容一致。回归：`tests/test_stage3_render_consistency.py` + baci/born/defend 真书（qc_book：baci 既有 1 红不增加、born/defend 绿）；产物层取证见 bca-live-002/ESCALATIONS.md。
+
+## 病例 070｜必须保卫社会 / Stage2 结构 — 前言边界吞第一章 + 页眉混入 + 注文错位（用户验收发现）
+
+- **现象**（用户 2026-10-30 验收 defend EPUB/PDF）：① Introduction 与第一章 One 连在一起，`One` 标题丢失；
+  ② 正文里掺杂页眉（`SOCIETY MUST BE DEFENDED` / `7 January 1976`）；
+  ③ Introduction 的 26 条注文黏连在正文后、与页眉/One 交错。
+- **根因候选**（只读取证：`_regress/agent-runs/bca-live-003/scripts/defend_*.py`）：
+  ① `structure.json` front_matter 的 `Introduction by Arnold I. Davidson` 写成 **p13–28**（实际正文到 p23，
+     第一章 `one 7 JANUARY 1976` 标题在 **p24**）→ `_body_range` 从 p29 起，p24–28 被当前言渲染，
+     popo title `id=157 page=24 level=1` 进不了 body → One 标题丢失；
+  ② popo pages 25–29 存在 `type=text` 的页眉串 `"SOCIETY MUST BE DEFENDED"`/`7 January 1976`/重复的 `one 7 JANUARY 1976`
+     → 按普通段落渲染；
+  ③ Introduction 的 26 条注文在 popo 里是 `page=21` 的连续 `type=text` 块（id≈130–155，形如 `1. …`/`26. Ibid.`），
+     不是 `page_footnote` → 现有 P5 修复只收 `page_footnote`，对 text 型注文无效。
+- **修补点（候选，第四场靶子）**：BCA 产物层：`structure_set` 修前沿边界（13–23）、running head 文本块归档移除、
+  注文块按「marker↔注文映射」重新归类/绑定；规则层（`popo/convert.py` header/边界识别）另案需批准。
+- **回归**：defend exam 15/15 不回归、prop 不新增；nav 出现 One；三格式一致性关键字段干净；
+  新增可读性巡检（running head/边界/注文块/引号）+ 用户抽读 20 页。
+- **状态**：**挂账（第四场目标，2026-10-30 用户验收发现）**；详细取证与 DoD：`docs/BCA-第四场-defend体检.md`。
+
+## 病例 071｜必须保卫社会 / Stage3 导出 — TeX 英文成对引号方向错误（用户验收发现）
+
+- **现象**：PDF 第 1 页 `”Society Must Be Defended”:` —— 左右两个引号都是右双引号（U+201D）；
+  EPUB 侧为两个 ASCII 直引号 U+0022（阅读器/字体也可能显示同侧）。
+- **根因候选**：`stage3_export._tex_escape` 未做英文成对引号转换，xelatex/ctex 把 ASCII `"` 渲染成 `”`。
+- **修补点（候选）**：TeX 导出对成对 ASCII 引号转 LaTeX `` ``…'' ``（或 U+201C/U+201D），覆盖标题/正文/脚注；
+  EPUB/md 可选统一弯引号（必须成对规则，不能无脑替换；与数学/代码引号区分）。
+- **回归**：PDF 首屏引号成对；EPUB/md 抽读；补单测（成对/落单/数学区/代码）。
+- **状态**：**挂账（第四场候选，2026-10-30 用户验收发现）**；详见 `docs/BCA-第四场-defend体检.md`。
+

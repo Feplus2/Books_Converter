@@ -371,3 +371,36 @@ nav/validate 合法、qc_book 不新增红牌（baci 既有 1 红保持、born/d
 [`docs/BCA-脚注映射-挂账.md`](BCA-脚注映射-挂账.md)。核心：BCA 先清点全书 marker 与注文，
 按上下文/页图提出带证据的绑定计划（拿不准不绑），判卷器新增链接图/覆盖率不变量，
 把 EPUB 脚注从「有内容无链接/偶发错配」变成「可点击、可验收」。
+
+---
+
+## 9. 挂账：可读性巡检（BCA 的「像人一样读 20 页」能力）
+
+> 来源：2026-10-30 用户验收 defend 时，人工读 20 页就发现 4 类明显问题（章节吞并/页眉混入/注文黏连/引号方向），
+> 而判卷器全部漏检。用户明确：**这些明显问题应该在 BCA 范畴内，Agent 循环要能检出并修复。**
+
+### 9.1 新增工具愿望（并列 backlog，优先级高）
+
+| 工具 | 作用 | 证据形态 |
+|---|---|---|
+| `running_head_scan` | 多页页顶/页底重复短串 → running head 候选 | 页/bbox/重复次数 |
+| `chapter_boundary_audit` | structure front/back matter 边界 vs 正文标题/目录页码 → 可疑边界 | 边界页/被吞标题/目录依据 |
+| `note_block_scan` | 连续 `N.`/`①`/`[1]` 短块（尤其页底/章末）→ 注文候选 | 页/块 id/形状 |
+| `quote_scan` | 成对引号方向/直弯混用/同侧引号（EPUB/md/tex 三格式） | 文件/行/原文 |
+| `readability_sample` | 抽读 N 页：标题连续性/段落断裂/页眉混入/注文位置 → 可疑清单 | 页/现象/证据 |
+| `footnote_*` | 见 `docs/BCA-脚注映射-挂账.md`（inventory/candidates/bind/audit） | 见该文档 |
+
+### 9.2 设计纪律（与既有原则一致）
+
+- 巡检工具**只读、只报候选**，失败方向=少报（拿不准不报）；
+- 修复仍由 dry_run 写工具完成（structure_set / popo_update / popo_remove / binding），带备份/回滚；
+- BCA 循环在「渲染后」同时看：exam、三格式一致性、可读性巡检；**新增可读性 findings 不得回滚**（只报告），
+  由 BCA 决定是否进入修复策略；
+- 判卷器扩展（readability prop checks）需单独一轮 exam 改动。
+
+### 9.3 第四场第一个目标
+
+- defend：用上述巡检工具出完整可疑清单（用户已人工发现 4 类），
+- 然后按「边界→页眉→注文→引号」顺序做产物层修复 + 重渲染 + 抽读验收；
+- 详细取证与 DoD：`docs/BCA-第四场-defend体检.md`。
+
