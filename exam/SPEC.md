@@ -90,3 +90,15 @@ PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe tests/test_exam_xxx.py
   目录题结果不变（baci 69/2、born 24/0、defend 15/0）。
 - 仍未实现（Round 2）：`exam_version` + `INCOMPARABLE`、`EXAM_REGRESS_ROOT` 环境变量、`flaky` 单列。
 
+
+## 8. v0.4 变更记录（2026-10-30，BCA 第三阶段：嫌疑迁移容错）
+
+- `compare` 新增 **moved 容错**：嫌疑的内容身份 = `(check, kind, page, block_id, snippet 前 40 字)`，
+  `file` 不参与配对；若某条嫌疑只是 **file 变了**（典型：重渲染后章节文件重编号
+  `chapter_009→chapter_010`），记入 `prop_moved`，**不计新增、不计消除、不触发 REGRESSION**，
+  也不单独算 IMPROVED。原始严格 diff 仍保留在 `prop_new` / `prop_resolved`。
+- 真实案例：bca-live-002 的 baci P2 修复（插入一个章级标题）导致同一处 P3a 残留换文件，
+  旧版 `compare` 判 REGRESSION（假阳性）；新版判 **IMPROVED**（`toc_fixed=[baci-toc-044]`，`prop_moved=1`）。
+- 测试：`tests/test_exam_run.py` 新增 4 例（file 换名→moved；moved+toc修复→IMPROVED；
+  内容相同但 after 多一份→仍算新增；多条 moved）。exam 四套测试全绿。
+

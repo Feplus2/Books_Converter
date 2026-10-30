@@ -6,6 +6,10 @@
     IMPROVED    有题修好或嫌疑消除，且没有 REGRESSION 条件
     NO_CHANGE   其余
 
+**嫌疑迁移（moved）容错**：嫌疑身份按 (check, kind, page, block_id, snippet40) 认定；
+若某条嫌疑只是 **file 变了**（例如重渲染导致章节文件重编号 chapter_009→chapter_010），
+它不是"新增"也不是"消除"，记入 prop_moved，不触发 REGRESSION、也不单独算 IMPROVED。
+
 用法：
     python -m exam.compare --before a.json --after b.json [--out cmp.json]
 
@@ -96,10 +100,51 @@ def _finding_key(finding):
     )
 
 
+def _content_key(finding):
+    """嫌疑的内容身份：去掉 file（渲染产物名可随分章重编号变化）。"""
+    return (
+        finding.get("check"),
+        finding.get("kind"),
+        finding.get("page"),
+        finding.get("block_id"),
+        _snippet_key(finding),
+    )
+
+
+def _pair_moved(new, resolved):
+    """把"内容身份相同、仅 file 不同"的新增/消除配对成 moved（不计新增/消除）。"""
+    if not new or not resolved:
+        return new, resolved, []
+    pool = {}
+    for finding in resolved:
+        pool.setdefault(_content_key(finding), []).append(finding)
+    consumed = set()
+    new_left = []
+    moved = []
+    for finding in new:
+        bucket = pool.get(_content_key(finding))
+        if bucket:
+            old = bucket.pop(0)
+            consumed.add(id(old))
+            moved.append({
+                "finding": finding,
+                "from_file": old.get("file"),
+                "to_file": finding.get("file"),
+            })
+        else:
+            new_left.append(finding)
+    resolved_left = [f for f in resolved if id(f) not in consumed]
+    return new_left, resolved_left, moved
+
+
 def _compare_prop(before_part, after_part):
-    """按相等键做多重集差；返回 (new, resolved)，各为 finding dict 列表。"""
+    """按相等键做多重集差；返回 (new, resolved, moved)。
+
+    moved = 内容身份相同（check/kind/page/block_id/snippet）但 file 变了：
+    典型场景是重渲染后章节文件重编号，同一嫌疑换了文件，不算新增也不算消除。
+    """
     if before_part is None or after_part is None:
-        return [], []
+        return [], [], []
     before = [f for f in before_part.get("findings") or [] if isinstance(f, dict)]
     after = [f for f in after_part.get("findings") or [] if isinstance(f, dict)]
 
@@ -120,7 +165,8 @@ def _compare_prop(before_part, after_part):
             remaining_after[key] -= 1
         else:
             resolved.append(finding)
-    return new, resolved
+    new, resolved, moved = _pair_moved(new, resolved)
+    return new, resolved, moved
 
 
 # ---------------------------------------------------------------- 召回
@@ -195,7 +241,7 @@ def compare(before, after):
 
     toc_fixed, toc_broken, toc_still_fail, toc_missing = _compare_toc(
         before_toc, after_toc)
-    prop_new, prop_resolved = _compare_prop(before_prop, after_prop)
+    prop_new, prop_resolved, prop_moved = _compare_prop(before_prop, after_prop)
     recall_delta, recall_pages_regressed, median_drop = _compare_recall(
         before_recall, after_recall)
 
@@ -249,6 +295,7 @@ def compare(before, after):
         "toc_missing": toc_missing,
         "prop_new": prop_new,
         "prop_resolved": prop_resolved,
+        "prop_moved": prop_moved,
         "recall_delta": recall_delta,
         "recall_pages_regressed": recall_pages_regressed,
         "verdict": verdict,
@@ -300,9 +347,10 @@ def format_summary(result, before, after):
         for qid in broken[:10]:
             lines.append("    - {}".format(_toc_label(indexes, qid)))
 
-    lines.append("嫌疑：新增 {} 条，消除 {} 条".format(
+    lines.append("嫌疑：新增 {} 条，消除 {} 条，迁移 {} 条（仅渲染文件重编号，不计新增/消除）".format(
         len(result.get("prop_new") or []),
         len(result.get("prop_resolved") or []),
+        len(result.get("prop_moved") or []),
     ))
 
     delta = result.get("recall_delta")

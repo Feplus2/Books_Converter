@@ -513,6 +513,63 @@ class TestCompareProp(unittest.TestCase):
         self.assertEqual(len(out["prop_new"]), 1)
         self.assertEqual(out["prop_resolved"], [])
 
+    def test_file_rename_is_moved_not_new(self):
+        """同一嫌疑仅渲染文件重编号（chapter_009→010）→ moved，不算新增/消除。"""
+        old = _finding(check="epub_residue", kind="footnote_superscript_residue",
+                       page=None, block_id=None, file="EPUB/chapter_009.xhtml",
+                       snippet="两条腿走出去 辑要 $^{①}$")
+        new = dict(old)
+        new["file"] = "EPUB/chapter_010.xhtml"
+        out = compare(_report(findings=[old]), _report(findings=[new]))
+        self.assertEqual(out["prop_new"], [])
+        self.assertEqual(out["prop_resolved"], [])
+        self.assertEqual(len(out["prop_moved"]), 1)
+        self.assertEqual(out["prop_moved"][0]["from_file"], "EPUB/chapter_009.xhtml")
+        self.assertEqual(out["prop_moved"][0]["to_file"], "EPUB/chapter_010.xhtml")
+        self.assertEqual(out["verdict"], "NO_CHANGE")
+        self.assertEqual(out["reasons"], [])
+
+    def test_file_rename_with_toc_fix_is_improved(self):
+        old = _finding(check="epub_residue", kind="footnote_superscript_residue",
+                       page=None, block_id=None, file="EPUB/chapter_009.xhtml")
+        new = dict(old)
+        new["file"] = "EPUB/chapter_010.xhtml"
+        out = compare(
+            _report(toc_results=[_toc_result("q1", "fail")], findings=[old]),
+            _report(toc_results=[_toc_result("q1", "pass")], findings=[new]))
+        self.assertEqual(out["toc_fixed"], ["q1"])
+        self.assertEqual(out["prop_new"], [])
+        self.assertEqual(len(out["prop_moved"]), 1)
+        self.assertEqual(out["verdict"], "IMPROVED")
+        self.assertEqual(out["reasons"], [])
+
+    def test_file_rename_does_not_hide_extra_duplicate(self):
+        """内容相同但 after 多一份（另起文件）→ 多出的仍是新增，不能被 moved 吞掉。"""
+        old = _finding(check="epub_residue", kind="x", page=None, block_id=None,
+                       file="EPUB/a.xhtml", snippet="同一句嫌疑")
+        same = dict(old)
+        extra = dict(old)
+        extra["file"] = "EPUB/b.xhtml"
+        out = compare(_report(findings=[old]),
+                      _report(findings=[same, extra]))
+        self.assertEqual(len(out["prop_new"]), 1)
+        self.assertEqual(out["prop_new"][0]["file"], "EPUB/b.xhtml")
+        self.assertEqual(out["prop_moved"], [])
+        self.assertEqual(out["verdict"], "REGRESSION")
+
+    def test_multiple_moves(self):
+        a = _finding(check="epub_residue", kind="k1", page=None, block_id=None,
+                     file="EPUB/a9.xhtml", snippet="甲")
+        b = _finding(check="epub_residue", kind="k2", page=None, block_id=None,
+                     file="EPUB/b9.xhtml", snippet="乙")
+        a2 = dict(a, file="EPUB/a10.xhtml")
+        b2 = dict(b, file="EPUB/b10.xhtml")
+        out = compare(_report(findings=[a, b]), _report(findings=[a2, b2]))
+        self.assertEqual(len(out["prop_moved"]), 2)
+        self.assertEqual(out["prop_new"], [])
+        self.assertEqual(out["prop_resolved"], [])
+        self.assertEqual(out["verdict"], "NO_CHANGE")
+
 
 class TestCompareRecall(unittest.TestCase):
     def test_median_drop_over_threshold_is_regression(self):
