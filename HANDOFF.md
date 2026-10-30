@@ -8,6 +8,7 @@
 - **待办/backlog**：code_block 能力已实现、数据侧批量使用待开发者定；产品化沙盒边界（方向 §14.1，"把铁笼焊死"）；模型/协议/端点图片回传与 CherryStudio 参考（§14.3）；下一轮候选：脚注映射 / exam 可读性 prop / 压轴《圣殿》/ 产品化沙盒。
 - **下一轮入口**：`docs/BCA-交接-2026-10-30.md` §12.6 + 本文；证据 `_regress/agent-runs/bca-live-006/{verify,evidence}`、`_regress/agent-runs/bca-prod-001/{FINDINGS,RUNLOG,evidence}`。
 - **2026-10-31 验收反馈修复轮（FIXLOG 078）**：伊豆の踊子正文三类结构问题（独立章节编号/跨页断句/日文断引）已修一半并新增 3 个 BCA 巡检项；v2 PDF（231 页）在验收包；残留 87 段引号不平衡、缺「一」「三」编号、字体缺字形；后续 BCA 产品态运行须隔离上下文+只读沙盒（交接 §12.7）。
+- **研发闭环 SOP（2026-10-31 开发者批准）：`docs/BCA-研发闭环.md`** —— 规则/检查项/工具/BCA 四层分诊；规则预算 ≤5/轮；检查项与工具准入以「重复 ≥2 次」为门槛（工具最终看实际，不设数量目标）；发现者/修复者隔离契约；缺陷生命周期与验收门槛。
 
 **基础状态（第 5 场）**：
 - 第五场「工具治理 + 风格通道 + defend 章首提要框」已交付；**独立复核 ACCEPT（96/96 required 断言 PASS、0 FAIL）**，结论 `_regress/agent-runs/bca-live-005/verify/ROUND5_VERDICT.md`：
