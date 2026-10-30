@@ -204,6 +204,8 @@ _TEX_MATH_UNICODE.update({
     "ᵗ": "^t", "ᵏ": "^k", "ᵐ": "^m", "ⁱ": "^i",
     "□": r"\square", "■": r"\blacksquare", "▪": r"\blacksquare",
     "∶": r"\colon", "△": r"\triangle",
+    # B1 hanyu 实证：⇌/∵ 未映射 → Times 缺字形（PDF 显示 □）；amssymb 已加载
+    "⇌": r"\rightleftharpoons", "∵": r"\because", "∴": r"\therefore",
 })
 
 
@@ -629,8 +631,36 @@ def _tex_escape(s: str, *, quotes: bool = False) -> str:
     return _CTRL_CHARS_RE.sub("", s).translate(_TEX_SPECIAL)
 
 
+def _referenced_fids(events):
+    """收集单元内被 noteref 引用到的脚注 fid（用于识别"有正文但无引用"的脚注）。"""
+    used = set()
+
+    def scan(txt):
+        for kind, body in _MARK_RE.findall(txt):
+            if kind == "FNREF":
+                used.add(body)
+
+    for ev in events:
+        kind = ev[0]
+        if kind in ("p", "quote", "li"):
+            scan(_inline_html_to_text(ev[1]))
+        elif kind == "epigraph":
+            for line in ev[1]:
+                scan(_inline_html_to_text(line))
+        elif kind == "table":
+            for row in ev[1]:
+                for cell in row:
+                    scan(cell)
+    return used
+
+
 def render_unit_tex(unit: dict, lang: str = "zh") -> str:
-    """一个单元 → TeX 片段。脚注直接用 \footnote{…} 内联。"""
+    """一个单元 → TeX 片段。脚注直接用 \footnote{…} 内联。
+
+    B1 hanyu 实证：脚注引用可能落在数学块内（HTML 里变成 \textcircled{1} 而非
+    noteref），此时 fndef 无 FNREF 对应。若只按引用发射，该条脚注内容会从 TeX
+    静默消失（EPUB/md 完整）→ 章末"注释"列表兜底，内容不丢（失败方向=多列不少列）。
+    """
     from bs4 import BeautifulSoup
     out = []
     fns: dict[str, str] = {}
@@ -752,10 +782,13 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                 out.append(" & ".join(_emit_tokens_tex(c, fns, in_cell=True) for c in r)
                            + tail)
             out.append("\\bottomrule\\end{longtable}\n")
-    if orphans:
-        # 未锚定尾注：章末显式注释列表（内容不丢）
+    # 未锚定尾注 + 未被引用的 fndef：章末显式注释列表（内容不丢）
+    used_fids = _referenced_fids(events)
+    unreferenced = [text for fid, text in fns.items() if fid not in used_fids]
+    notes = unreferenced + orphans
+    if notes:
         out.append(f"\n\\paragraph{{{_notes_label(lang)}}}\n\\begin{{itemize}}")
-        for t in orphans:
+        for t in notes:
             out.append("\\item " + _tex_escape(t, quotes=True))
         out.append("\\end{itemize}\n")
     return "\n".join(out).replace("\n\n\n", "\n\n")

@@ -448,6 +448,50 @@ class TestOrphanFootnotes(unittest.TestCase):
         self.assertIn("无锚尾注内容", tex)
 
 
+class TestTexUnreferencedFootnote(unittest.TestCase):
+    """B1 hanyu 实证：脚注引用落在数学块内（HTML 无 noteref，只有 \textcircled）
+    时，fndef 无 FNREF 对应；TeX 若不兜底会静默丢整条脚注（EPUB/md 完整）。
+    规则：未被引用的 fndef 与未锚定尾注一并进章末注释列表（失败方向=多列不少列）。"""
+
+    _HTML = """
+    <p>正文，脚注引用在下面公式里。</p>
+    <p><math alttext="\text{上义词}^{\\textcircled{1}}" display="block"></math></p>
+    <aside class="footnotes"><hr/>
+    <p class="footnote" id="fn_9"><a href="#fnref_9">①</a> 我们说的上义词（hyponym）相对的上坐标词（superordinate）。</p>
+    </aside>
+    """
+
+    def test_unreferenced_footnote_kept_as_endnote(self):
+        tex = render_unit_tex({"kind": "chapter", "title": "章",
+                               "parts": [self._HTML]})
+        self.assertIn(r"\paragraph{注释}", tex)
+        self.assertIn("hyponym", tex)
+        self.assertIn("superordinate", tex)
+
+    def test_referenced_footnote_still_inline(self):
+        html = ('<p>正文<a epub:type="noteref" id="fnref_1" href="#fn_1">①</a>。</p>'
+                '<aside class="footnotes"><hr/><p class="footnote" id="fn_1">'
+                '<a href="#fnref_1">①</a> 内联脚注内容。</p></aside>')
+        tex = render_unit_tex({"kind": "chapter", "title": "章",
+                               "parts": [html]})
+        self.assertIn(r"\footnote{内联脚注内容。}", tex)
+        self.assertNotIn(r"\paragraph{注释}", tex)
+
+
+class TestTexGlyphFallback(unittest.TestCase):
+    """B1 hanyu 实证：⇌/∵/∴ 未映射时 Times 缺字形（PDF □）→ amssymb 映射。"""
+
+    def test_math_symbols_mapped(self):
+        from stage3_export import _tex_math_sanitize
+        out = _tex_math_sanitize("a ⇌ b ∵ c ∴ d")
+        self.assertIn(r"\rightleftharpoons", out)
+        self.assertIn(r"\because", out)
+        self.assertIn(r"\therefore", out)
+        self.assertNotIn("⇌", out)
+        self.assertNotIn("∵", out)
+        self.assertNotIn("∴", out)
+
+
 class TestTexQuotes(unittest.TestCase):
     """病例 071：TeX 导出英文成对 ASCII 双引号方向（显示层窄守卫）。
 

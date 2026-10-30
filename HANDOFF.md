@@ -9,9 +9,12 @@
   （FIXLOG 086）+ tree 重建（备份见 RUNLOG）后 **audit high 0/0**；medium 为工具口径/渲染 nav 上限，登记缺口。
 - 工具缺口沉淀：G1 tree 层级主源（已修）；G2 前后页标题渲染、G3 TeX 丢 2 条脚注、G5 format needle、
   G7 nav 深度上限、G8 URL/邮箱标点、G9 audit 页码偏移等（B3 报告 §3）。
-- 独立复核：**进行中**——fresh-context verifier 审计冻结副本 _regress/agent-runs/bca-b-002-audit，
-  报告将落 verify/AUDIT-B.md；通过后按高严重度 0 + 内容守恒判 B 收口并进入阶段 C。
-- 提交：阶段 A 收口 fdca30b；本 B1 工具修复/文档将在独立复核后收口提交（未 commit 的暂为 B 期间改动）。
+- 独立复核（完成）：liuqing **ACCEPT（高 0）**；hanyu 初判 ACCEPT-WITH-FIXES（TeX/PDF 2 类高项）→
+  渲染层窄修（FIXLOG 089）后 delta 复核 H1/H2 消除、无回归 → **ACCEPT（高 0）**；izuno **ACCEPT（无回归）**。
+  报告：_regress/agent-runs/bca-b-002-audit/verify/AUDIT-B.md + AUDIT-B-delta.md（含在验收包）。
+- 验收包：output/BCA验收-阶段B-自主权验证-2026-10-31/（两本 PDF/EPUB/MD + FINDINGS/RUNLOG/B3/AUDIT-B）。
+- 提交：阶段 A fdca30b；B1 工具修复 e38686f；B 收尾提交见 git log。
+- **下一阶段 C**：izuno readability prop + 全量真书回归 + 脚注映射；工具候选 G9/G5/G12 等。
 
 # HANDOFF — 入口（更新于 2026-10-31 阶段 A2 交付后；A1 见下）
 

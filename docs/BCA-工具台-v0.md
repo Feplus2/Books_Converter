@@ -576,6 +576,37 @@ ad-hoc 脚本 →（第二次实际使用）→ Python 函数/内部 API →（�
 - 巡检是"发现"，修复仍由 BCA 决策（提升/合并/重 OCR/标图），不自动动作。
 - 成本：先 pdf_text/巡检定位，再对候选页读图；单页图调用计入预算。
 
+## 19. 阶段 B（2026-10-31）：BCA 自主权验证（2 本新书 + izuno 复跑）
+
+> 目的：无金标、无用户提示的新书上验证 BCA「自主发现→判断→修复→自验」。工作区 _regress/agent-runs/bca-b-001；
+> 独立复核冻结副本 _regress/agent-runs/bca-b-002-audit；验收包 output/BCA验收-阶段B-自主权验证-2026-10-31/。
+
+### 19.1 两本新书（fresh-context BCA 自主修复）
+- hanyu（汉语语义学，447 页）：发现 19 条/修 10 组（运行头 18 块、p11 署名污染、4 处两行标题、6 小标题、
+  竖排作者简介、引号）；running_head 18→0、nav 74→75、TeX 435 页 0 缺字、qc 无红。独立复核发现 2 类
+  TeX/PDF 高项（未引用脚注丢失、⇌/∵ 缺字形）→ 本轮渲染层窄修（FIXLOG 089）后 delta 复核消除、无回归。
+- liuqing（刘擎，382 页）：发现 19 条/修 9 组（36 页眉、导论边界、补充讲解/答学友问/索引层级、目次 3 处错值、
+  42 思考题、8 块降级、脚注归位）；running_head 36→0、format 标题缺失 86/83/84→4/1/2、nav 60→101、qc 🟢、
+  TeX 298 页 0 缺字；独立复核 **ACCEPT 高 0**。
+- 高严重度：修复者报 audit high 24/37 均为 tree 元数据/工具口径 → structure_rebuild 层级主源修复（FIXLOG 086）
+  + tree 重建后 audit high **0/0**。
+- izuno v3 复跑：与 A3 逐文件 sha256 一致、工具复跑一致 → 无回归。
+
+### 19.2 工具修复（B1 实证，2 本复现）
+- structure_rebuild 层级主源按信息量选 title_level/level（hybrid 书 Stage1 压平）；audit 同步口径、
+  Default Title 占位 high→medium、目次↔标题一字差不再 high（FIXLOG 086）。
+- TeX 未引用脚注兜底 + ⇌/∵/∴ 字形映射（FIXLOG 089，hanyu 独立复核 H1/H2）。
+
+### 19.3 独立复核结论
+- liuqing **ACCEPT（高 0）**；hanyu **ACCEPT（delta 后，高 0）**；izuno **ACCEPT（无回归）**。
+- 内容守恒 vs baseline 两本均无未解释丢失；三格式+PDF 亲读通过。
+- 残余（medium/low，登记 C/工具缺口）：EPUB 前后页标题渲染（G2）、TeX 脚注/字形余项（G3）、format needle（G5）、
+  nav 深度上限（G7）、URL/邮箱标点（G8）、audit 页码偏移（G9）、izuno 断引 71 挂账。
+
+### 19.4 B 判定
+- DoD 达成（liuqing 无提示完整自主修复通过 fresh 审计）；自主度报告 B3 见验收包。
+- 阶段 C 启动：izuno readability prop + 全量真书回归 + 脚注映射；G9/G5/G12 等工具候选按复现次数进 C。
+
 ## 18. 阶段 A2（2026-10-31）：伊豆の踊子产品修复 + 渲染层窄修
 
 > 依据：AUDIT 六高严重度（H1-H6）+ M/L；隔离 run _regress/agent-runs/bca-prod-002（v2 基线保留）。

@@ -2636,3 +2636,11 @@
 - **自验**：running_head 36→0、cover_guard 2→0、check_format 标题缺失 86/83/84→4/1/2、nav 60→101、validate valid/0 broken、qc 🟢（titled 182→263）、TeX 两遍 298 页 Missing 0；内容守恒 popo 字符 delta=36 页眉 + 2→Z，控制组三版对照逐条归因，compare real_loss 23 条全为归档页眉串。
 - **高严重度剩余**：修复者报 37（36 tree 旧化 + Default Title）→ Lead 修 structure_rebuild 后 tree 重建（backup 20261031-061544-ac73，primary_source=level、depth≤3），audit high **0**；剩余 medium 182 = 印刷页→扫描页偏移 54 + nav 深度上限 121 + 少量，登记 B3 工具缺口。
 - **状态**：BCA 自主修复完成；独立复核见 _regress/agent-runs/bca-b-002-audit/verify/AUDIT-B.md（fresh context）。
+
+## 病例 089｜TeX 导出 — 未引用脚注静默丢失 + 数学符号 ⇌/∵/∴ 缺字形（B1 hanyu 独立复核实证，2026-10-31）
+
+- **现象**（B1 独立复核 hanyu，高严重度 2 类，均在 TeX/PDF 层）：① 2 条 page_footnote（id1016 p139 / id2521 p302）内容在 TeX/PDF 完全缺失，EPUB/md 完整；② PDF p142「⇌（生育关系）」、p232「∵」显示 □，xelatex log 报 2 条 Missing character。
+- **根因**：① 这两条脚注的正文引用落在数学块内（HTML 里是 \textcircled{1} 而非 noteref 链接），render_unit_tex 只发射被 FNREF 引用的 fndef，未被引用的 fndef 静默丢弃（md 走 fndef 列表、EPUB 走 aside，故不丢）；② _TEX_MATH_UNICODE 未收 ⇌/∵/∴，Times 无字形 → 缺字。
+- **修补**（stage3_export.py，显示层窄修）：render_unit_tex 新增 _referenced_fids（扫描 p/quote/li/epigraph/table 的 FNREF），未被引用的 fndef 与未锚定尾注一并进章末「注释」itemize（失败方向=多列不少列）；_TEX_MATH_UNICODE 补 ⇌→\rightleftharpoons、∵→\because、∴→\therefore（amssymb 已加载）。
+- **回归**：tests/test_stage3_export.py 新增 3 例（未引用 fndef 进注释列表/带引用仍内联/字形映射）；export+footnote+render_consistency 全绿；hanyu 重渲染 TeX 两遍 xelatex 435 页（+2 页注释列表），Missing character 0、PDF U+FFFF 0；TeX 中 hyponym/superordinate/上坐标词/关于语义格 均存在；页图 p142 复核 ⇌ 正常显示；latex_glyph 0。EPUB/md 未变。
+- **状态**：已修复并验证（B1 收尾，2026-10-31；独立复核 delta 见 _regress/agent-runs/bca-b-002-audit/verify/AUDIT-B-delta.md）。
