@@ -394,6 +394,27 @@ class TestNavLevelAmbiguity(AuditTestBase):
         self.assertEqual(bag.sorted_items(), [])
 
 
+class TestTocNearTitle(AuditTestBase):
+    def test_one_char_difference_not_missing(self):
+        """目次与正文标题只差一个字（书自身/排版差异）→ 不报 high。"""
+        toc = list(CLEAN_TOC) + [
+            {"text": "二 义素分析法的程序和方法(上)", "level": 2, "page": 58}]
+        popo = make_popo([(1, 3, "第一章 起点", 1), (2, 9, "第二章 终点", 1),
+                          (3, 58, "二 义素分析的程序和方法(上)", 2)])
+        book = self.make_book(toc=toc, popo=popo)
+        result = self.call_book(book, {"sources": ["popo", "toc"]})
+        self.assertNotIn("toc_entry_missing_heading", kinds_of(result))
+
+    def test_really_different_title_still_missing(self):
+        toc = list(CLEAN_TOC) + [
+            {"text": "二 义素分析法的程序和方法(上)", "level": 2, "page": 58}]
+        popo = make_popo([(1, 3, "第一章 起点", 1), (2, 9, "第二章 终点", 1),
+                          (3, 58, "完全不同的一个标题", 2)])
+        book = self.make_book(toc=toc, popo=popo)
+        result = self.call_book(book, {"sources": ["popo", "toc"]})
+        self.assertIn("toc_entry_missing_heading", kinds_of(result))
+
+
 class TestTocMissingHeading(AuditTestBase):
 
     def test_toc_entry_without_popo_title(self):

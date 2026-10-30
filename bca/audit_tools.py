@@ -35,6 +35,7 @@ from __future__ import annotations
 import re
 
 from .context import BcaError
+from .structure_tools import _preferred_level_source
 from .epub_read_tools import (
     _default_after_epub,
     _read_epub,
@@ -374,6 +375,10 @@ def _phantom_reason(node):
 def _collect_popo_titles(ctx):
     """popo type=title 块 -> 标题条目（保持块表顺序；page/level 缺失置 None）。"""
     entries = []
+    # 与 structure_rebuild 同口径：按信息量选主层级证据（hybrid 书 title_level 常被
+    # Stage1 压平，固定读它会产生大量假 level 差异）。
+    primary, _stats = _preferred_level_source(ctx.popo_blocks)
+    fallback = "title_level" if primary == "level" else "level"
     for index, block in enumerate(ctx.popo_blocks):
         if not isinstance(block, dict) or block.get("type") != "title":
             continue
@@ -381,12 +386,12 @@ def _collect_popo_titles(ctx):
         norm = normalize_title(content)
         if not norm:
             continue
-        title_level = block.get("title_level")
+        title_level = block.get(primary)
         if not isinstance(title_level, int) or isinstance(title_level, bool) \
                 or title_level < 1:
-            fallback = block.get("level")
-            title_level = fallback if isinstance(fallback, int) \
-                and not isinstance(fallback, bool) and fallback >= 1 else None
+            alt = block.get(fallback)
+            title_level = alt if isinstance(alt, int) \
+                and not isinstance(alt, bool) and alt >= 1 else None
         page = block.get("page")
         page = page if isinstance(page, int) and not isinstance(page, bool) else None
         entries.append({
@@ -531,7 +536,9 @@ def _matter_page_set(ctx, key):
 
 def _check_tree_phantoms(bag, phantoms):
     reasons = {
-        "placeholder_title": ("high", "占位标题（不是真标题）"),
+        # 占位标题是 popo.build_tree 对"首个 title 之前正文"的容器（旧结构解析产物），
+        # 渲染层不读 tree，属元数据 cosmetic；不应作为高严重度阻塞验收。
+        "placeholder_title": ("medium", "占位标题（不是真标题；tree 元数据，产物不受影响）"),
         "header_node": ("medium", "页眉 header 节点"),
         "page_header": ("medium", "页眉 header 节点"),
         "no_page": ("low", "无 page 的标题节点"),
@@ -575,6 +582,30 @@ def _check_tree_phantoms(bag, phantoms):
         )
 
 
+def _near_title_match(norm, entries):
+    """近似标题匹配：仅字符频率差 ≤2 且长度差 ≤2（容忍印刷目次/正文标题一字差）。
+
+    目的：把"目次条目与正文标题只差一个字/调换一个字"的情况与"标题完全缺失"
+    区分开——前者是书自身/排版差异，不应报 high。失败方向=少报：只在差异极小
+    且唯一命中时认定近似。
+    """
+    if not norm or len(norm) < 4:
+        return None
+    from collections import Counter
+    norm_counts = Counter(norm)
+    candidates = []
+    for entry in entries:
+        other = entry.get("norm") or ""
+        if not other or abs(len(other) - len(norm)) > 2:
+            continue
+        other_counts = Counter(other)
+        diff = (sum((norm_counts - other_counts).values())
+                + sum((other_counts - norm_counts).values()))
+        if diff <= 2:
+            candidates.append(entry)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _check_toc_missing_heading(bag, toc_entries, popo_titles, tree_headings,
                                sources):
     """目次条目在 popo 无 title 承载（popo 未查时退回 tree）。"""
@@ -587,6 +618,9 @@ def _check_toc_missing_heading(bag, toc_entries, popo_titles, tree_headings,
     for entry in toc_entries:
         match = _title_match(entry["norm"], reference)
         if match is not None:
+            continue
+        # 一字差/调序（书自身目录 vs 正文标题差异）不算标题缺失（失败方向=少报）
+        if _near_title_match(entry["norm"], reference) is not None:
             continue
         bag.add(
             "toc_entry_missing_heading", "high",

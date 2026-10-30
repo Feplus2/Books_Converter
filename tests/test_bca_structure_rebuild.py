@@ -213,6 +213,44 @@ class StructureRebuildTest(unittest.TestCase):
         return [json.loads(line)
                 for line in path.read_text(encoding="utf-8").splitlines() if line]
 
+    # ── 层级证据主源选择（B1 hybrid 书实证）──
+
+    def test_prefers_level_when_title_level_flat(self):
+        """title_level 被 Stage1 压平（全 1）而 popo level 有层级 → 以 level 为主源。"""
+        self.write_popo([
+            _block(1, "title", "第一章", 1, level=1, title_level=1),
+            _block(2, "title", "第一节", 1, level=2, title_level=1),
+            _block(3, "title", "小目", 2, level=3, title_level=1),
+            _block(4, "text", "正文。", 2),
+        ])
+        result = self.ok("structure_rebuild", {})
+        counts = result["source_counts"]
+        self.assertEqual(counts["primary_source"], "level")
+        self.assertEqual(counts["title_level_distinct"], 1)
+        self.assertEqual(counts["level_distinct"], 3)
+        self.assertEqual(counts["from_level"], 3)
+        # 层级 1→2→3 链式嵌套：preview 中 depth 递进
+        title_rows = [row for row in result["preview"]
+                      if row.get("type") == "text" and row.get("title")]
+        depths = {row["title"]: row["depth"] for row in title_rows}
+        self.assertEqual(depths.get("第一章"), 1)
+        self.assertEqual(depths.get("第一节"), 2)
+        self.assertEqual(depths.get("小目"), 3)
+
+    def test_keeps_title_level_when_equally_informative(self):
+        """两源信息量相同（如 izuno title_level 1/2 vs level 1/2）→ 保持 title_level 优先。"""
+        self.write_popo([
+            _block(1, "title", "第一章", 1, level=1, title_level=1),
+            _block(2, "title", "第一节", 2, level=2, title_level=2),
+            _block(3, "text", "正文。", 2),
+        ])
+        result = self.ok("structure_rebuild", {})
+        counts = result["source_counts"]
+        self.assertEqual(counts["primary_source"], "title_level")
+        self.assertEqual(counts["from_title_level"], 2)
+        self.assertEqual(counts["title_level_distinct"], 2)
+        self.assertEqual(counts["level_distinct"], 2)
+
     # ── dry_run 契约 ──
 
     def test_dry_run_is_default_and_does_not_write(self):

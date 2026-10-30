@@ -91,7 +91,7 @@ def pdf_text(ctx, params):
 | 21 | `readability_scan` | 可读性巡检（12 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample·heading_coverage·latex_glyph·cover_guard·jp_proofread]、各 check 参数 → candidates/counts/results |
 | 22 | `render_page` | 真值 PDF 页 → PNG（多模态读版式） | pages、dpi、bbox、mode=page·stitch·contact、cols、binarize、out_dir → images[{path,width,height,page_px}] |
 | 23 | `pdf_read` | 页级文字读取：文字层优先，扫描页可选 VLM OCR 兜底（只读） | pages、vlm、dpi、max_chars_per_page、min_text_chars → pdf/page_count/vlm/dpi/pages[{page,has_text,has_text_layer,chars,text,truncated,source,error?}]/notes |
-| 24 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts/backup/notes |
+| 24 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（层级主源按信息量选 title_level/level；只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts{primary_source,…}/backup/notes |
 | 25 | `popo_insert_text` | 插入 Stage1 不存在的合成块（如「一」「三」区切标题） | items[{page,content,type,level,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
 | 26 | `structure_popo_nav_audit` | 四方一致性只读审计（tree↔popo↔toc↔nav） | sources、epub_path、max_findings → sources/findings/counts/truncated/note |
 

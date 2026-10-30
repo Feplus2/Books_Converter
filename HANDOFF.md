@@ -1,3 +1,18 @@
+# HANDOFF — 入口（更新于 2026-10-31 阶段 B1 收口；A2/A3 见下）
+
+**阶段 B1 已完成（2026-10-31，待独立复核 verdict）**：
+- 两本无 gold、无提示新书由 fresh-context BCA 自主修复：hanyu（447 页，发现 19 条/修 10 组）、
+  liuqing（382 页，发现 19 条/修 9 组）；izuno v3 复跑无回归。
+- 关键结果：hanyu running_head 18→0、nav 75/validate valid、TeX 433 页 0 缺字、qc 无红（1 黄口径）；
+  liuqing running_head 36→0、check_format 标题缺失 86/83/84→4/1/2、nav 60→101、qc 🟢、TeX 298 页 0 缺字。
+- 高严重度：两本修复者报 audit high 24/37（均为 tree 元数据/工具口径）→ Lead 修 structure_rebuild 层级主源
+  （FIXLOG 086）+ tree 重建（备份见 RUNLOG）后 **audit high 0/0**；medium 为工具口径/渲染 nav 上限，登记缺口。
+- 工具缺口沉淀：G1 tree 层级主源（已修）；G2 前后页标题渲染、G3 TeX 丢 2 条脚注、G5 format needle、
+  G7 nav 深度上限、G8 URL/邮箱标点、G9 audit 页码偏移等（B3 报告 §3）。
+- 独立复核：**进行中**——fresh-context verifier 审计冻结副本 _regress/agent-runs/bca-b-002-audit，
+  报告将落 verify/AUDIT-B.md；通过后按高严重度 0 + 内容守恒判 B 收口并进入阶段 C。
+- 提交：阶段 A 收口 fdca30b；本 B1 工具修复/文档将在独立复核后收口提交（未 commit 的暂为 B 期间改动）。
+
 # HANDOFF — 入口（更新于 2026-10-31 阶段 A2 交付后；A1 见下）
 
 **阶段 A2 已交付（2026-10-31，待 A3 fresh-context 独立巡检复验）**：

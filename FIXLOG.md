@@ -2609,4 +2609,30 @@
   （内容守恒 unexplained=0；三格式/PDF 亲读通过；报告 _regress/agent-runs/bca-a3-001/verify/AUDIT-A3.md）。
   medium 挂账：断引残留 71 处（v2 73→v3 71；文本完整不丢内容）→ A4/阶段 B 前置质量项。
 
+## 病例 086｜BCA structure_rebuild — hybrid 书 title_level 被 Stage1 压平导致重建 tree 拍平（B1 实证，2026-10-31）
 
+- **现象**（B1 liuqing/hanyu）：structure_rebuild 在 hybrid 引擎书上 dry_run 会把整棵树拍成一层（liuqing 315 节点全 depth 1），audit 因 tree 旧化报 36~数百条 high；同时 audit 读 title_level 产生 168 条假 level 差异。
+- **根因**：hybrid 书的 popo title 块 title_level 来自 Stage1 text_level，常被 OCR 压平（liuqing 262/263 恒 1，hanyu 306/323 为 2），而 Stage2 规则产出的 popo level 保留真实层级（liuqing 1/2/3、hanyu 1..7）。structure_rebuild 固定 title_level 优先 → 拍平；structure_set 白名单不含 tree → 无法绕开；audit 也固定读 title_level → 假 level 差异。
+- **修补**（bca/structure_tools.py + bca/audit_tools.py）：
+  - 新增 _preferred_level_source：按"两源正层级取值种类数"选主证据（多者为主，另一源兜底；种类数相同保持 title_level 优先 → izuno 已验证行为不变）；
+  - structure_rebuild 用它选层级主源，source_counts 增 primary_source/title_level_distinct/level_distinct，notes 说明切换原因；
+  - audit _collect_popo_titles 同步改用同一口径（消除假 level 差异）；
+  - audit 的 Default Title 占位标题从 high 降 medium（tree 元数据 cosmetic，产物不读 tree；首个 title 前的正文容器）。
+- **回归**：tests/test_bca_structure_rebuild.py 新增 2 例（压平 title_level → 用 level 且 depth 1/2/3；两源同信息量 → 保持 title_level）；test_bca_audit_tools 35 全绿；liuqing 重建 dump：primary_source=level、depth≤3、audit high 37→0；izuno 行为不变（两源 1/2 两种，仍 title_level）。
+- **状态**：已修复并验证（B1，2026-10-31）。
+
+## 病例 087｜汉语语义学（hanyu）— B1 BCA 自主修复轮（2026-10-31）
+
+- **背景**：阶段 B1「无金标、无提示」自主修复。BCA（fresh context）先发现既有三格式产物比当前渲染代码旧 → backup + 重渲染刷新基线（cover_guard 2→0、nav 74→75）；随后自主发现 19 条（F1–F19），确定性修 10 组。
+- **修复（全部 BCA 工具 + dry_run/快照/归档）**：运行头泄漏 18 块（正文 14 + 前后页 4）popo_remove；p11 前言署名被追加"语义学论文目录"污染 → popo_update 修回"贾彦德"；4 处两行标题拆断合并（p144/146/361/382）+ level；6 个编号小标题降级；p2 竖排"作者简介"逐字换行 → 合并；引号修正（直引号/漏开引号）；删除 p282 运行头后短段跨页合并副作用挂账。
+- **自验**：running_head 18→0；nav 75/validate valid；三格式重渲染；qc 无红（missing_real 1=空 table 块口径）；TeX 两遍 433 页 Missing 0；内容守恒字符 288262→288088（−174 全为已归档运行头/污染文本，added 0）。
+- **高严重度剩余**：修复者报 audit high 24（tree 旧化 21 + Default Title + 2 条书自身目录一字差）→ Lead 修 structure_rebuild 层级主源 + audit 口径后 tree 重建（backup 20261031-061812-d277），audit high **0**（medium 341 为工具口径/渲染 nav 上限）。G3 TeX 真丢 2 条脚注（EPUB/MD 113/113、TeX 109）挂账渲染层缺口。
+- **状态**：BCA 自主修复完成；独立复核见 _regress/agent-runs/bca-b-002-audit/verify/AUDIT-B.md（fresh context）。
+
+## 病例 088｜刘擎西方现代思想讲义（liuqing）— B1 BCA 自主修复轮（2026-10-31）
+
+- **背景**：阶段 B1 自主修复（fresh context）。基线 audit 468（high 45）、running_head 36；发现 19 条（F1–F19），修 9 组。
+- **修复**：页眉重复正文 36 块 popo_remove 归档（渲染 <p>04 | 路标</p> 清零）；导论章被前页吞（删 front_matter.introduction，chapter_000 恢复 h2 导论）；补充讲解 1–9 章层级重排 + p371 书目降子节；答学友问 2–12 level 2（nav 11 子条）；人名索引被截两章 + 字母缺失 + Z OCR 成 2 → 修 content/level 21 字母；42 处思考题 level 3；"如何理解正义二原则" level 3；印刷目次 3 处错值（前言文本、05 页码 30→36、37 页码 23→234，目次 VLM 实证）；8 个非标题块降级；p348 脚注①随章结构归位。
+- **自验**：running_head 36→0、cover_guard 2→0、check_format 标题缺失 86/83/84→4/1/2、nav 60→101、validate valid/0 broken、qc 🟢（titled 182→263）、TeX 两遍 298 页 Missing 0；内容守恒 popo 字符 delta=36 页眉 + 2→Z，控制组三版对照逐条归因，compare real_loss 23 条全为归档页眉串。
+- **高严重度剩余**：修复者报 37（36 tree 旧化 + Default Title）→ Lead 修 structure_rebuild 后 tree 重建（backup 20261031-061544-ac73，primary_source=level、depth≤3），audit high **0**；剩余 medium 182 = 印刷页→扫描页偏移 54 + nav 深度上限 121 + 少量，登记 B3 工具缺口。
+- **状态**：BCA 自主修复完成；独立复核见 _regress/agent-runs/bca-b-002-audit/verify/AUDIT-B.md（fresh context）。

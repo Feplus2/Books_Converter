@@ -7,7 +7,8 @@
 - structure_rebuild：以当前 popo 块表为唯一输入，确定性重建 structure.json 的
   tree（解决审计 H3：BCA 改过块表后 tree 旧化）。只替换 tree 一个键，其它键原样
   保留；直接复用管线自己的 popo.build_tree（节点 schema 与 Stage2 产物完全一致）；
-  层级证据顺序 title_level → level →（use_toc 时）同文 toc 条目；失败方向=不动作。
+  层级证据主源按信息量选择（title_level 或 level，另一源兜底）→（use_toc 时）同文 toc
+  条目；失败方向=不动作。
 
 path 语法：点号 + 下标，例如 'toc_entries[41].text'、'metadata.title'。
 """
@@ -418,8 +419,40 @@ def _toc_level_index(toc_entries):
     return index, invalid
 
 
+def _preferred_level_source(blocks):
+    """选择主层级证据源：title_level 还是 level（按"信息量"而非固定顺序）。
+
+    背景（B1 hyhbrid 书实证）：hybrid 引擎的 Stage1 text_level 常被压平成同一值
+    （liuqing 262/263 title 的 title_level 恒为 1；hanyu 306/323 为 2），而 Stage2
+    规则产出的 popo level 保留了真实层级（liuqing 1/2/3、hanyu 1..7）。若固定
+    title_level 优先，structure_rebuild 会把整棵树拍成一层（失败方向=乱动作）。
+    这里用"正层级取值种类数"衡量信息量：level 更丰富 → 以 level 为主证据；
+    否则保持 title_level 优先（izuno 两源同为 1/2 两种 → 维持 A1 已验证行为）。
+    """
+    tl_levels, lv_levels = [], []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "title":
+            continue
+        tl = _level_or_none(block.get("title_level"))
+        lv = _level_or_none(block.get("level"))
+        if tl is not None:
+            tl_levels.append(tl)
+        if lv is not None:
+            lv_levels.append(lv)
+    tl_distinct = len(set(tl_levels))
+    lv_distinct = len(set(lv_levels))
+    if lv_distinct > tl_distinct:
+        return "level", {"title_level_distinct": tl_distinct,
+                         "level_distinct": lv_distinct}
+    return "title_level", {"title_level_distinct": tl_distinct,
+                            "level_distinct": lv_distinct}
+
+
 def _title_levels(blocks, toc_index, use_toc, notes):
-    """给每个 title 块定有效层级：title_level -> level ->（use_toc 时）同文 toc 层级。
+    """给每个 title 块定有效层级：主证据源 -> 副证据源 ->（use_toc 时）同文 toc 层级。
+
+    主证据源由 _preferred_level_source 依信息量选择（title_level 或 level）；
+    另一源仅作兜底。失败方向=不动作：两源都无有效层级时降级/拒绝建树。
 
     Returns:
         (effective {id: level|None}, counts dict)
@@ -434,6 +467,15 @@ def _title_levels(blocks, toc_index, use_toc, notes):
         "demoted": 0,
         "matched": 0,
     }
+    primary, source_stats = _preferred_level_source(blocks)
+    counts["primary_source"] = primary
+    counts.update(source_stats)
+    if primary == "level":
+        notes.append(
+            "层级主证据=popo level（其正层级种类 {} > title_level 种类 {}："
+            "title_level 疑似 Stage1 压平，固定用它会拍平 tree）".format(
+                source_stats["level_distinct"], source_stats["title_level_distinct"]))
+    fallback = "title_level" if primary == "level" else "level"
     demoted = []
     for block in blocks:
         if block.get("type") != "title":
@@ -446,11 +488,11 @@ def _title_levels(blocks, toc_index, use_toc, notes):
             toc_level = toc_index.get(text) if text else None
             if toc_level is not None:
                 counts["matched"] += 1
-        level = _level_or_none(block.get("title_level"))
-        source = "from_title_level"
+        level = _level_or_none(block.get(primary))
+        source = "from_" + primary
         if level is None:
-            level = _level_or_none(block.get("level"))
-            source = "from_level"
+            level = _level_or_none(block.get(fallback))
+            source = "from_" + fallback
         if level is None and toc_level is not None:
             level = toc_level
             source = "from_toc"
@@ -605,7 +647,7 @@ def _tree_preview(tree):
 
 @tool(
     name="structure_rebuild",
-    summary="从 popo 块表确定性重建 structure.json 的 tree（title_level→level→toc 层级证据，"
+    summary="从 popo 块表确定性重建 structure.json 的 tree（层级主源按信息量选 title_level/level，toc 兜底，"
             "复用管线 popo.build_tree；只替换 tree，其它键保留）",
     params={
         "dry_run": {"type": "bool", "required": False,
@@ -623,7 +665,8 @@ def _tree_preview(tree):
         "preview": "list[{depth, type, title, level, children}]：重建后 tree 的扁平 DFS 预览"
                    "（最多 200 节点；完整树用 structure_get(keys=['tree']) 读）",
         "preview_truncated": "bool 预览是否被截断",
-        "source_counts": "dict{titles, valid_levels, from_title_level, from_level, from_toc,"
+        "source_counts": "dict{titles, valid_levels, primary_source(title_level|level), "
+                         "title_level_distinct, level_distinct, from_title_level, from_level, from_toc,"
                          " demoted, matched, toc_entries}：层级证据来源计数"
                          "（matched=标题归一文本与 toc 条目完全一致的数量，use_toc=false 时为 0）",
         "backup": "str|null 快照名（真写时）",
