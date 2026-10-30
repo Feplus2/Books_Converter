@@ -38,7 +38,7 @@
 | `epub_read_tools.py` | `epub_inspect(mode=nav|validate|locate)`、`compare_epub_text`（两版正文对比） |
 | `format_tools.py` | `check_format_consistency`（EPUB/md/tex 三格式一致性体检） |
 | `diagnose_tools.py` | `diagnose`（判卷器体检）/ `verify`（改前改后验收） |
-| `scan_tools.py` | `readability_scan(checks=[...])`（运行头/边界/注文/引号/抽读 5 项巡检） |
+| `scan_tools.py` | `readability_scan(checks=[...])`（运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读 8 项巡检） |
 
 ## 统一契约
 
@@ -86,7 +86,7 @@ def pdf_text(ctx, params):
 | 18 | `epub_inspect` | 只读检查/定位 EPUB | mode=nav(pages 无)/validate/locate(pages,block_ids,query,max_hits) → nav/valid+issues/blocks+summary |
 | 19 | `check_format_consistency` | 三格式一致性体检 | formats/include_titles/include_footnotes/include_cover/min_block_chars/max_samples → formats/cover/footnotes/consistent |
 | 20 | `compare_epub_text` | 两版 EPUB 正文对比 | before/after/max_samples → real_loss/boundary/display_changes/content_preserved |
-| 21 | `readability_scan` | 可读性巡检（5 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·quote·readability_sample]、各 check 参数 → candidates/counts/results |
+| 21 | `readability_scan` | 可读性巡检（8 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample]、各 check 参数 → candidates/counts/results |
 | 22 | `render_page` | 真值 PDF 页 → PNG（多模态读版式） | pages、dpi、bbox、mode=page·stitch·contact、cols、binarize、out_dir → images[{path,width,height,page_px}] |
 
 ## 旧工具 → 新工具迁移映射（第 5 场 32→22）
@@ -126,7 +126,7 @@ def pdf_text(ctx, params):
   nav/validate 拒收 locate 的过滤参数。
 - `render_outputs(formats=[epub|md|tex])`：同一批交付格式、同一份 structure/popo 输入；
   顺序固定"先 EPUB 后 md/tex"，一次调用让三格式同口径（防 md/tex 过期）。旧产物归档、可回滚。
-- `readability_scan(checks=[...])`：五项只读巡检共用"产物 + 证据定位 + 少报"口径；
+- `readability_scan(checks=[...])`：八项只读巡检共用"产物 + 证据定位 + 少报"口径；
   **单 check 返回平铺旧契约**（向后兼容），多 check 返回 `results` 按 check 分组。
 - `popo_update(op=update|unescape)`：同一个写通道（popo_blocks.json + evidence + dry_run + 快照 + 审计）；
   op 决定字段改写 or 机械反转义。
@@ -157,16 +157,16 @@ def pdf_text(ctx, params):
 
 - 数据面：popo block 可选 `style`（语义风格名）+ `style_group`（分组）；缺省=普通渲染，旧产物零影响；
 - 写入通道：`popo_update` 的字段白名单新增 `style`/`style_group`：
-  - `style` 必须过 `popo.styles.is_allowed_style`（当前白名单只有 `epigraph`）；未知非空值 → `BcaError`，**不写盘**；
+  - `style` 必须过 `popo.styles.is_allowed_style`（当前白名单：`epigraph` / `code_block`）；未知非空值 → `BcaError`，**不写盘**；
   - `style`/`style_group` 传 `null` 或空串 = **清除字段**；`style_group` 去空白后 ≤64 字，超长拒绝；
   - 只加风格注解（不改 content）**不需要 evidence**；改 content 仍必须 evidence；
   - 仍走 `dry_run`（默认 true）→ 真写前自动快照 → 审计日志，与其它写工具一致；
 - 模型侧判断依据/词汇表见 `docs/BCA-风格词汇.md`；拿不准不要标（失败方向=不动作）。
 
-## 可读性巡检（readability_scan，5 项 check）
+## 可读性巡检（readability_scan，8 项 check）
 
 判卷器（exam）覆盖"目录题/召回/残留"，但覆盖不了"读起来是否像一本正常的书"。
-`readability_scan(checks=[...])` 五项只读巡检，全部确定性、小输出（列表 cap + 总数），
+`readability_scan(checks=[...])` 八项只读巡检，全部确定性、小输出（列表 cap + 总数），
 候选带 page / block_id / 文件 / 行号 / snippet 证据；**只报候选，绝不改盘**：
 
 | check | 对应旧工具 | 作用 |
@@ -174,6 +174,9 @@ def pdf_text(ctx, params):
 | `running_head` | running_head_scan | 运行头/页码泄漏：Stage1 header/footer/page_number ↔ 同页 popo 块近似匹配 + 多页页顶重复短串 |
 | `chapter_boundary` | chapter_boundary_audit | front/back matter 页码边界 vs popo 标题/toc → 吞章、边界矛盾 |
 | `note_block` | note_block_scan | 连续编号短块（N./[N]/①-⑳/a)）→ 注文候选；已有 page_footnote 的连续块记 info |
+| `section_number_body` | 新增（FIXLOG 078） | 正文中独立成段的章节编号（【四】/（二）/一/１２）→ 应为标题的候选 |
+| `paragraph_continuation` | 新增（FIXLOG 078） | 段末延续标记（顿号/逗号/开引号）却断开成段 → 跨页/跨块断句候选 |
+| `quote_pair` | 新增（FIXLOG 078） | 段内日文/中文引号配对不平衡（「」『』“”‘’）→ 断引候选 |
 | `quote` | quote_scan | EPUB/md/tex（+可选 PDF）同侧弯引号/弯引号失衡/直弯混用/TeX 裸 ASCII 双引号 |
 | `readability_sample` | readability_sample | 按标题边界抽读 ≤20 页：title/首末正文段/flags → 可疑页清单 |
 

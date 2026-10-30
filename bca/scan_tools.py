@@ -1610,11 +1610,152 @@ def _has_stage1(ctx):
 # 工具：readability_scan（checks=[...]；合并 5 个只读巡检工具）
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 正文结构巡检（2026-10-31 开发者验收发现：独立编号章节头/跨块断句/断引）
+# ---------------------------------------------------------------------------
+
+#: 独立成段的章节编号（【四】/（二）/一/１２ 等）
+_SECTION_NUM_BODY_RE = re.compile(
+    r'^[\[【（(]?\s*[一二三四五六七八九十百千〇零0-9０-９]{1,3}\s*[\]】）)]?$')
+
+#: 段末延续标记（句子没说完却又分段）
+_CONT_END_CHARS = ("、", "，", ",", "：", ":", "；", ";", "「", "『",
+                   "（", "(", "【", "[", "—", "–", "-")
+
+#: 需要检查配对的引号/括号
+_QUOTE_PAIRS_SCAN = (("「", "」"), ("『", "』"), ("“", "”"), ("‘", "’"))
+
+
+def _standalone_section_number(text):
+    """纯编号短文本（剥空白后整块只有一个编号）→ 返回 True。"""
+    return bool(_SECTION_NUM_BODY_RE.match((text or "").strip()))
+
+
+def _quote_imbalance(text):
+    """返回 [(开, 闭, 开数, 闭数)]；全部平衡时返回 []。"""
+    out = []
+    for open_q, close_q in _QUOTE_PAIRS_SCAN:
+        no, nc = (text or "").count(open_q), (text or "").count(close_q)
+        if no != nc:
+            out.append((open_q, close_q, no, nc))
+    return out
+
+
+def _paragraph_continuation(text):
+    """段末是延续标记（顿号/逗号/开引号等）→ 返回命中的标记，否则 None。"""
+    t = (text or "").rstrip()
+    for mark in _CONT_END_CHARS:
+        if t.endswith(mark):
+            return mark
+    if _quote_imbalance(t) and any(no > nc for _o, _c, no, nc in _quote_imbalance(t)):
+        return "unclosed_quote"
+    return None
+
+
+def _section_number_body_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 40, minimum=1)
+    candidates = []
+    for block in ctx.popo_blocks or []:
+        if block.get("type") != "text" or block.get("level", -1) > 0:
+            continue
+        text = _display(block.get("content")).strip()
+        if _standalone_section_number(text):
+            candidates.append({
+                "page": _block_page(block),
+                "block_id": block.get("id"),
+                "text": text,
+                "confidence": "high",
+                "check": "section_number_body",
+            })
+    counts = {"section_number_body": len(candidates)}
+    return {
+        "candidates": candidates[:max_candidates],
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {"book": ctx.book, "workdir": str(ctx.workdir)},
+        "note": _SECTION_NUMBER_NOTE,
+    }
+
+
+def _paragraph_continuation_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 60, minimum=1)
+    candidates = []
+    for block in ctx.popo_blocks or []:
+        if block.get("type") != "text" or block.get("level", -1) > 0:
+            continue
+        text = _display(block.get("content")).strip()
+        mark = _paragraph_continuation(text)
+        if not mark:
+            continue
+        candidates.append({
+            "page": _block_page(block),
+            "block_id": block.get("id"),
+            "text": _clip(text, 80),
+            "marker": mark,
+            "confidence": "high" if mark in ("、", "，", ",", "unclosed_quote") else "medium",
+            "check": "paragraph_continuation",
+        })
+    counts = {"paragraph_continuation": len(candidates)}
+    return {
+        "candidates": candidates[:max_candidates],
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {"book": ctx.book, "workdir": str(ctx.workdir)},
+        "note": _PARAGRAPH_CONTINUATION_NOTE,
+    }
+
+
+def _quote_pair_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 60, minimum=1)
+    candidates = []
+    for block in ctx.popo_blocks or []:
+        if block.get("type") != "text" or block.get("level", -1) > 0:
+            continue
+        text = _display(block.get("content")).strip()
+        imbalance = _quote_imbalance(text)
+        if not imbalance:
+            continue
+        cand = {
+            "page": _block_page(block),
+            "block_id": block.get("id"),
+            "text": _clip(text, 100),
+            "imbalance": [
+                {"open": o, "close": c, "open_count": no, "close_count": nc}
+                for o, c, no, nc in imbalance
+            ],
+            "confidence": "high" if text.endswith(tuple(o for o, _c in _QUOTE_PAIRS_SCAN)) else "medium",
+            "check": "quote_pair",
+        }
+        candidates.append(cand)
+    counts = {"quote_pair": len(candidates)}
+    return {
+        "candidates": candidates[:max_candidates],
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {"book": ctx.book, "workdir": str(ctx.workdir)},
+        "note": _QUOTE_PAIR_NOTE,
+    }
+
+
+_SECTION_NUMBER_NOTE = ("正文里独立成段的章节编号（【四】/（二）/一 …）：应为标题却被当正文。"
+                        "失败方向=只报候选不动作；修复需 BCA 判断是否提为标题层级。")
+_PARAGRAPH_CONTINUATION_NOTE = ("段末延续标记（顿号/逗号/开引号）却断开成段：疑似跨页/跨块断句。"
+                                "渲染层已做规则合并，仍剩余者多为注文/特殊版式，需 BCA 判断。")
+_QUOTE_PAIR_NOTE = ("段内日文/中文引号配对不平衡：开引号无闭（或多闭）→ 跨页/跨块断引候选。"
+                    "失败方向=只报候选；连续长引文跨段属合法排版，需看上下文判断。")
+
+
 #: 规范 check 名与执行顺序
 _READABILITY_CHECKS = (
     "running_head",
     "chapter_boundary",
     "note_block",
+    "section_number_body",
+    "paragraph_continuation",
+    "quote_pair",
     "quote",
     "readability_sample",
 )
@@ -1624,6 +1765,9 @@ _CHECK_PARAMS = {
     "running_head": ("max_candidates",),
     "chapter_boundary": ("max_candidates",),
     "note_block": ("max_candidates",),
+    "section_number_body": ("max_candidates",),
+    "paragraph_continuation": ("max_candidates",),
+    "quote_pair": ("max_candidates",),
     "quote": ("formats", "pdf_path", "max_items"),
     "readability_sample": ("pages", "page_start", "page_end", "count"),
 }
@@ -1633,6 +1777,9 @@ _CHECK_IMPLS = {
     "running_head": _running_head_impl,
     "chapter_boundary": _chapter_boundary_impl,
     "note_block": _note_block_impl,
+    "section_number_body": _section_number_body_impl,
+    "paragraph_continuation": _paragraph_continuation_impl,
+    "quote_pair": _quote_pair_impl,
     "quote": _quote_impl,
     "readability_sample": _readability_sample_impl,
 }
@@ -1660,13 +1807,16 @@ def _readability_checks(params):
     name="readability_scan",
     summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~5 项——"
             "running_head 运行头/页码泄漏 / chapter_boundary 章节边界吞章 / "
-            "note_block 连续注文块（N./[N]/①-⑳/a)）/ quote 引号方向 / "
+            "note_block 连续注文块（N./[N]/①-⑳/a)）/ "
+            "section_number_body 独立编号正文段 / paragraph_continuation 段末延续断段 / "
+            "quote_pair 日文引号配对 / quote 引号方向 / "
             "readability_sample 抽读 N 页 digest；"
             "单 check 返回平铺旧契约，多 check 返回 results 分组",
     params={
         "checks": {"type": "list[str]", "required": True,
                    "desc": "要跑的巡检项（可多选）：running_head / chapter_boundary / "
-                           "note_block / quote / readability_sample"},
+                           "note_block / section_number_body / paragraph_continuation / "
+                           "quote_pair / quote / readability_sample"},
         "max_candidates": {"type": "int", "required": False,
                            "desc": "running_head/chapter_boundary/note_block：候选列表最多返回条数"
                                    "（缺省各用原默认：running_head 60 / chapter_boundary 40 / "

@@ -561,6 +561,18 @@ ad-hoc 脚本 →（第二次实际使用）→ Python 函数/内部 API →（�
 - 现有 render_page 已覆盖：mode=page|stitch|contact、bbox（页内归一化 0..1）、dpi 36..600、binarize。
 - 局部放大配方：render_page(mode="page", pages=[N], bbox=[x0,y0,x1,y1], dpi=300~600, binarize=true) → 输出在 run_dir，直接 read_image 看。
 - 判断：**不新增放大工具**（工具预算与质量优先；bbox+dpi 已足够），把配方写进 playbook 即可；图仍不清时优先 binarize 与多 dpi 对比，不反复重渲染。
+
+## 16. readability_scan 新增正文结构检查（2026-10-31 开发者验收反馈）
+
+> 背景：伊豆の踊子验收发现「独立编号章节头/段末延续断段/日文引号断引」三类问题此前无工具能报（见 FIXLOG 078）。
+
+- 新增 checks（只读、只报候选、失败方向=不动作）：
+  - **section_number_body**：正文中独立成段的章节编号（【四】/（二）/一/１２ 等），应为标题却被当正文；
+  - **paragraph_continuation**：段末延续标记（顿号/逗号/开引号等）却断开成段——跨页/跨块断句候选；
+  - **quote_pair**：段内日文/中文引号配对不平衡（「」『』“”‘’）——断引候选。
+- 用法：readability_scan(checks=["section_number_body","paragraph_continuation","quote_pair"])；返回 candidates/counts/total，候选带 page/block_id/snippet/confidence。
+- 口径提醒：paragraph_continuation/quote_pair 扫的是 **popo 原始块**（渲染层规则合并前）；判断实际成品问题要对照 EPUB/PDF 渲染结果；长引文跨段属合法排版，需看上下文再动手。
+- 巡检是"发现"，修复仍由 BCA 决策（提升/合并/重 OCR/标图），不自动动作。
 - 成本：先 pdf_text/巡检定位，再对候选页读图；单页图调用计入预算。
 
 

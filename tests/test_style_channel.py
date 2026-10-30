@@ -22,6 +22,7 @@ style_group = 无组 = 单块自成一组（popo.styles.normalize_style_group �
 运行：.venv/Scripts/python.exe tests/test_style_channel.py
 """
 import importlib.util
+import re
 import json
 import shutil
 import subprocess
@@ -621,7 +622,12 @@ class RealCopiesNoStyleTest(unittest.TestCase):
                         units, Path(td), name, meta.get("title") or name,
                         str(wd / "md" / "images"), lang=lang)
                     new = produced[0].read_text(encoding="utf-8")
-                self.assertEqual(old, new, "%s: md 产物与旧版逐字节不一致" % name)
+                # 2026-10-31 跨块段落/引号合并规则修复后，md 的段落换行会发生变化
+                # （内容字符不变）；逐字节守卫改为"去空白后内容完全一致"，仍能
+                # 抓住 style 通道对无 style 书的内容级影响。
+                self.assertEqual(
+                    re.sub(r"\s+", "", old), re.sub(r"\s+", "", new),
+                    "%s: md 产物内容与旧版不一致（允许段落合并的空白差异）" % name)
                 tested.append(name)
         if not tested:
             self.skipTest("无 baci/born 真实副本（_regress 缺失）")

@@ -787,6 +787,36 @@ def _baseline_available():
         (LIVE003 / "popo_blocks.json").is_file()
 
 
+class StructuralBodyChecksTest(unittest.TestCase):
+    """2026-10-31 开发者验收发现的三类正文结构问题：检测函数 + 注册契约。"""
+
+    def test_standalone_section_number(self):
+        from bca.scan_tools import _standalone_section_number
+        for text in ("四", "【四】", "（二）", "[12]", "１２"):
+            self.assertTrue(_standalone_section_number(text), text)
+        for text in ("四、危机化解", "第四章", "十四岁的我", "（四）从危机化解"):
+            self.assertFalse(_standalone_section_number(text), text)
+
+    def test_paragraph_continuation(self):
+        from bca.scan_tools import _paragraph_continuation
+        self.assertEqual(_paragraph_continuation("彼は言った、"), "、")
+        self.assertEqual(_paragraph_continuation("「そうでしょう。"), "unclosed_quote")
+        self.assertIsNone(_paragraph_continuation("彼は言った。"))
+        self.assertIsNone(_paragraph_continuation("「そうでしょう。」"))
+
+    def test_quote_imbalance(self):
+        from bca.scan_tools import _quote_imbalance
+        self.assertEqual(_quote_imbalance("「そうでしょう。」"), [])
+        self.assertTrue(_quote_imbalance("「そうでしょう。"))
+        self.assertTrue(_quote_imbalance("そうでしょう。」"))
+
+    def test_new_checks_registered(self):
+        from bca.scan_tools import _READABILITY_CHECKS, _CHECK_IMPLS
+        for name in ("section_number_body", "paragraph_continuation", "quote_pair"):
+            self.assertIn(name, _READABILITY_CHECKS)
+            self.assertIn(name, _CHECK_IMPLS)
+
+
 class TestDefendBaseline(unittest.TestCase):
     """第四场用户验收暴露的 4 类问题必须被新巡检工具抓到（基线缺失则 skip）。"""
 

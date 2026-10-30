@@ -315,5 +315,49 @@ class TitleDisplayTagStripTest(unittest.TestCase):
                         f"标签未剥除: {titles}")
 
 
+
+class JapaneseContinuationTest(unittest.TestCase):
+    """伊豆の踊子实测：日文竖排/跨页断句、跨块断引必须拼回（2026-10-31 开发者验收发现）。"""
+
+    def test_short_continuation_with_ideographic_comma_merged(self):
+        html = ("<p>彼は言った、</p>\n"
+                "<p>「そうですか」と少女は答えた。</p>")
+        out, n = _merge_broken_paragraphs(html)
+        self.assertEqual(n, 1)
+        self.assertIn("言った、「そうですか」", out)
+        self.assertEqual(out.count("<p>"), 1)
+
+    def test_unclosed_quote_merged(self):
+        html = ("<p>「そうでしょう。それくらいのことは知っていました</p>\n"
+                "<p>が、わたしは知らなかった。</p>")
+        out, n = _merge_broken_paragraphs(html)
+        self.assertEqual(n, 1)
+        self.assertIn("知っていましたが、", out)
+
+    def test_closed_dialogue_not_merged(self):
+        html = ("<p>「そうでしょう。」</p>\n"
+                "<p>「わたしは知りません。」</p>")
+        out, n = _merge_broken_paragraphs(html)
+        self.assertEqual(n, 0)
+        self.assertEqual(out.count("<p>"), 2)
+
+    def test_same_page_rule_merge_for_comma_and_quote(self):
+        from stage3_epub import _rule_merge_ok
+        self.assertTrue(_rule_merge_ok("彼は言った、", "「そうですか」", 10, 10))
+        self.assertTrue(_rule_merge_ok("「そうでしょう。", "それくらいのこと", 10, 10))
+        self.assertFalse(_rule_merge_ok("「そうでしょう。」", "「わたしは知りません。」", 10, 10))
+
+    def test_popo_body_merges_split_japanese(self):
+        from stage3_epub import _render_popo_body
+        blocks = [
+            {"id": 1, "type": "title", "content": "第一章", "page": 1, "level": 1},
+            {"id": 2, "type": "text", "content": "彼は言った、", "page": 2, "level": -1},
+            {"id": 3, "type": "text", "content": "「そうですか」と答えた。", "page": 2, "level": -1},
+        ]
+        units = _render_popo_body(blocks, [], 1, 99, False, "T")
+        joined = "".join(part for u in units for part in (u.get("parts") or []))
+        self.assertIn("言った、「そうですか」", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

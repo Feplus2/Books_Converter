@@ -415,10 +415,37 @@ def _is_lower_continuation(t2: str) -> bool:
     return bool(_LOWER_START.match(t2)) and not re.search(r'[A-Z]{2}', t2)
 
 
+#: 成对引号/括号（用于判断段末引号是否未闭合——跨块/跨页断引）。
+_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"), ("‘", "’"),
+                ("（", "）"), ("(", ")"), ("【", "】"))
+
+
+def _has_unclosed_quote(text: str) -> bool:
+    """段末是否存在未闭合的开引号/括号（下一页/下一块很可能是它的续文）。"""
+    for open_q, close_q in _QUOTE_PAIRS:
+        if text.count(open_q) > text.count(close_q):
+            return True
+    return False
+
+
 def _looks_like_heading(text: str) -> bool:
-    """是否为疑似标题行（不应合并）"""
+    """是否为疑似标题行（不应合并）。
+
+    标题不会以延续标点（、，: 等）或未闭合引号收尾；排除这两类，
+    否则日文竖排/跨页断段里的短续行会被误判成"标题"而拒绝合并
+    （伊豆の踊子实测：段末顿号/开引号的短碎片被当标题，PDF 里句子断裂）。
+    """
     t = text.strip()
-    return len(t) <= 25 and not t.endswith("。")
+    if len(t) > 25 or t.endswith("。"):
+        return False
+    if _CONT_END.search(t):
+        return False
+    if _has_unclosed_quote(t):
+        return False
+    # 引号/括号起首 = 对话/续行，不是标题（伊豆の踊子短对白被"标题护栏"卡住合并）
+    if t.startswith(("「", "『", "“", "‘", "（", "(", "【")):
+        return False
+    return True
 
 
 def _should_merge(p1: str, p2: str) -> bool:
@@ -429,14 +456,22 @@ def _should_merge(p1: str, p2: str) -> bool:
     # 护栏：p1 以脚注标记结尾（①②③...）→ 段落完整
     if _FOOTNOTE_END.search(t1):
         return False
+    # 引号未闭合：p1 有开引号无闭引号 → 下一块是同一句话的续文，必须拼回。
+    # （伊豆の踊子实测：跨页/跨块断引 178 块；不能交给"疑似标题"护栏否掉）
+    if _has_unclosed_quote(t1):
+        return True
+    # 新对话行：p2 以开引号起首且 p1 句子已完整 → 新段落（不同说话人），不合并
+    if re.match(r'^[「『“"‘（(【\[]', t2) and _SENTENCE_END.search(t1):
+        return False
     # 护栏：p2 以编号开头（如 "2."、"一、"）且较短 → 可能是新条目
     if re.match(r'^\d+[\.\、]', t2) and len(t2) <= 30:
         return False
     # 护栏：p1 疑似标题
     if _looks_like_heading(t1):
         return False
-    # 护栏：p2 疑似标题（短且无句末点）——小写续行碎片除外
-    if _looks_like_heading(t2) and not _is_lower_continuation(t2):
+    # 护栏：p2 疑似标题（短且无句末点）——小写续行碎片/句末延续标点除外
+    if (_looks_like_heading(t2) and not _is_lower_continuation(t2)
+            and not _CONT_END.search(t1)):
         return False
     # 公式例外：p2 是孤公式段 → p1 多为公式引导语/前置句，跨公式合并是错的
     if _is_lone_math_para(p2):
@@ -524,13 +559,19 @@ def _rule_merge_ok(p1: str, p2: str, page: int, open_page: int) -> bool:
         return _should_merge(p1, p2)
     if page == open_page:
         t1, t2 = _visible_text(p1), _visible_text(p2)
+        if not t1 or not t2:
+            return False
+        if _FOOTNOTE_END.search(t1) or _is_lone_math_para(p1) or _is_lone_math_para(p2):
+            return False
+        # 同页强信号：引号未闭合 / 段末延续标点（、，: 等）→ OCR 把一句拆成多块
+        if _has_unclosed_quote(t1):
+            return True
+        if _CONT_END.search(t1):
+            return True
         return (len(t1) >= 10
                 and not _SENTENCE_END.search(t1)
                 and _is_lower_continuation(t2)
-                and not _FOOTNOTE_END.search(t1)
-                and not _looks_like_heading(t1)
-                and not _is_lone_math_para(p1)
-                and not _is_lone_math_para(p2))
+                and not _looks_like_heading(t1))
     return False
 
 
