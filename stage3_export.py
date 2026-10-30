@@ -102,6 +102,7 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
             for extra in us[1:]:
                 u["parts"].extend(extra.get("parts", []))
             u["kind"], u["title"] = "chapter", label
+            u["title_display"] = s3._display_title(label)
             out.append(u)
         return out
 
@@ -422,10 +423,10 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
     out = []
     fndefs: list[tuple[str, str]] = []
     orphans: list[str] = []
-    if unit.get("kind") == "divider":
-        out.append(f"\n# {unit['title']}\n")
-    else:
-        out.append(f"\n# {unit['title']}\n")
+    # 标题显示：与 EPUB nav/<title> 共用 _display_title（P3a：标题上标标记不进产物标题）
+    import stage3_epub as _s3
+    title_display = unit.get("title_display") or _s3._display_title(unit.get("title", ""))
+    out.append(f"\n# {title_display}\n")
     events: list = []
     soup = BeautifulSoup(_unit_html(unit), "html.parser")
     for el in soup.find_all(recursive=False):
@@ -439,7 +440,7 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
     def inline(s: str) -> str:
         return _emit_tokens_md(_inline_html_to_text(s))
 
-    title_key = re.sub(r"\s+", "", unit.get("title", ""))
+    title_key = re.sub(r"\s+", "", title_display)
     for ev in events:
         if ev[0] == "h":
             if re.sub(r"\s+", "", ev[2]) == title_key:
@@ -556,18 +557,21 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             orphans.append(ev[1])
     # 标题携带书自身编号（"第二章 导数与微分"），一律星号命令+手动入 TOC，
     # 杜绝自动编号叠加成"第二章 第二章"（页眉/目录双重编号实测）
+    # 标题显示与 EPUB nav 共用 _display_title（P3a：上标标记不进 tex 标题）
+    import stage3_epub as _s3
+    title_display = unit.get("title_display") or _s3._display_title(unit.get("title", ""))
     if unit.get("kind") == "divider":
-        t = _tex_escape(unit['title'])
+        t = _tex_escape(title_display)
         out.append(f"\\part*{{{t}}}\n\\addcontentsline{{toc}}{{part}}{{{t}}}\n")
     else:
-        t = _tex_escape(unit['title'])
+        t = _tex_escape(title_display)
         out.append(f"\\chapter*{{{t}}}\n\\addcontentsline{{toc}}{{chapter}}{{{t}}}\n"
                    f"\\markboth{{{t}}}{{}}\n")
 
     def inline(s: str) -> str:
         return _emit_tokens_tex(_inline_html_to_text(s), fns)
 
-    title_key = re.sub(r"\s+", "", unit.get("title", ""))
+    title_key = re.sub(r"\s+", "", title_display)
     for ev in events:
         if ev[0] == "h":
             if re.sub(r"\s+", "", ev[2]) == title_key:
@@ -684,9 +688,10 @@ def export_markdown(units: list, out_dir: Path, book_name: str, title: str,
         for u in units:
             # chapters/ 内的文件上溯一级取包级 images/（index.md 在包级不用）
             md = render_unit_md(u, dialect, lang, img_prefix="../")
-            fn = f"chapters/{_slug(u['title'], idx)}.md"
+            title_display = u.get("title_display") or u.get("title", "")
+            fn = f"chapters/{_slug(title_display, idx)}.md"
             (bundle / fn).write_text(md, encoding="utf-8")
-            index_lines.append(f"- [{u['title']}]({fn})")
+            index_lines.append(f"- [{title_display}]({fn})")
             idx += 1
         idx_path = bundle / "index.md"
         if (bundle / "images" / "cover.jpg").is_file():

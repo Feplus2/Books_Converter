@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -117,9 +118,55 @@ def _normalize(text: str) -> str:
     return re.sub(r'[\s\u3000]+', '', text).strip()
 
 
+# 裸上标（MinerU 文本里的 ^{26}/^{①} 等，无 $ 定界）：白名单才转，宁可不转。
+# 白名单：1-3 位数字、单字母、圈码（①-⑳/㉑-㉟）、*、†、‡（与 exam prop_checks 同口径）。
+_BARE_SUP = re.compile(r"\^\{(\d{1,3}|[A-Za-z]|[①-⑳㉑-㉟*†‡])\}")
+
+
 def _convert_latex_sup(text: str) -> str:
-    """将 MinerU 的 LaTeX 上标 $^{①}$ 转为 HTML <sup>①</sup>"""
-    return _LATEX_SUP.sub(r'<sup>\1</sup>', text)
+    """将 MinerU 的 LaTeX 上标转为 HTML <sup>。
+
+    1) $^{①}$ 形式（_LATEX_SUP）：原逻辑不变；
+    2) 裸 ^{26}/^{①}/^{a} 白名单形式：按 $…$ 数学区切分，仅在数学区外转换；
+       数学区、非白名单（^{i\pi}/^{2n+1} 等）、转义 $ 与真 $ 混排切分存疑 → 原样保留。
+    失败方向 = 不动作（不认的形式绝不改）。
+    """
+    text = _LATEX_SUP.sub(r'<sup>\1</sup>', text)
+    if "^" not in text:
+        return text
+    if "\\$" in text and text.replace("\\$", "").count("$") > 0:
+        # 转义 $ 与真数学 $ 混排，切分不可靠 → 不做裸上标转换
+        return text
+    parts = _MATH_SPAN.split(text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _BARE_SUP.sub(r'<sup>\1</sup>', parts[i])
+    return "".join(parts)
+
+
+def _display_title(title: str) -> str:
+    """标题显示清洗（纯显示层；不改正文、不改锚点键）。
+
+    $^{①}$ → ①；白名单裸 ^{26} → 26；剥 HTML 标签；其余原样。
+    nav/<title>/ncx 与 md/tex 标题共用此函数，避免"正文已清洗、标题残留"。
+    失败方向 = 原串返回。
+    """
+    if not isinstance(title, str):
+        return title
+    try:
+        text = _LATEX_SUP.sub(r"\1", title)
+        if "^" not in text:
+            cleaned = text
+        elif "\\$" in text and text.replace("\\$", "").count("$") > 0:
+            cleaned = text
+        else:
+            parts = _MATH_SPAN.split(text)
+            for i in range(0, len(parts), 2):
+                parts[i] = _BARE_SUP.sub(r"\1", parts[i])
+            cleaned = "".join(parts)
+        cleaned = re.sub(r"<[^>]+>", "", cleaned).strip()
+        return cleaned or title
+    except Exception:
+        return title
 
 
 def _split_after_footnote(text: str) -> str:
@@ -887,6 +934,31 @@ def _render_chapter_html(
     return result
 
 
+def _render_page_footnote_html(block: dict, chinese_punct: bool = False,
+                               translations: dict = None) -> str:
+    """前后页 page_footnote 块 → 注文 HTML（内容不丢；不造悬空链接）。
+
+    与正文页脚注同一显示口径（编号 + 注文、$^{①}$→<sup>①</sup>），区别只是
+    前后页没有 noteref 锚链接——宁可无链接，不许造悬空链接（修复边界铁律）。
+    """
+    text = (block.get("text") or "").strip()
+    if not text:
+        return ""
+    text = _translation_of(block, translations) or text
+    marker = _fn_marker_of(text)
+    body = text
+    if marker:
+        for pref in (f"$^{{{marker}}}$", marker):
+            if body.startswith(pref):
+                body = body[len(pref):].lstrip(" .、．")
+                break
+    converted = _convert_latex_sup(body)
+    if chinese_punct:
+        converted = _convert_punctuation(converted)
+    prefix = f"<sup>{_escape_attr(marker)}</sup> " if marker else "※ "
+    return f'<p class="footnote">{prefix}{_mathmlify(converted)}</p>'
+
+
 def _render_pages_html(
     page_start: int,
     page_end: int,
@@ -903,11 +975,20 @@ def _render_pages_html(
     是规则合并的误并重灾区，《必须保卫社会》索引与高等数学答案区实测
     命中），前页/分隔页引言为前言散文，正常合并。"""
     html_parts = []
+    footnote_parts = []
     for pn in range(page_start, page_end + 1):
         if pn in noise_pages:
             continue
         for block in pages.get(pn, []):
             btype = block.get("type", "")
+            # 前后页页脚注：以前被当噪音整块丢弃（FIXLOG 069 / P5）；
+            # 现在收集起来在本页范围末尾按注文渲染（内容不丢、不造悬空链接）。
+            if btype == "page_footnote":
+                rendered_fn = _render_page_footnote_html(
+                    block, chinese_punct, translations)
+                if rendered_fn:
+                    footnote_parts.append(rendered_fn)
+                continue
             # 前页/后页中跳过 title 块（直接渲染为段落）
             if btype == "title":
                 text = _translation_of(block, translations) or block.get("text", "")
@@ -921,10 +1002,14 @@ def _render_pages_html(
             if rendered:
                 html_parts.append(rendered)
     if not merge:
-        return "\n".join(html_parts)
-    result, n_merged = _merge_broken_paragraphs("\n".join(html_parts))
-    if n_merged:
-        logger.info(f"  断段合并(前后页): {n_merged} 处")
+        result = "\n".join(html_parts)
+    else:
+        result, n_merged = _merge_broken_paragraphs("\n".join(html_parts))
+        if n_merged:
+            logger.info(f"  断段合并(前后页): {n_merged} 处")
+    if footnote_parts:
+        result += ('\n<aside class="footnotes"><hr/>'
+                   + "".join(footnote_parts) + "</aside>")
     return result
 
 
@@ -1215,6 +1300,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         nonlocal cur
         if cur is None:
             cur = {"kind": "chapter", "title": default_title,
+                   "title_display": _display_title(default_title),
                    "level": spine_level, "parts": [], "subs": [], "fn_list": []}
             units.append(cur)
 
@@ -1250,9 +1336,11 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                     # 相似分隔页（如 '权利变动' 与 '第四编'）→ 合并进当前单元
                     if len(dkey) > len(prev_unit_key) or _PARTITION_HINT.match(display):
                         cur["title"] = display
+                        cur["title_display"] = _display_title(display)
                         prev_unit_key = _normalize(display)
                     continue
-                cur = {"kind": "divider", "title": display, "level": level,
+                cur = {"kind": "divider", "title": display,
+                       "title_display": _display_title(display), "level": level,
                        "parts": [], "subs": [], "fn_list": []}
                 units.append(cur)
                 prev_unit_key = dkey
@@ -1265,9 +1353,11 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                     # 重复/相似章标题（章题页重复、分隔页碎片）→ 不新开章
                     if len(dkey) > len(prev_unit_key) or _PARTITION_HINT.match(display):
                         cur["title"] = display
+                        cur["title_display"] = _display_title(display)
                         prev_unit_key = _normalize(display)
                     continue
-                cur = {"kind": "chapter", "title": display, "level": level,
+                cur = {"kind": "chapter", "title": display,
+                       "title_display": _display_title(display), "level": level,
                        "parts": [], "subs": [], "fn_list": []}
                 units.append(cur)
                 prev_unit_key = dkey
@@ -1384,13 +1474,14 @@ def _emit_popo_body(units: list, book, spine: list, css,
         group_info = {"parent_link": None, "children_links": []}
 
     for unit in units:
+        title_display = unit.get("title_display") or _display_title(unit["title"])
         if unit["kind"] == "divider":
             close_group()
             parts = [
                 f'<h1 class="part-title">{_mathmlify(_convert_latex_sup(unit["title"]))}</h1>'
             ] + unit["parts"]
             divider = epub.EpubHtml(
-                title=unit["title"],
+                title=title_display,
                 file_name=f"part_{chapter_idx:03d}.xhtml",
                 lang=lang,
             )
@@ -1402,7 +1493,7 @@ def _emit_popo_body(units: list, book, spine: list, css,
             spine.append(divider)
             group_info = {
                 "parent_link": epub.Link(
-                    divider.file_name, unit["title"], f"part_{chapter_idx}"
+                    divider.file_name, title_display, f"part_{chapter_idx}"
                 ),
                 "children_links": [],
             }
@@ -1413,7 +1504,7 @@ def _emit_popo_body(units: list, book, spine: list, css,
             ] + unit["parts"]
             file_name = f"chapter_{chapter_idx:03d}.xhtml"
             chapter = epub.EpubHtml(
-                title=unit["title"], file_name=file_name, lang=lang
+                title=title_display, file_name=file_name, lang=lang
             )
             chapter.content = promote_lone_display_math("\n".join(parts))
             if "<math" in chapter.content:
@@ -1428,11 +1519,11 @@ def _emit_popo_body(units: list, book, spine: list, css,
                     for k, (_lv, sub_title, anchor) in enumerate(unit["subs"])
                 )
                 group_info["children_links"].append(
-                    (epub.Section(unit["title"], href=file_name), sub_links)
+                    (epub.Section(title_display, href=file_name), sub_links)
                 )
             else:
                 group_info["children_links"].append(
-                    epub.Link(file_name, unit["title"], f"ch_{chapter_idx}")
+                    epub.Link(file_name, title_display, f"ch_{chapter_idx}")
                 )
             chapter_idx += 1
 
@@ -1506,6 +1597,30 @@ def _extract_cover_image(pdf_path: str, output_dir: str) -> Optional[str]:
     except Exception as e:
         logger.warning(f"  封面提取失败: {e}")
         return None
+
+
+def ensure_cover_asset(output_dir: str, pdf_path: str = "") -> Optional[str]:
+    """确保 <work_dir>/cover.jpg 就位（EPUB 渲染与 md/tex 导出共用）。
+
+    顺序：已有根级 cover.jpg → 旧 md/tex images 里的 cover.jpg → 从 PDF 首页提取。
+    失败方向 = 返回 None（不造封面、不阻塞渲染）。
+    """
+    work = Path(output_dir)
+    root = work / "cover.jpg"
+    if root.is_file():
+        return str(root)
+    for cand in (work / "md" / "images" / "cover.jpg",
+                 work / "tex" / "images" / "cover.jpg"):
+        if cand.is_file():
+            try:
+                shutil.copy2(cand, root)
+                logger.info(f"  封面: 从 {cand.relative_to(work)} 复用")
+                return str(root)
+            except OSError:
+                return None
+    if pdf_path and os.path.isfile(pdf_path):
+        return _extract_cover_image(pdf_path, str(work))
+    return None
 
 
 # ── 主函数 ──────────────────────────────────────────────────────
@@ -1603,13 +1718,10 @@ def generate_epub(
     if publisher and publisher != "null":
         book.add_metadata("DC", "publisher", publisher)
 
-    # 封面（从 PDF 首页截图）
-    cover_image_path = None
-    if pdf_path and os.path.isfile(pdf_path):
-        cover_img_path = _extract_cover_image(pdf_path, output_dir)
-        if cover_img_path and os.path.isfile(cover_img_path):
-            cover_image_path = cover_img_path
-            logger.info(f"  封面已提取: cover.jpg")
+    # 封面（已有 → 旧 md/tex images 复用 → PDF 首页提取；三格式共用同一资产就位逻辑）
+    cover_image_path = ensure_cover_asset(output_dir, pdf_path)
+    if cover_image_path and os.path.isfile(cover_image_path):
+        logger.info(f"  封面已就位: cover.jpg")
 
     # CSS
     css = epub.EpubItem(
