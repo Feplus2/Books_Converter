@@ -1,6 +1,14 @@
-# HANDOFF — 入口（更新于 2026-10-31 凌晨）
+# HANDOFF — 入口（更新于 2026-10-31 第 6 场收尾）
 
-**当前状态（2026-10-31 凌晨）**：
+**第 6 场已收尾并 commit（主提交 `36bc8db`，工作树 clean；交接/交付文档随其后一小提交入库，见 git log -2）**：
+- 规则层 R1–R5 + P2-B/P1-B' 收口并**冻结**（方向 §13；FIXLOG 077）；verifier 独立复核 **ACCEPT 50/50 required PASS**（_regress/agent-runs/bca-live-006/verify/ROUND6_RULES_VERDICT.md）。
+- **BCA 产品态验证（伊豆の踊子）执行完成，待开发者验收**：验收包 `output/BCA验收-第六场-规则层与BCA验证-2026-10-31/` —— **先看 PDF**：`伊豆の踊子-修复后.pdf`（TeX 两遍 xelatex，237 页）；EPUB/md 对照；`00-验收说明.md` + FINDINGS/RUNLOG + ROUND6 verdict。
+- **新验收约定**：交付包必须含 TeX→PDF（工具台 §15.1）；PDF 字体告警如实写说明（本轮「○」「页」缺字形，非内容丢失，留产品化收口）。
+- **看图放大**：用 render_page(bbox+dpi+binarize) 局部放大，**不新增工具**（工具台 §15.2）。
+- **待办/backlog**：code_block 能力已实现、数据侧批量使用待开发者定；产品化沙盒边界（方向 §14.1，"把铁笼焊死"）；模型/协议/端点图片回传与 CherryStudio 参考（§14.3）；下一轮候选：脚注映射 / exam 可读性 prop / 压轴《圣殿》/ 产品化沙盒。
+- **下一轮入口**：`docs/BCA-交接-2026-10-30.md` §12.6 + 本文；证据 `_regress/agent-runs/bca-live-006/{verify,evidence}`、`_regress/agent-runs/bca-prod-001/{FINDINGS,RUNLOG,evidence}`。
+
+**基础状态（第 5 场）**：
 - 第五场「工具治理 + 风格通道 + defend 章首提要框」已交付；**独立复核 ACCEPT（96/96 required 断言 PASS、0 FAIL）**，结论 `_regress/agent-runs/bca-live-005/verify/ROUND5_VERDICT.md`：
   **工具面 32→22（质量优先）**——合并 6 组同族工具、按质量门拆回 2 组语义混杂合并、新增 `render_page` 读页图；bca **323 tests 全绿**；
   **风格通道全链路**——popo `style/style_group` + 三格式 epigraph 渲染（EPUB div/CSS、TeX 居中方框、md 引用块）+ 未知风格逐字节回退；
