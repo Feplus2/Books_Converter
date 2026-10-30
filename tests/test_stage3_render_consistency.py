@@ -110,7 +110,8 @@ class ExportTitleDisplayTest(unittest.TestCase):
                 "parts": ["<p>正文</p>"], "subs": [], "fn_list": []}
         md = ex.render_unit_md(unit)
         first = md.strip().splitlines()[0]
-        self.assertEqual(first, "# Ⅱ 章题 ①")
+        # A2：单元标题默认 H2（书题唯一 H1）
+        self.assertEqual(first, "## Ⅱ 章题 ①")
         self.assertNotIn("$^{", md)
 
     def test_tex_title_uses_display(self):

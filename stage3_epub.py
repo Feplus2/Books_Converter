@@ -1093,6 +1093,83 @@ def _prefer_popo_page_types(pages: dict, popo_blocks: list, structure: dict) -> 
     return n
 
 
+def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict) -> int:
+    """前页/后页渲染文本优先采用 popo 已修正内容（A2/H6 缺口修复）。
+
+    背景：前/后页渲染走 Stage1 content_list（原始 OCR），body 走 popo。BCA 在
+    popo 层修复的 OCR 错字/缺字/页码（如年譜 p307-310 掉首「一」、版权页 ○→〇）
+    因此不会进入 EPUB 前/后页。这里按"同页 + 归一化 bbox 完全相同"把 popo 文本
+    同步到 content_list 渲染块上：popo bbox 与 Stage1 bbox 同源（0..1 vs 0..1000），
+    精确匹配才动作；不新增/删除块、不改类型与图片/表格，失败方向=不动作。
+
+    只在 structure 的 front/back matter 页范围生效（body 已走 popo 路径）。
+    """
+    ranges = []
+    for key in ("front_matter", "back_matter"):
+        for it in structure.get(key) or []:
+            if not isinstance(it, dict):
+                continue
+            try:
+                ps = int(it.get("page_start"))
+                pe = int(it.get("page_end"))
+            except (TypeError, ValueError):
+                continue
+            if pe >= ps:
+                ranges.append((ps, pe))
+    if not ranges or not popo_blocks:
+        return 0
+
+    def _in_ranges(pg: int) -> bool:
+        return any(ps <= pg <= pe for ps, pe in ranges)
+
+    def _bbox_key(value):
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            return None
+        try:
+            nums = [float(v) for v in value]
+        except (TypeError, ValueError):
+            return None
+        scale = 1000.0 if all(abs(v) <= 1.001 for v in nums) else 1.0
+        return tuple(round(v * scale) for v in nums)
+
+    # 候选：同页 + 非空文本 + 有效 bbox；同 key 多个 popo 块视为有歧义（跳过）
+    by_key: dict = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in ("text", "title", "page_footnote"):
+            continue
+        page = block.get("page")
+        if not isinstance(page, int) or isinstance(page, bool) or not _in_ranges(page):
+            continue
+        content = block.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        key = _bbox_key(block.get("bbox"))
+        if key is None:
+            continue
+        by_key.setdefault((page, key), []).append(content.strip())
+
+    changed = 0
+    for (page, key), contents in by_key.items():
+        if len(contents) != 1:
+            continue  # 同 bbox 多块：不猜
+        content = contents[0]
+        for block in pages.get(page, []):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in ("text", "paragraph"):
+                continue
+            if _bbox_key(block.get("bbox")) != key:
+                continue
+            if (block.get("text") or "").strip() != content:
+                block["text"] = content
+                changed += 1
+    if changed:
+        logger.info(f"  前后页文本同步(popo): {changed} 块采用已修正内容")
+    return changed
+
+
 def _render_pages_html(
     page_start: int,
     page_end: int,
@@ -1968,6 +2045,7 @@ def generate_epub(
             logger.error("  Popo 引擎但找不到标注 blocks 文件，正文将为空")
     if popo_blocks:
         # R5：前后页渲染优先 popo 类型（Stage2 R3 已把章末注标为 page_footnote）
+        _prefer_popo_page_content(pages, popo_blocks, structure)
         _prefer_popo_page_types(pages, popo_blocks, structure)
 
     # 确定 spine 层级和分组（旧引擎；Popo 引擎 body 为空，以下分组自然跳过）
@@ -2178,25 +2256,6 @@ def generate_epub(
             epub.Link(chapter.file_name, bm_label, f"bm_{i}")
         )
 
-    # ── 构建嵌套 TOC ──
-    toc_entries = list(front_toc)
-    for group_info in body_spine_info:
-        parent_link = group_info["parent_link"]
-        children = group_info["children_links"]
-        if parent_link and children:
-            # 有父级（编）→ 嵌套：Section(编标题, (章链接...))，编本身可点击
-            toc_entries.append((
-                epub.Section(parent_link.title, href=parent_link.href),
-                tuple(children),
-            ))
-        elif parent_link:
-            # 有父级但无子章 → 单独添加
-            toc_entries.append(parent_link)
-        else:
-            # 无父级 → 扁平添加所有章
-            toc_entries.extend(children)
-    toc_entries.extend(back_toc)
-
     # ── 封面页 ──
     if cover_image_path:
         with open(cover_image_path, "rb") as f:
@@ -2218,8 +2277,27 @@ def generate_epub(
         book.add_item(cover_html)
         # 插入到 spine 最前面（在 "nav" 之后）
         spine.insert(1, cover_html)
-        # 封面加入 TOC 最前面
+        # 封面加入 TOC 最前面（必须在下方 toc_entries 快照之前执行）
         front_toc.insert(0, epub.Link("cover.xhtml", "封面", "cover"))
+
+    # ── 构建嵌套 TOC ──
+    toc_entries = list(front_toc)
+    for group_info in body_spine_info:
+        parent_link = group_info["parent_link"]
+        children = group_info["children_links"]
+        if parent_link and children:
+            # 有父级（编）→ 嵌套：Section(编标题, (章链接...))，编本身可点击
+            toc_entries.append((
+                epub.Section(parent_link.title, href=parent_link.href),
+                tuple(children),
+            ))
+        elif parent_link:
+            # 有父级但无子章 → 单独添加
+            toc_entries.append(parent_link)
+        else:
+            # 无父级 → 扁平添加所有章
+            toc_entries.extend(children)
+    toc_entries.extend(back_toc)
 
     # ── 组装 ──
     book.toc = tuple(toc_entries)

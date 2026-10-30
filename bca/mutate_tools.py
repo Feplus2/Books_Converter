@@ -1,4 +1,5 @@
-"""mutate_tools.py — 受控改块：popo_update（update/unescape 两用）/ popo_remove / popo_insert。
+"""mutate_tools.py — 受控改块：popo_update（update/unescape 两用）/ popo_remove /
+popo_insert / popo_insert_text。
 
 纪律：
 - dry_run 默认 true，只返回将要发生的改动；
@@ -14,6 +15,10 @@
   再快照、再移除；所有 id 必须存在，全量校验后 all-or-nothing；
 - popo_insert 把 Stage1 里完好、被 Stage2 丢掉的块原样插回（content 只从
   Stage1 取，set 可覆盖 type/level 等字段）；全量校验后一次应用；
+- popo_insert_text 插入 Stage1 里根本不存在的"合成块"（典型：页图上有、OCR
+  丢掉的「一」「三」区切标题）；content 由 BCA 依页图证据给出，新块 id =
+  现有最大 id+1、source_label=bca_insert_text；同页同 type 同内容走 skipped
+  去重护栏；全量校验后一次应用；
 - 失败方向 = 不动作。
 """
 
@@ -22,6 +27,7 @@ from __future__ import annotations
 import copy
 
 from .context import BcaError, write_json_atomic
+from .pdf_tools import squash_fold
 from .registry import tool
 from .safety_tools import create_snapshot
 
@@ -740,3 +746,340 @@ def popo_insert(ctx, params):
     return {"dry_run": False, "inserted": inserted,
             "backup": snapshot["snapshot"], "written": True,
             "backup_dir": snapshot["dir"]}
+
+
+# ── popo_insert_text ──────────────────────────────────────────
+#
+# 与 popo_insert 的分工（去重说明）：
+# - popo_insert 只把 Stage1 里"完好但被 Stage2 丢掉"的块原样插回（content 来自
+#   Stage1，带 stage1_idx，可回查原始 OCR）；
+# - popo_insert_text 插入的是 Stage1 里根本不存在的"合成块"（典型：页图上有、
+#   OCR 丢掉的「一」「三」区切标题），content 由 BCA 依据页图/正文证据给出。
+#   输入源与失败方向不同，保持独立，不合并。
+#
+# 失败方向 = 不动作：
+# - 参数非法 / 页码越界或该页无块 / 锚点不存在或不同页 / 块表数据异常
+#   -> BcaError，一条都不插（all-or-nothing）；
+# - 同页已有同 type 且归一后同内容的块 -> 该条进 skipped（duplicate_on_page），
+#   不报错也不重复插（去重护栏）；
+# - dry_run 默认 true；真写前自动快照；写后 ctx.invalidate()。
+#
+# 不自动重渲染：EPUB/md/tex 是否刷新由调用方决定（render_outputs），本工具只改
+# popo_blocks.json。
+
+#: 单次最多插入条数（超过 -> BcaError，防一次误插过多）
+_INSERT_TEXT_MAX_ITEMS = 50
+#: 合成块 source_label：与 Stage1 原样插回（source_label 来自 Stage1）区分
+_INSERT_TEXT_SOURCE_LABEL = "bca_insert_text"
+#: 合成块 bbox：null = 没有页内几何证据。
+# 渲染/巡检层对 bbox 非数组一律"保持块序、不判页顶"
+# （stage3_epub._epigraph_ordered_lines、bca/scan_tools._bbox_y0 都有 isinstance 守卫），
+# 所以 null 安全；不用 [0,0,1,1] 这类假几何骗过页顶判定。
+_INSERT_TEXT_BBOX = None
+_INSERT_TEXT_FIELDS = ("page", "content", "type", "level",
+                       "before_id", "after_id", "position")
+_INSERT_TEXT_TYPES = ("title", "text")
+_INSERT_TEXT_POSITIONS = ("start", "end")
+
+
+def _insert_text_index_blocks(blocks):
+    """校验块表可用于插入：每块是对象、id 整数唯一、page 整数；返回 (by_id, max_page)。
+
+    "全书页范围"口径 = popo 块表里出现过的最大页码（合成块必须落在有块可参照的页；
+    没有块的页无法定位插入，也会被拒绝）。
+    """
+    by_id = _index_blocks(blocks)  # 重复 id / 非整数 id -> BcaError
+    anomalous = []
+    pages = []
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict) or not _is_int(block.get("id")):
+            anomalous.append("blocks[{}] 缺整数 id".format(index))
+            continue
+        if not _is_int(block.get("page")):
+            anomalous.append("blocks[id={}] 的 page 不是整数".format(block["id"]))
+            continue
+        pages.append(block["page"])
+    if anomalous:
+        raise BcaError("popo_blocks 数据异常，拒绝插入（未做任何改动）: "
+                       + "；".join(anomalous))
+    if not pages:
+        raise BcaError("popo_blocks 为空，无法确定全书页范围（未做任何改动）")
+    return by_id, max(pages)
+
+
+def _insert_text_content_key(block_type, content):
+    """去重口径：同 type + 归一（压白/ASCII 折叠）后同内容。"""
+    return block_type, squash_fold(content)
+
+
+def _insert_text_validate_items(blocks, by_id, max_page, items):
+    """全量校验 items（all-or-nothing）；返回 (normalized, errors)。"""
+    errors = []
+    normalized = []
+    id_to_index = {}
+    page_indices = {}
+    for index, block in enumerate(blocks):
+        id_to_index[block["id"]] = index
+        page_indices.setdefault(block["page"], []).append(index)
+
+    for item_index, item in enumerate(items):
+        prefix = "items[{}]".format(item_index)
+        if not isinstance(item, dict):
+            errors.append("{} 必须是对象".format(prefix))
+            continue
+        unknown = [key for key in item if key not in _INSERT_TEXT_FIELDS]
+        if unknown:
+            errors.append("{} 含未知字段 {}；只允许 {}".format(
+                prefix, ", ".join(unknown), "/".join(_INSERT_TEXT_FIELDS)))
+            continue
+        page = item.get("page")
+        if not _is_int(page):
+            errors.append("{}.page 必须是整数".format(prefix))
+            continue
+        if page < 1 or page > max_page:
+            errors.append("{}.page 超出全书页范围: {}（合法范围 1..{}）".format(
+                prefix, page, max_page))
+            continue
+        content = item.get("content")
+        if not isinstance(content, str) or not content.strip():
+            errors.append("{}.content 必须是非空字符串".format(prefix))
+            continue
+        block_type = item.get("type", "title")
+        if block_type not in _INSERT_TEXT_TYPES:
+            errors.append("{}.type 只允许 title/text，收到 {!r}".format(
+                prefix, block_type))
+            continue
+        if "level" in item:
+            level = item["level"]
+            if not _is_int(level):
+                errors.append("{}.level 必须是整数".format(prefix))
+                continue
+            if block_type == "title" and not 1 <= level <= 6:
+                errors.append("{}.level 对 title 必须在 1..6，收到 {}".format(
+                    prefix, level))
+                continue
+            if block_type == "text" and level != -1:
+                errors.append("{}.level 对 text 只能是 -1（正文块），收到 {}".format(
+                    prefix, level))
+                continue
+        else:
+            level = 1 if block_type == "title" else -1
+
+        has_before = "before_id" in item
+        has_after = "after_id" in item
+        if has_before and has_after:
+            errors.append("{} 同时给了 before_id 和 after_id，语义冲突".format(prefix))
+            continue
+        if (has_before or has_after) and "position" in item:
+            errors.append("{} 给了 before_id/after_id 时不能再给 position".format(prefix))
+            continue
+        if has_before or has_after:
+            key = "before_id" if has_before else "after_id"
+            target_id = item[key]
+            if not _is_int(target_id):
+                errors.append("{}.{} 必须是整数块 id".format(prefix, key))
+                continue
+            if target_id not in by_id:
+                errors.append("{}.{} 指向的块不存在: {}".format(prefix, key, target_id))
+                continue
+            target_page = by_id[target_id].get("page")
+            if target_page != page:
+                errors.append("{}.{} 的块在第 {} 页，与 item.page={} 不同页".format(
+                    prefix, key, target_page, page))
+                continue
+            kind = key
+            anchor = {"direction": "before" if has_before else "after",
+                      "index": id_to_index[target_id], "kind": kind,
+                      "anchor_id": target_id}
+        else:
+            position = item.get("position", "end")
+            if position not in _INSERT_TEXT_POSITIONS:
+                errors.append("{}.position 只允许 start/end，收到 {!r}".format(
+                    prefix, position))
+                continue
+            indices = page_indices.get(page) or []
+            if not indices:
+                errors.append("{}.page={} 这一页没有任何块，无法按 position={} 定位插入"
+                              .format(prefix, page, position))
+                continue
+            if position == "start":
+                anchor = {"direction": "before", "index": indices[0],
+                          "kind": "start", "anchor_id": None}
+            else:
+                anchor = {"direction": "after", "index": indices[-1],
+                          "kind": "end", "anchor_id": None}
+        normalized.append({
+            "item_index": item_index,
+            "page": page,
+            "content": content,
+            "type": block_type,
+            "level": level,
+            "anchor": anchor,
+        })
+    return normalized, errors
+
+
+def _insert_text_skip_duplicates(blocks, normalized):
+    """去重护栏：同页已有同 type 且归一后同内容的块 -> skipped（不报错、不重复插）。
+
+    同一次 items 里重复的条目同样只保留第一条。
+    """
+    existing = set()
+    for block in blocks:
+        block_type = block.get("type")
+        if block_type not in _INSERT_TEXT_TYPES or not _is_int(block.get("page")):
+            continue
+        existing.add((block["page"],
+                      _insert_text_content_key(block_type, block.get("content"))))
+    accepted = []
+    skipped = []
+    for spec in normalized:
+        key = (spec["page"],
+               _insert_text_content_key(spec["type"], spec["content"]))
+        if key in existing:
+            skipped.append({
+                "item_index": spec["item_index"],
+                "page": spec["page"],
+                "type": spec["type"],
+                "content": _truncate(spec["content"]),
+                "reason": "duplicate_on_page",
+            })
+            continue
+        existing.add(key)
+        accepted.append(spec)
+    return accepted, skipped
+
+
+def _insert_text_apply(blocks, accepted, next_id, book):
+    """把 accepted 插入块表副本；新块 id 从 next_id 起递增（绝不复用）。"""
+    before_slots = {}
+    after_slots = {}
+    inserted = []
+    for spec in accepted:
+        anchor = spec["anchor"]
+        new_block = {
+            "type": spec["type"],
+            "content": spec["content"],
+            "bbox": _INSERT_TEXT_BBOX,
+            "source_label": _INSERT_TEXT_SOURCE_LABEL,
+            "source_id": "{}:{}:p{}:i{}".format(
+                book, _INSERT_TEXT_SOURCE_LABEL, spec["page"], spec["item_index"]),
+            "page": spec["page"],
+            "id": next_id,
+            "contd": -1,
+            "level": spec["level"],
+            "image": -1,
+        }
+        if spec["type"] == "title":
+            new_block["title_level"] = spec["level"]
+        slots = before_slots if anchor["direction"] == "before" else after_slots
+        slots.setdefault(anchor["index"], []).append(new_block)
+        inserted.append({
+            "new_id": next_id,
+            "page": spec["page"],
+            "type": spec["type"],
+            "level": spec["level"],
+            "content": _truncate(spec["content"]),
+            "anchor": {"kind": anchor["kind"], "anchor_id": anchor["anchor_id"]},
+        })
+        next_id += 1
+
+    work = []
+    for index, block in enumerate(blocks):
+        work.extend(before_slots.get(index, ()))
+        work.append(block)
+        work.extend(after_slots.get(index, ()))
+    return work, inserted
+
+
+@tool(
+    name="popo_insert_text",
+    summary="插入 Stage1 里不存在的合成块（如 OCR 丢掉的「一」「三」区切标题），"
+            "带同页去重护栏与锚点/页码校验（只改 popo_blocks；不自动重渲染，"
+            "需调用方 render_outputs 刷新交付格式）",
+    params={
+        "items": {"type": "list[{page, content, type?, level?, before_id?, after_id?, position?}]",
+                  "required": True,
+                  "desc": "要插入的合成块（1..50 条）：page=1-based 页码（必填）；"
+                          "content=块文本（必填非空）；type=title|text（默认 title）；"
+                          "level=title 层级 1..6（默认 1；text 只能 -1）；"
+                          "before_id/after_id=同页锚点块 id（二选一，与 position 互斥）；"
+                          "position=start|end（默认 end；无锚点时按该页首/尾插入）"},
+        "evidence": {"type": "str", "required": True,
+                     "desc": "证据定位（页图/正文哪一处证明该块应存在，写审计）"},
+        "reason": {"type": "str", "required": False, "desc": "为什么插入（写审计日志）"},
+        "dry_run": {"type": "bool", "required": False,
+                    "desc": "true 只预览不写盘（默认 true）"},
+    },
+    returns={
+        "dry_run": "bool",
+        "written": "bool 是否真写盘（全部被去重跳过时不写）",
+        "inserted": "list[{new_id, page, type, level, content, anchor:{kind, anchor_id}}]",
+        "skipped": "list[{item_index, page, type, content, reason}]"
+                   "（reason=duplicate_on_page：同页同 type 归一后同内容，已存在）",
+        "backup": "str|null 快照名（真写时）",
+        "backup_dir": "str 快照目录（真写时）",
+        "note": "str（全部被去重跳过时的说明）",
+    },
+    tags=("popo", "text", "write"),
+)
+def popo_insert_text(ctx, params):
+    items = params.get("items")
+    if not isinstance(items, list) or not items:
+        raise BcaError("items 必须是非空数组")
+    if len(items) > _INSERT_TEXT_MAX_ITEMS:
+        raise BcaError(
+            "items 单次最多 {} 条，收到 {} 条（拒绝执行，未做任何改动）".format(
+                _INSERT_TEXT_MAX_ITEMS, len(items)))
+    evidence = _require_str(params, "evidence")
+    reason = params.get("reason")
+    if reason is not None:
+        if not isinstance(reason, str):
+            raise BcaError("reason 必须是字符串")
+        reason = reason.strip()
+    dry_run = _get_bool(params, "dry_run", True)
+
+    blocks = ctx.popo_blocks
+    by_id, max_page = _insert_text_index_blocks(blocks)
+    normalized, errors = _insert_text_validate_items(
+        blocks, by_id, max_page, items)
+    if errors:
+        raise BcaError("popo_insert_text 校验失败（未做任何改动）: "
+                       + "；".join(errors))
+
+    accepted, skipped = _insert_text_skip_duplicates(blocks, normalized)
+    existing_ids = [block["id"] for block in blocks]
+    next_id = (max(existing_ids) if existing_ids else 0) + 1
+    work, inserted = _insert_text_apply(blocks, accepted, next_id, ctx.book)
+
+    payload = {
+        "dry_run": dry_run,
+        "written": False,
+        "inserted": inserted,
+        "skipped": skipped,
+        "backup": None,
+    }
+    if dry_run:
+        return payload
+    if not inserted:
+        payload["note"] = "全部条目都被去重护栏跳过（duplicate_on_page），未写盘、未拍快照"
+        return payload
+
+    snapshot = create_snapshot(
+        ctx, label="popo_insert_text", files=[_POPO_NAME])
+    write_json_atomic(ctx.popo_blocks_path, work)
+    ctx.invalidate()
+    ctx.record_action(
+        "popo_insert_text",
+        {"reason": reason, "evidence": evidence,
+         "new_ids": [item["new_id"] for item in inserted],
+         "skipped": skipped},
+        "插入合成块 {} 个（{}）".format(
+            len(inserted), reason or "未给 reason"),
+        extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
+    payload.update({
+        "written": True,
+        "backup": snapshot["snapshot"],
+        "backup_dir": snapshot["dir"],
+    })
+    return payload

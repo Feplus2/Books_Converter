@@ -62,7 +62,9 @@ def _make_book(root, name="book"):
     return work
 
 
-#: 第 5 场治理后的模型面工具（22 个；预算≈20 是参考线，质量优先于数字）
+#: 第 5 场治理后 22 个 + 阶段 A1 新增 4 个 = 26（预算≈20 是参考线，质量优先于数字）
+#: A1 新增：pdf_read（VLM OCR 兜底）/ structure_rebuild（整树重建）/
+#:           popo_insert_text（插 Stage1 不存在的合成块）/ structure_popo_nav_audit（四方一致性审计）
 EXPECTED_TOOL_NAMES = (
     "backup",
     "check_format_consistency",
@@ -71,9 +73,11 @@ EXPECTED_TOOL_NAMES = (
     "epub_inspect",
     "extract_facts",
     "page_dossier",
+    "pdf_read",
     "pdf_text",
     "popo_diff_stage1",
     "popo_insert",
+    "popo_insert_text",
     "popo_list",
     "popo_remove",
     "popo_update",
@@ -84,6 +88,8 @@ EXPECTED_TOOL_NAMES = (
     "snapshot",
     "stage1",
     "structure_get",
+    "structure_popo_nav_audit",
+    "structure_rebuild",
     "structure_set",
     "verify",
 )
@@ -190,7 +196,7 @@ class ToolSurfaceContractTest(unittest.TestCase):
     def test_tool_surface_matches_budgeted_list(self):
         names = sorted(spec.name for spec in list_tools())
         self.assertEqual(tuple(names), EXPECTED_TOOL_NAMES)
-        self.assertEqual(len(TOOLS), 22)
+        self.assertEqual(len(TOOLS), 26)
         self.assertEqual([spec.name for spec in list_tools()],
                          list(EXPECTED_TOOL_NAMES))
 
@@ -245,6 +251,7 @@ class ToolSurfaceContractTest(unittest.TestCase):
         self.assertEqual(write_tools, {
             "backup", "snapshot", "popo_update", "popo_insert", "popo_remove",
             "structure_set", "render_outputs",
+            "structure_rebuild", "popo_insert_text",
         })
         for spec in list_tools():
             if "read" in spec.tags and "write" in spec.tags:
@@ -264,6 +271,10 @@ class ToolSurfaceContractTest(unittest.TestCase):
             ("compare_epub_text", {"bogus": 1}),
             ("render_page", {"pages": [1], "bogus": 1}),
             ("render_outputs", {"formats": ["epub"], "bogus": 1}),
+            ("pdf_read", {"pages": [1], "bogus": 1}),
+            ("structure_rebuild", {"bogus": 1}),
+            ("popo_insert_text", {"items": [], "evidence": "x", "bogus": 1}),
+            ("structure_popo_nav_audit", {"bogus": 1}),
         )
         for name, params in cases:
             with self.subTest(tool=name):
@@ -296,7 +307,8 @@ class ToolSurfaceContractTest(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertIn("不接受参数", result["error"])
 
-    def test_render_page_is_the_only_new_tool(self):
+    def test_a1_new_tool_surface(self):
+        """A1 新增 4 工具契约：写工具 dry_run 默认安全、只读工具无 write 标签。"""
         spec = get_tool("render_page")
         self.assertEqual(tuple(spec.tags), ("render", "image", "read"))
         self.assertNotIn("write", spec.tags)  # 只写预览图，不是产物写工具
@@ -305,6 +317,27 @@ class ToolSurfaceContractTest(unittest.TestCase):
             self.assertIn(param, spec.params)
         self.assertEqual(set(spec.params["mode"]["enum"]),
                          {"page", "stitch", "contact"})
+
+        pdf_read = get_tool("pdf_read")
+        self.assertEqual(tuple(pdf_read.tags), ("pdf", "read"))
+        self.assertNotIn("write", pdf_read.tags)
+        self.assertTrue(pdf_read.params["pages"]["required"])
+        self.assertEqual(pdf_read.params["pages"]["type"], "list[int]")
+        self.assertIs(pdf_read.params["vlm"]["default"], False)
+
+        audit = get_tool("structure_popo_nav_audit")
+        self.assertIn("read", audit.tags)
+        self.assertNotIn("write", audit.tags)
+        self.assertIn("sources", audit.params)
+
+        rebuild = get_tool("structure_rebuild")
+        self.assertIn("write", rebuild.tags)
+        self.assertIn("dry_run", rebuild.params)
+
+        insert_text = get_tool("popo_insert_text")
+        self.assertIn("write", insert_text.tags)
+        self.assertIn("dry_run", insert_text.params)
+        self.assertTrue(insert_text.params["items"]["required"])
 
 
 # ── registry 行为（测试专用假工具，用后即从注册表移除，不影响工具面门禁）──
@@ -400,7 +433,7 @@ class CliTest(unittest.TestCase):
         code, payload = _cli_json(["list"])
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["count"], 22)
+        self.assertEqual(payload["count"], 26)
         names = [item["name"] for item in payload["tools"]]
         self.assertEqual(tuple(sorted(names)), EXPECTED_TOOL_NAMES)
         for name in LEGACY_TOOL_NAMES:
@@ -438,7 +471,7 @@ class CliTest(unittest.TestCase):
             sys.stdout = old_stdout
         self.assertEqual(code, 0)
         payload = json.loads(raw.getvalue().decode("utf-8"))
-        self.assertEqual(payload["count"], 22)
+        self.assertEqual(payload["count"], 26)
         text = json.dumps(payload, ensure_ascii=False)
         # 证明本用例真的覆盖旧 bug：输出里含 GBK 不能编码的字符（⑳）
         with self.assertRaises(UnicodeEncodeError):

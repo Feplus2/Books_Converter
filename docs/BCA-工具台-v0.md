@@ -576,4 +576,108 @@ ad-hoc 脚本 →（第二次实际使用）→ Python 函数/内部 API →（�
 - 巡检是"发现"，修复仍由 BCA 决策（提升/合并/重 OCR/标图），不自动动作。
 - 成本：先 pdf_text/巡检定位，再对候选页读图；单页图调用计入预算。
 
+## 18. 阶段 A2（2026-10-31）：伊豆の踊子产品修复 + 渲染层窄修
+
+> 依据：AUDIT 六高严重度（H1-H6）+ M/L；隔离 run _regress/agent-runs/bca-prod-002（v2 基线保留）。
+> 交付报告：docs/BCA-阶段A2-交付-2026-10-31.md；验收包：output/BCA验收-阶段A2-izuno-v3-2026-10-31/。
+
+### 18.1 数据侧（BCA 工具，自动 backup/审计）
+- H5/H6/M2/M3：popo_update 29 edits（年譜 19 掉首「一」/2 拉丁 O/1 年号/6 引号 + 12 处额外 OCR；
+  ○→〇、化粧/糸/一五/ジュニア）；jp_proofread 67→38（high 0）。
+- H2：popo_update 16 edits + remove 1525（归档）+ insert 浮雲；toc_entries 5→15（印刷目次扫描页口径）；
+  quote_pair 176→162；nav 下 10 内部章。
+- H1/M1：popo_update 4 提升 + popo_insert_text 6 块（注/说明行/たまゆら/サナトリウム/一/三）；nav 注章+5 子条。
+- structure：labels 写真/奥付（并消「页」缺字）+ structure_rebuild；p7 书名页 title 降 text（消 qc 空章）。
+
+### 18.2 渲染层窄修（FIXLOG 081-084，带测试+真书回归）
+1. md 标题层级映射（书题唯一 H1、单元 H2、小节相对下移；分章章题 H1）。
+2. 封面页块前移使封面进 EPUB nav 第 0 条（无封面源=不动作）。
+3. TeX \xeCJKDeclareCharClass{CJK}{"25CB}（○ 归 CJK；R2 通用 fallback 未做，挂账待批准）。
+4. 前后页渲染文本与 popo 同步（同页+归一化 bbox 精确匹配才覆盖；使 H6/H5 的 popo 修正进入 EPUB）。
+
+### 18.3 验收结果（v3 vs v2）
+audit 19（high 8）→ **0**；latex_glyph 15→**0**；cover_guard 1→**0**；jp_proofread 67→**38**（high 0）；
+heading_coverage 3→**1**（p217 课程表检查项误报）；check_format 0/0/0 consistent；EPUB nav 16→**35**
+valid/broken 0；md 1×H1/12×H2/22×H3；TeX Missing 15→**0**；PDF 231→**233 页**（+2 新增标题预期），
+NUL/FFFD 0；qc 🟡（missing_real 1=高原拆字块合并归档，字符守恒已证；无红）。内容守恒：md 多重集
+增量==popo+标签增量（unexplained={}）；compare real_loss 9 条逐条归因，无丢失。
+
+### 18.4 挂账
+O1 p2 整页肖像图三格式全丢（Stage1 未出 image 块，跨范围新发现）；heading_coverage p217 FP；
+jp close-only 38 low；C-R2 通用 CJK fallback 待开发者批准；audit nav 降噪口径修正已随 A2 提交。
+
+
+## 17. 阶段 A1（2026-10-31）：补感官工具 8 项 + 巡检/格式口径修复
+
+> 依据：docs/BCA-路线图-2026-10-31.md §2 阶段 A1（开发者 2026-10-31 拍板：8 项全批）、
+> docs/BCA-研发闭环.md（工具/检查项准入）、独立巡检 AUDIT-独立巡检-2026-10-31.md（H1–H6）。
+> 工具面 22→26；readability_scan 8→12 checks；bca 测试 323→468（新增 145）；
+> 独立 verifier **ACCEPT**（初判 ACCEPT-WITH-FIXES → must-fix 文档+R1/R2 闭环后升级；84/84 探测 PASS，
+> verdict + delta 见 _regress/agent-runs/bca-a1-001/verify/）。
+> 证据：_regress/agent-runs/bca-a1-001/（realdata_summary.json + 各工具真实数据 JSON）；
+> 交付报告：docs/BCA-阶段A1-交付-2026-10-31.md。
+
+### 17.1 新增 4 工具（每个都有契约测试 + 正反例 + 失败方向）
+
+| 工具 | 准入依据（≥2 次/覆盖不了） | 契约要点 | 真实数据验证（izuno 只读） |
+|---|---|---|---|
+| pdf_read | 扫描书无文字层：巡检 H6 p307-310 年譜需"页级重读后 diff"；pdf_text 只读文字层、stage1 是管线缓存 | pages/vlm/dpi/max_chars_per_page/min_text_chars → 页级 source=text_layer/vlm/none；VLM 失败只标 error 不编文字 | p307-310 四页均 no_text_layer（证实必须 VLM 重读）；测试 18 例；VLM 用 monkeypatch 替身，不真调网络 |
+| structure_rebuild | H3 tree 旧化（tree 02:49 vs popo 03:31）；structure_set 只能改单点 | dry_run/use_toc → changes/preview/source_counts/backup；复用管线 popo.build_tree 逐键同 schema；只替换 tree；幂等；无 title/无层级/数据异常 → BcaError 不动作 | dry_run：旧树 changes added 12/removed 15/moved 48/retitled 1；source_counts titles 15/valid 15/matched 6；izuno 产物 sha256 未变 |
+| popo_insert_text | M1「一」「三」缺失、H1 語注五个作品注文标题（Stage1 无块，popo_insert 插不了） | items(1..50)/evidence 必填/dry_run → inserted/skipped/backup；id=max+1 不复用、bbox=null、source_label 可追溯；同页同 type 同内容 skip；all-or-nothing | dry_run：p14「二」(id55) 前插「一」(title L2) 预览 new_id=3340；未写盘 |
+| structure_popo_nav_audit | H3 四方不一致（tree/popo/toc/nav）无工具可检 | sources/epub_path/max_findings → findings 10 kind（幻影节点/标题缺失/页码层级矛盾/nav 重复倒序）+ counts/truncated；纯只读不写审计；集成期降噪：合成占位节点（Page N - 块类型）聚合一条 low、nav_missing 以 popo 为主参照（不并集） | 19 条（high 8/medium 11）：油+二~七+扉页长标题未回写 tree、Default Title + 7 个页眉幻影节点、水国語成章、伊豆 tree p294 vs toc p8、nav 倒序 3 处；跨书：defend 473→220（tree 旧化仍如实报，nav 假缺失 192→10）、born 35→33 |
+
+### 17.2 新增 4 检查项（readability_scan，只报候选不改盘）
+
+| check | 检出（izuno 实测） | 说明 |
+|---|---|---|
+| heading_coverage | 3 条 stage1_heading_lost：p294「伊豆の踊子」/p296「乙女の港」/p217「水国語図画体操」 | 印刷目录 ↔ Stage1 text_level ↔ popo title 三方覆盖；处理振り仮名括注/竖排拆字同页拼接；page_tolerance 默认 2；整书页码偏移推断（印刷页 vs 扫描页；defend +23 实证，14/14 对一致）+ 噪声过滤（keep=false 页、页顶同文 header 误标标题）；数据缺失软失败。跨书反例：defend 25→0、born 2→0（修前 14 假页码 + 11 印刷目次页假丢标题） |
+| latex_glyph | 5 字符 / 15 次缺字：○×7、页×5、桩/杀/盄×1（与 H5 完全对上） | tex/*.log Missing character 按字符聚合 + tex/md/epub U+FFFD/U+FFFF/NUL；无产物软失败 |
+| cover_guard | 1 条 cover_not_in_nav（L3 时序 bug 仍在，三格式封面本身已在） | 三格式+源图封面守卫；三格式全缺 = 3×high（对应 check_format 旧假绿）；cover_missing_source 防重渲染丢源图 |
+| jp_proofread | 18 处 3 位漢数字年掉首「一」+ 1 处年号越界 + 2 处拉丁 O + 46 个 close-only 引号 pair 候选（45 个段落块，low） | 年号年份校验/掉首「一」/拉丁 O 代〇/泛化 OCR 混字；close-only 属候选（跨段对话合法），高严重度优先 |
+
+### 17.3 巡检 cap / 抽样修复（审计工具缺口"cap 让 p308 永远看不到"）
+
+- 旧默认 cap 60/40/15 会让 back matter 候选永远不可见（病例：年譜 p308）。
+- 新默认：running_head/chapter_boundary/section_number_body/quote_pair/heading_coverage/
+  latex_glyph/jp_proofread=200，note_block=100，cover_guard=50，paragraph_continuation=400，
+  quote max_items=100；超 cap 时按全量顺序均匀抽样（首尾/back matter 有代表），
+  total/counts/truncated 保持全量语义。
+- readability_sample 默认抽样从"只抽前 20 页"改为"全书标题边界 ±1 页均匀抽 20 页"，
+  izuno 实测抽样页含 back matter（[..., 273, 275, 298, 306, 308]，verifier 独立复算）。
+- 依据真实候选总数：izuno paragraph_continuation 364、quote_pair 176；defend max 24。
+
+### 17.4 check_format_consistency 口径修复（H4/审计工具缺口）
+
+1. 封面假绿：旧 len(set(presents))<=1 → 三格式全缺判"一致"。现 include_cover=true 时
+   必须三格式全 present 才 consistent；新增 cover.present_count / all_missing /
+   missing_formats / detail。
+2. 归一化误报：md pipe table 语法（|---| 分隔行/行内 |）与 tex dash 码点变体
+   （U+2500 ─ vs U+2014 —）导致 izuno id 3327/2505 误报 → 已修，无新增 missing。
+3. 排除面（Lead 集成补）：structure.front_matter/back_matter 中 keep=false 与
+   noise_ranges 页是"结构层明确不渲染"（封面 OCR/印刷目次由 nav 承载）→ 不参与文本/
+   标题/脚注比对，返回 excluded{pages,blocks,reason}。izuno missing 3/4/4 → 0/0/0、
+   consistent=true（真实缺失为 0）；保留页缺失仍照报（有反例测试）。
+
+### 17.5 已拍板的契约偏离/口径（Lead 2026-10-31，A1 范围内接受）
+
+- structure_rebuild 排序用 (page, 块表顺序) 而非任务书原写 (page, id)：popo_insert_text
+  新块 id=max+1 可插页首，按 id 排会与块表/渲染读序不一致；未改块表时两者等价。
+- structure_rebuild 层级优先 title_level（再 level，再同文 toc）：izuno 会把 p1/p7 两个
+  title_level=1 但 popo level=-1 的书名块重建为 tree 节点（tree 只影响 qc/审计，不被
+  EPUB 渲染消费）；A2 若需尊重 popo level，改 fallback 顺序即可。
+- "绝大多数 title 无有效层级"阈值=有效层级 ≤1/3 拒绝（失败方向=不动作，常量可调）。
+- popo_insert_text 页范围=块表最大页（无块页无法定位 → 拒绝，无例外口子）。
+- 残余（挂账）：cover_not_in_nav（stage3 时序，L3）；jp_proofread close-only 噪声（low，
+  note 提示人工判断）；heading_coverage 只报候选（水国語课程表被 Stage1 误标标题属候选语义）。
+
+### 17.6 验证
+
+- 单测：tests/test_bca_*.py 15 文件 468 tests 全绿（新增 test_bca_pdf_read 18 /
+  test_bca_structure_rebuild 12 / test_bca_pop_insert_text 17 / test_bca_audit_tools 29 /
+  test_bca_scan_extra 56；format_tools 23→31、scan_tools 66→67）。
+- 真实数据：izuno 只读跑 8 项 + 只读哈希守卫（6 个产物文件 sha256 调用前后不变），
+  结果见 _regress/agent-runs/bca-a1-001/evidence/realdata_summary.json。
+- 发现并修复既有陈旧测试：test_render_epub_end_to_end 断言"根级不留 cover.jpg"与
+  FIXLOG 079 有意保留行为矛盾（HEAD 888f419 复现），已按 FIXLOG 079 更新断言。
+
 

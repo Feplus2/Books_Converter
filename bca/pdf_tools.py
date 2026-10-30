@@ -328,3 +328,176 @@ def pdf_text(ctx, params):
         payload = _pdf_text_search(ctx, params)
     payload["mode"] = mode
     return payload
+
+
+# ---------------------------------------------------------------------------
+# 工具 2：pdf_read（页级文字读取：文字层 + 可选 VLM OCR 兜底）
+#
+# 与 pdf_text 的分工：pdf_text 只读文字层（快速检索/比对）；pdf_read 面向
+# "扫描书没有文字层"的场景——页级返回文字层文本，文字层缺失/过短时可选择
+# 用多模态 VLM 逐页重读（审计 H6：p307-310 年譜需要看图重读后与成品 diff）。
+# 只读：不写产物、不写审计；失败方向 = 不动作（VLM 未配置/失败 -> 该页 error，
+# 不编造文字、不中断整次调用）。
+# ---------------------------------------------------------------------------
+
+_PDF_READ_MAX_PAGES = 64
+_PDF_READ_DPI_MIN = 72
+_PDF_READ_DPI_MAX = 400
+
+_PAGE_TEXT_PROMPT = """逐字转写这一页书的印刷文字，供文字比对使用。
+要求：
+1. 只输出页面上的文字，按阅读顺序、自然段之间空一行；不要解释、不要总结、不要 markdown 代码块；
+2. 页眉、页脚、页码不要转写（除非整页只有页码）；
+3. 无法辨认的单个字用 □ 占位，绝不猜写；
+4. 竖排文字按竖排阅读顺序转写为横排文本。"""
+
+
+def _pdf_read_pages(params):
+    pages = required_int_list(params, "pages")
+    if not pages:
+        raise BcaError("pages 不能是空列表")
+    if len(pages) > _PDF_READ_MAX_PAGES:
+        raise BcaError("pages 单次最多 {} 页，收到 {} 页".format(
+            _PDF_READ_MAX_PAGES, len(pages)))
+    return pages
+
+
+def _render_page_png(doc, page_no, dpi):
+    """把某页渲染成 PNG bytes（VLM OCR 输入）；失败抛异常由调用方软处理。"""
+    page = doc[page_no - 1]
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    return pix.tobytes("png")
+
+
+def _vlm_ocr_png(png_bytes, dpi, page=None):
+    """单页 VLM OCR。返回 {ok, text, error}；未配置/失败都走 ok=False，不抛异常。
+
+    独立成模块级函数，测试可 monkeypatch（不真调网络）。
+    """
+    try:
+        import config  # 延迟导入：不配置 VLM 时也不影响其它工具
+        from vlm_client import VlmClient
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "text": "", "error": "VLM 依赖不可用: {}".format(exc)}
+    api_key = getattr(config, "VLM_API_KEY", "") or ""
+    if not api_key:
+        return {"ok": False, "text": "",
+                "error": "VLM_API_KEY 未配置（见 .env.example）"}
+    try:
+        client = VlmClient(
+            base_url=getattr(config, "VLM_BASE_URL", ""),
+            api_key=api_key,
+            model=getattr(config, "VLM_MODEL", ""),
+            reasoning=getattr(config, "VLM_REASONING", "low"),
+        )
+        result = client.chat(_PAGE_TEXT_PROMPT, images=[png_bytes], want_json=False)
+    except Exception as exc:  # noqa: BLE001 —— 调用失败绝不编文字
+        return {"ok": False, "text": "", "error": "{}: {}".format(
+            type(exc).__name__, exc)}
+    if not result.get("ok"):
+        return {"ok": False, "text": "", "error": result.get("error") or "VLM 调用失败"}
+    text = result.get("content") or ""
+    return {"ok": True, "text": text, "error": ""}
+
+
+def _pdf_read_impl(ctx, params):
+    pages = _pdf_read_pages(params)
+    use_vlm = optional_bool(params, "vlm", False)
+    dpi = optional_int(params, "dpi", 200, minimum=_PDF_READ_DPI_MIN)
+    if dpi > _PDF_READ_DPI_MAX:
+        raise BcaError("参数 dpi 不能大于 {}，收到 {}".format(_PDF_READ_DPI_MAX, dpi))
+    max_chars = optional_int(params, "max_chars_per_page", 4000, minimum=1)
+    min_text_chars = optional_int(params, "min_text_chars", 40, minimum=0)
+
+    pdf_path = ctx.ensure_pdf()
+    doc = open_pdf(pdf_path)
+    notes = []
+    out_pages = []
+    try:
+        page_count = doc.page_count
+        for requested in pages:
+            if requested < 1 or requested > page_count:
+                out_pages.append({"page": requested,
+                                  "error": "page_out_of_range"})
+                continue
+            layer_text = doc[requested - 1].get_text("text") or ""
+            chars = len(layer_text.strip())
+            item = {
+                "page": requested,
+                "has_text": chars > 0,
+                "has_text_layer": chars > 0,
+                "chars": chars,
+                "text": layer_text[:max_chars],
+                "truncated": len(layer_text) > max_chars,
+                "source": "text_layer" if chars > 0 else "none",
+            }
+            if chars < min_text_chars and use_vlm:
+                try:
+                    png = _render_page_png(doc, requested, dpi)
+                except Exception as exc:  # noqa: BLE001 —— 渲染失败=不动作
+                    item["error"] = "render_failed: {}: {}".format(
+                        type(exc).__name__, exc)
+                    notes.append({"page": requested,
+                                  "note": "render_failed_vlm_skipped"})
+                    out_pages.append(item)
+                    continue
+                ocr = _vlm_ocr_png(png, dpi, requested)
+                if ocr.get("ok"):
+                    text = ocr.get("text") or ""
+                    item.update({
+                        "has_text": bool(text.strip()),
+                        "chars": len(text.strip()),
+                        "text": text[:max_chars],
+                        "truncated": len(text) > max_chars,
+                        "source": "vlm",
+                    })
+                else:
+                    item["error"] = ocr.get("error") or "vlm_failed"
+                    notes.append({"page": requested,
+                                  "note": "vlm_unavailable_or_failed"})
+            elif chars == 0:
+                notes.append({"page": requested, "note": "no_text_layer"})
+            out_pages.append(item)
+        return {
+            "pdf": str(pdf_path),
+            "page_count": page_count,
+            "vlm": use_vlm,
+            "dpi": dpi if use_vlm else None,
+            "pages": out_pages,
+            "notes": notes,
+        }
+    finally:
+        doc.close()
+
+
+@tool(
+    name="pdf_read",
+    summary="读真值 PDF 页级文字：优先文字层；扫描页无文字层时可选择 VLM OCR 逐页重读"
+            "（只读，失败方向=不动作：不可用/失败只标 error 不编文字）",
+    params={
+        "pages": {"type": "list[int]", "required": True,
+                  "desc": "1-based 页码列表（1..64 页，如 [307,308,309,310]）"},
+        "vlm": {"type": "bool", "required": False, "default": False,
+                "desc": "文字层不足 min_text_chars 时是否用多模态 VLM 重读该页"},
+        "dpi": {"type": "int", "required": False, "default": 200,
+                "desc": "VLM 渲染 DPI（72..400；仅 vlm=true 时生效）"},
+        "max_chars_per_page": {"type": "int", "required": False, "default": 4000,
+                               "desc": "每页最多返回字符数，超出截断"},
+        "min_text_chars": {"type": "int", "required": False, "default": 40,
+                           "desc": "文字层有效字符少于该值视为无文字层（可触发 VLM）"},
+    },
+    returns={
+        "pdf": "str：真值 PDF 绝对路径",
+        "page_count": "int：PDF 总页数",
+        "vlm": "bool：本次是否允许 VLM OCR",
+        "dpi": "int|null：VLM 渲染 DPI（vlm=false 时为 null）",
+        "pages": "list[{page, has_text, has_text_layer, chars, text, truncated, "
+                 "source: text_layer|vlm|none, error?}]；越界页为 "
+                 "{page, error:'page_out_of_range'}",
+        "notes": "list[{page, note}]：no_text_layer / vlm_unavailable_or_failed / "
+                 "render_failed_vlm_skipped",
+    },
+    tags=("pdf", "read"),
+)
+def pdf_read(ctx, params):
+    return _pdf_read_impl(ctx, params)

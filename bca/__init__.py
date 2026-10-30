@@ -34,3 +34,4 @@ from . import export_tools  # noqa: F401
 from . import format_tools  # noqa: F401
 from . import diagnose_tools  # noqa: F401
 from . import scan_tools  # noqa: F401
+from . import audit_tools  # noqa: F401

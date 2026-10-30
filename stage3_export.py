@@ -84,9 +84,10 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
     meta = structure.get("metadata", {})
     zh = zh_override if zh_override is not None else meta.get("language", "zh") == "zh"
 
-    def _extra_units(entries: list, default_label: str) -> list:
+    def _extra_units(entries: list, default_label: str, matter: str) -> list:
         """前页/后页（前言、版权页、附录等 keep=true 条目）→ 单元。
-        每个条目并成一个以 label 命名的单元（内容不丢，封面 keep=false 跳过）。"""
+        每个条目并成一个以 label 命名的单元（内容不丢，封面 keep=false 跳过）。
+        matter：front/back——仅导出层用于 md 标题层级，EPUB 渲染不消费。"""
         out = []
         for it in entries:
             if not it.get("keep"):
@@ -103,10 +104,11 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
                 u["parts"].extend(extra.get("parts", []))
             u["kind"], u["title"] = "chapter", label
             u["title_display"] = s3._display_title(label)
+            u["matter"] = matter
             out.append(u)
         return out
 
-    units = _extra_units(structure.get("front_matter", []), "前页")
+    units = _extra_units(structure.get("front_matter", []), "前页", "front")
     units += s3._render_popo_body(
         popo_blocks, content_list, body_start, body_end,
         zh,
@@ -114,7 +116,9 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
         toc_entries=structure.get("toc_entries"),
         translations=translations,
     )
-    units += _extra_units(structure.get("back_matter", []), "后页")
+    units += _extra_units(structure.get("back_matter", []), "后页", "back")
+    for u in units:
+        u.setdefault("matter", "body")
     return units
 
 
@@ -445,7 +449,7 @@ def _notes_label(lang: str) -> str:
 
 
 def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
-                   img_prefix: str = "") -> str:
+                   img_prefix: str = "", title_level: int = 2) -> str:
     """一个单元 → Markdown 文本。脚注定义收章末（[^N]: … 语法）。
     img_prefix：分章形态下章节文件在 chapters/ 子目录，图片链接需 '../'
     上溯到包级 images/（分章 md 全部图片加载失败实测）。"""
@@ -456,7 +460,8 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
     # 标题显示：与 EPUB nav/<title> 共用 _display_title（P3a：标题上标标记不进产物标题）
     import stage3_epub as _s3
     title_display = unit.get("title_display") or _s3._display_title(unit.get("title", ""))
-    out.append(f"\n# {title_display}\n")
+    title_level = max(1, min(int(title_level), 6))
+    out.append(f"\n{'#' * title_level} {title_display}\n")
     events: list = []
     soup = BeautifulSoup(_unit_html(unit), "html.parser")
     for el in soup.find_all(recursive=False):
@@ -475,7 +480,7 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
         if ev[0] == "h":
             if re.sub(r"\s+", "", ev[2]) == title_key:
                 continue                      # 章题与单元标题重复 → 不重复吐
-            out.append(f"\n{'#' * min(ev[1], 6)} {ev[2]}\n")
+            out.append(f"\n{'#' * min(max(2, title_level + int(ev[1]) - 2), 6)} {ev[2]}\n")
         elif ev[0] == "p":
             t = inline(ev[1]).strip()
             if t:
@@ -809,7 +814,8 @@ def export_markdown(units: list, out_dir: Path, book_name: str, title: str,
         idx = 0
         for u in units:
             # chapters/ 内的文件上溯一级取包级 images/（index.md 在包级不用）
-            md = render_unit_md(u, dialect, lang, img_prefix="../")
+            # 分章形态：每章是独立 md 文档 → 章题保持 H1，小节降到 H2
+            md = render_unit_md(u, dialect, lang, "../", title_level=1)
             title_display = u.get("title_display") or u.get("title", "")
             fn = f"chapters/{_slug(title_display, idx)}.md"
             (bundle / fn).write_text(md, encoding="utf-8")
@@ -823,7 +829,20 @@ def export_markdown(units: list, out_dir: Path, book_name: str, title: str,
     _copy_images(images_dir, out_dir)
     if (out_dir / "images" / "cover.jpg").is_file():
         front += "\n![封面](images/cover.jpg)\n"
-    body = front + "\n" + "\n\n".join(render_unit_md(u, dialect, lang) for u in units)
+    parts = []
+    under_divider = False
+    for u in units:
+        if u.get("matter", "body") != "body":
+            # 前后页是书籍标题下的平级一节
+            level = 2
+        elif u.get("kind") == "divider":
+            # 编/部本身 H2，其下各章 H3
+            level = 2
+            under_divider = True
+        else:
+            level = 3 if under_divider else 2
+        parts.append(render_unit_md(u, dialect, lang, title_level=level))
+    body = front + "\n" + "\n\n".join(parts)
     md_path = out_dir / f"{_safe_stem(book_name)}.md"
     md_path.write_text(body, encoding="utf-8")
     return [md_path]
@@ -846,6 +865,8 @@ _TEX_PREAMBLE_ZH = r"""% !TeX program = xelatex
 \usepackage{slashed}
 \providecommand{\overparen}[1]{\wideparen{#1}}
 \usepackage{hyperref}
+% U+25CB ○ 归入 CJK 字符类（默认落西文字体 lmroman 无此字形 → TeX PDF 空白）
+\xeCJKDeclareCharClass{CJK}{"25CB}
 """
 _TEX_PREAMBLE_EN = r"""% !TeX program = xelatex
 \documentclass[12pt]{book}
@@ -870,6 +891,8 @@ _TEX_PREAMBLE_EN = r"""% !TeX program = xelatex
 \usepackage{slashed}
 \providecommand{\overparen}[1]{\wideparen{#1}}
 \usepackage{hyperref}
+% U+25CB ○ 归入 CJK 字符类（默认落西文字体 lmroman 无此字形 → TeX PDF 空白）
+\xeCJKDeclareCharClass{CJK}{"25CB}
 """
 _TEX_PREAMBLE_JA = r"""% !TeX program = xelatex
 \documentclass[12pt]{book}
@@ -890,6 +913,8 @@ _TEX_PREAMBLE_JA = r"""% !TeX program = xelatex
 \usepackage{slashed}
 \providecommand{\overparen}[1]{\wideparen{#1}}
 \usepackage{hyperref}
+% U+25CB ○ 归入 CJK 字符类（默认落西文字体 lmroman 无此字形 → TeX PDF 空白）
+\xeCJKDeclareCharClass{CJK}{"25CB}
 """
 
 

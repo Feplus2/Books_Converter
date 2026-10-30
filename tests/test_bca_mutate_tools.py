@@ -18,6 +18,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -26,6 +27,7 @@ import bca.structure_tools  # noqa: F401,E402  —— import 触发 @tool 注册
 import bca.safety_tools  # noqa: F401,E402
 import bca.mutate_tools  # noqa: F401,E402
 import bca.render_tools  # noqa: F401,E402
+import bca.scan_tools  # noqa: F401,E402  —— cover_guard 巡检（A2 封面进 nav 验证）
 from bca.context import BcaContext  # noqa: E402
 from bca.registry import call_tool  # noqa: E402
 
@@ -934,8 +936,10 @@ class RenderToolsTest(BcaToolTestCase):
         self.assertTrue(result["cover_archived"])
         self.assertIsInstance(result["log_tail"], list)
         self.assertTrue(result["log_tail"])
-        # 根级不留产物
-        self.assertFalse((self.workdir / "cover.jpg").exists())
+        # FIXLOG 079：根级 cover.jpg 有意保留（供随后 md/tex 导出使用），
+        # 同时持久化到 run_dir/assets 并归档一份；\*.epub 仍不留在根级。
+        self.assertTrue((self.workdir / "cover.jpg").is_file())
+        self.assertTrue((self.base / "assets" / "cover.jpg").is_file())
         self.assertEqual(list(self.workdir.glob("*.epub")), [])
         archive_dir = Path(result["archive_dir"])
         self.assertTrue((archive_dir / "cover.jpg").is_file())
@@ -952,7 +956,8 @@ class RenderToolsTest(BcaToolTestCase):
         self.assertTrue(validation["valid"], msg="issues: {}".format(validation["issues"]))
         self.assertEqual(validation["issues"], [])
         self.assertEqual(Path(validation["epub"]), epub_path)
-        self.assertEqual(validation["stats"]["nav_links"], 2)
+        # A2：封面进 nav 第 0 条（原 2 条不变，+1）
+        self.assertEqual(validation["stats"]["nav_links"], 3)
         self.assertEqual(validation["stats"]["broken_links"], 0)
         self.assertGreaterEqual(validation["stats"]["xhtml_files"], 2)
 
@@ -964,6 +969,44 @@ class RenderToolsTest(BcaToolTestCase):
         dump = self.ok("epub_inspect", {"mode": "nav", })
         self.assertEqual(Path(dump["epub"]), epub_path)
         self.assertIn(str(copy), dump["others"])
+
+    def test_render_epub_cover_in_nav(self):
+        """A2：封面页必须进 nav 第 0 条（cover_not_in_nav 归零）；原条目顺序不变。"""
+        ctx = self._render_ctx()
+        result = self.render({}, ctx)
+        epub_path = Path(result["epub_path"])
+        nav = self.ok("epub_inspect", {"mode": "nav", })
+        entries = nav["nav"]
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["title"], "封面")
+        self.assertEqual(entries[0]["href"], "cover.xhtml")
+        # 既有 2 条顺序不变，仅在最前加封面入口
+        self.assertEqual([e["title"] for e in entries[1:]], ["第一章 开始", "后记"])
+        self.assertTrue(all(e["depth"] == 0 for e in entries))
+        validation = self.ok("epub_inspect", {"mode": "validate", })
+        self.assertTrue(validation["valid"], msg="issues: {}".format(validation["issues"]))
+        self.assertEqual(validation["stats"]["nav_links"], 3)
+        self.assertEqual(validation["stats"]["broken_links"], 0)
+        # cover_guard：nav 有入口 → cover_not_in_nav 不再报
+        scan = self.ok("readability_scan", {"checks": ["cover_guard"], })
+        self.assertEqual(scan["counts"].get("cover_not_in_nav", 0), 0)
+        with zipfile.ZipFile(str(epub_path)) as zf:
+            names = zf.namelist()
+        self.assertTrue(any(n.endswith("cover.xhtml") for n in names))
+        self.assertTrue(any(n.endswith("images/cover.jpg") for n in names))
+
+    def test_render_epub_no_cover_source_keeps_nav(self):
+        """失败方向=不动作：无封面源时 nav 不新增入口、不产生坏链。"""
+        ctx = self._render_ctx()
+        with mock.patch("stage3_epub.ensure_cover_asset", return_value=None):
+            result = self.render({}, ctx)
+        self.assertFalse(result["cover_archived"])
+        nav = self.ok("epub_inspect", {"mode": "nav", })
+        self.assertEqual([e["title"] for e in nav["nav"]], ["第一章 开始", "后记"])
+        self.assertEqual(nav["flat_count"], 2)
+        validation = self.ok("epub_inspect", {"mode": "validate", })
+        self.assertTrue(validation["valid"], msg="issues: {}".format(validation["issues"]))
+        self.assertEqual(validation["stats"]["broken_links"], 0)
 
     def test_promote_block_then_render_reflects_nav(self):
         """改块晋升标题 -> 重渲染 -> nav 里出现新标题（baci P1 的工具链预演）。"""
@@ -988,7 +1031,8 @@ class RenderToolsTest(BcaToolTestCase):
         nav = self.ok("epub_inspect", {"mode": "nav", })
         titles = [entry["title"] for entry in nav["nav"]]
         self.assertIn("第二章 晋升", titles)
-        self.assertEqual(nav["flat_count"], 3)
+        # A2：封面进 nav 第 0 条 → 原 3 条变 4 条
+        self.assertEqual(nav["flat_count"], 4)
         validation = self.ok("epub_inspect", {"mode": "validate", })
         self.assertTrue(validation["valid"], msg=validation["issues"])
 

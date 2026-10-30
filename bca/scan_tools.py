@@ -1,27 +1,40 @@
 """BCA 可读性巡检层（只读）：像人一样读产物，抓判卷器（exam）覆盖不到的问题。
 
 第四场能力层交付；第 5 场工具治理后 5 个只读工具合并为 1 个
-readability_scan(checks=[...])（单项底层实现函数保留，能力不丢）：
-defend 用户验收暴露的 4 类问题（前言边界吞章 / running head 混入 /
-注文黏连 / 引号方向）都是"判卷器全绿但人读 20 页就能看出"的缺陷，本模块把这类
-"读起来是否像一本正常的书"的巡检固化成 5 项 check：
+readability_scan(checks=[...])（单项底层实现函数保留，能力不丢）。
+2026-10-31 阶段 A1（独立巡检工具缺口）新增 4 项，共 12 项 check：
 
-- running_head_scan：双信号找运行头/页码泄漏——(a) Stage1 header/footer/page_number
+- running_head：双信号找运行头/页码泄漏——(a) Stage1 header/footer/page_number
   文本 ↔ 同页 Popo 非标题块近似匹配（high）；(b) 多页页顶重复短串（medium）；
-- chapter_boundary_audit：front/back matter 边界 ↔ Popo 标题 + toc_entries 比对，
+- chapter_boundary：front/back matter 边界 ↔ Popo 标题 + toc_entries 比对，
   找"前言/后记页码范围吞掉章标题"与"目录章条目对应标题落在正文起点之前"矛盾；
-- note_block_scan：连续编号短块（N./[N]/①-⑳/a)）且编号 1..k 连续、≥3 连 →
+- note_block：连续编号短块（N./[N]/①-⑳/a)）且编号 1..k 连续、≥3 连 →
   注文候选；已有 type=page_footnote 的连续块记 info（渲染层 P5 已管），text 型记
   candidate（defend p21 26 条注文正是这种）；
-- quote_scan：EPUB/md/tex（默认）+ 可选 PDF，检查同侧弯引号（两边都是 U+201D）、
+- section_number_body：正文里独立成段的章节编号（【四】/（二）/一 …）→ 标题候选；
+- paragraph_continuation：段末延续标记（顿号/逗号/开引号）却断段 → 跨块断句候选；
+- quote_pair：段内日文/中文引号配对不平衡 → 跨页/跨块断引候选；
+- quote：EPUB/md/tex（默认）+ 可选 PDF，检查同侧弯引号（两边都是 U+201D）、
   U+201C/U+201D 数量失衡、直/弯混用（EPUB 只报 info，按 DoD 可接受）、
   TeX 裸 ASCII 双引号（xelatex 会渲染成右引号）；
-- readability_sample：按标题边界抽读 ≤20 页，每页 title/首末正文段/flags digest +
-  可疑清单。
+- readability_sample：按标题边界均匀抽读 ≤20 页（抽样跨全书，back matter 有代表），
+  每页 title/首末正文段/flags digest + 可疑清单；
+- heading_coverage（新）：印刷目次 toc_entries ↔ Stage1 text_level 标题 ↔ popo title
+  三方覆盖比对（竖排/振り仮名/拆字分行），报目录有标题成品没有、Stage1 标题被降为
+  正文、标题页码/层级漂移；
+- latex_glyph（新）：TeX 缺字形（tex/*.log 的 Missing character，按字符聚合）与
+  tex/md/epub 文本中的 U+FFFD/U+FFFF/NUL；
+- cover_guard（新）：封面守卫——EPUB/MD/TeX 三格式 + 源图是否齐全、三格式是否
+  一致、EPUB 封面 xhtml 是否进了 nav（check_format "全缺=一致" 假绿的检查项侧）；
+- jp_proofread（新）：日文 OCR 校对——年号年份越界（掉首「一」）、汉字年份里的
+  拉丁 O/0、段内 close-only 引号；只报候选，需人工判断。
 
 纪律（docs/BCA-工具台-v0.md §9.2）：
 - 只读、确定性、输出小（列表 cap + 总数），每条候选带 page/block_id/文件/行号/snippet；
+- cap 覆盖全书（含 back matter）：默认 cap 按真实书候选总数定（见各 check 默认值），
+  超出 cap 时按全量顺序均匀抽取（首尾都有代表），total/counts 仍是全量、截断看 truncated；
 - 失败方向 = 少报：拿不准不报（近似阈值保守）；跨格式比对是近似匹配不做排版裁决；
+- 新增 check 的数据缺失（无 toc/Stage1/tex log/产物/块表）→ ok=true + note 软失败，不猜；
 - 可预期失败抛 BcaError（registry 统一包成 ok=false），绝不猜。
 
 口径对齐：
@@ -43,6 +56,7 @@ from pathlib import Path
 from .context import BcaError
 from .pdf_tools import (
     open_pdf,
+    optional_bool,
     optional_int,
     optional_int_list,
     optional_str,
@@ -81,6 +95,30 @@ NOTE_ITEM_MAX = 1200
 CURLY_IMBALANCE_MIN = 5
 #: 正文标题匹配：归一后最少字数才做包含匹配
 TITLE_MATCH_MIN = 4
+
+# ---- 2026-10-31 阶段 A1 新增 check 的常量（失败方向一律=少报） ----
+#: 标题归一后最小字数（Stage1 1 字标题歧义太大 → 少报；目录条目允许 1 字）
+_HEADING_MIN_CHARS = 2
+#: 标题正文最大字数（超过的多是 OCR 把整行正文标成了标题）
+_HEADING_MAX_CHARS = 80
+#: 标题不该以句末/句中标点结尾（Stage1 会把正文碎片标成 text_level）
+_HEADING_END_CHARS = "。．.!?！？、，,；;：:"
+#: Stage1 标题项位于页顶（归一化 y0 ≤ 该值）且同文在 header 类出现 → 视为页眉误标
+_HEADING_TOP_MARGIN = 0.06
+#: 标题两端装饰符（归一化时剥掉；括号不剥，避免吃掉"（解説）"这类副题）
+_TITLE_DECOR = "\"'“”‘’・･-—–_/\\*※◆◇■□●○★☆〈〉《》【】〔〕「」『』"
+#: 括注振り仮名：只剥"假名-only"括注（如 高原（たかはら））
+_FURIGANA_PAREN_RE = re.compile(
+    r"[（(][\u3041-\u3096\u30A1-\u30FA\u30FCーゝゞヽヾ]{1,20}[)）]")
+#: 全假名串（行内振り仮名/拆字残片判定）
+_KANA_ONLY_RE = re.compile(r"^[\u3041-\u3096\u30A1-\u30FA\u30FCーゝゞヽヾ]+$")
+#: 拆字/竖排合并：单块字数上限 / 最多合并块数 / 合并总字数上限
+_SPLIT_PART_MAX = 8
+_SPLIT_PARTS_MAX = 5
+_SPLIT_TOTAL_MAX = 30
+#: TeX 日志缺字形行（xelatex）
+_MISSING_CHAR_RE = re.compile(r"Missing character: There is no (.+?) in font")
+_MISSING_FONT_RE = re.compile(r" in font (.+?)(?:/|$)")
 
 _WS_RE = re.compile(r"\s+")
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -762,7 +800,7 @@ def _boundary_audit(ctx, max_candidates=MAX_LIST_DEFAULT):
         "body_start": body_start,
         "body_end": body_end,
         "total_pages": total_pages,
-        "candidates": candidates[:max_candidates],
+        "candidates": _cap_candidates(candidates, max_candidates),
         "counts": counts,
         "total": len(candidates),
     }
@@ -995,8 +1033,8 @@ def _quote_counts(texts):
     }
 
 
-def _scan_quotes(ctx, fmt, path, max_items):
-    """单格式引号巡检；返回 (candidates, infos, counts, files)。
+def _scan_quotes(ctx, fmt, path):
+    """单格式引号巡检；返回 (candidates, infos, counts, files)（候选全量，cap 由调用方做）。
 
     files = 参与巡检的文件数（EPUB 为正文 xhtml 数，md/tex 为 1）；
     文档级检查（弯引号失衡/直弯混用）对 md/tex 按单文件、对 EPUB 按整本统计
@@ -1028,18 +1066,17 @@ def _scan_quotes(ctx, fmt, path, max_items):
     for name, line, page, text in segments:
         for match in _SAME_SIDE_CURLY_RE.finditer(text):
             counts["same_side_quote"] += 1
-            if len(candidates) < max_items:
-                candidates.append({
-                    "check": "same_side_quote",
-                    "format": fmt,
-                    "file": name,
-                    "page": page,
-                    "line": line,
-                    "snippet": _clip(text[max(0, match.start() - 20):
-                                           match.end() + 20], 160),
-                    "confidence": "high",
-                    "detail": "开引位置用了 U+201D（右双引号）",
-                })
+            candidates.append({
+                "check": "same_side_quote",
+                "format": fmt,
+                "file": name,
+                "page": page,
+                "line": line,
+                "snippet": _clip(text[max(0, match.start() - 20):
+                                       match.end() + 20], 160),
+                "confidence": "high",
+                "detail": "开引位置用了 U+201D（右双引号）",
+            })
             break  # 同一行只报第一处，控制输出
         doc_counts["ascii_dquote"] += text.count('"')
         doc_counts["u201c"] += text.count("“")
@@ -1052,18 +1089,17 @@ def _scan_quotes(ctx, fmt, path, max_items):
             if not bare:
                 continue
             counts["bare_ascii_dquote"] += 1
-            if len(candidates) < max_items:
-                candidates.append({
-                    "check": "bare_ascii_dquote",
-                    "format": fmt,
-                    "file": name,
-                    "page": None,
-                    "line": line,
-                    "snippet": _clip(text, 120),
-                    "confidence": "high",
-                    "detail": "未转义 ASCII \" ×{}（xelatex 会渲染成右引号）".format(
-                        len(bare)),
-                })
+            candidates.append({
+                "check": "bare_ascii_dquote",
+                "format": fmt,
+                "file": name,
+                "page": None,
+                "line": line,
+                "snippet": _clip(text, 120),
+                "confidence": "high",
+                "detail": "未转义 ASCII \" ×{}（xelatex 会渲染成右引号）".format(
+                    len(bare)),
+            })
 
     # 文档级：弯引号失衡 / 直弯混用
     total_curly = doc_counts["u201c"] + doc_counts["u201d"]
@@ -1109,7 +1145,7 @@ def _scan_quotes(ctx, fmt, path, max_items):
 # ---------------------------------------------------------------------------
 
 def _running_head_impl(ctx, params):
-    max_candidates = optional_int(params, "max_candidates", 60, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
     leaks = _stage1_header_leaks(ctx)
     repeated = _repeated_top_texts(
         ctx, covered_ids={leak["block_id"] for leak in leaks})
@@ -1124,7 +1160,7 @@ def _running_head_impl(ctx, params):
         if isinstance(item, dict) and item.get("type") in _HEADER_TYPES
     )
     return {
-        "candidates": candidates[:max_candidates],
+        "candidates": _cap_candidates(candidates, max_candidates),
         "counts": counts,
         "total": len(candidates),
         "truncated": len(candidates) > max_candidates,
@@ -1144,7 +1180,7 @@ def _running_head_impl(ctx, params):
 # ---------------------------------------------------------------------------
 
 def _chapter_boundary_impl(ctx, params):
-    max_candidates = optional_int(params, "max_candidates", 40, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
     audit = _boundary_audit(ctx, max_candidates=max_candidates)
     payload = dict(audit)
     payload["truncated"] = audit["total"] > max_candidates
@@ -1157,7 +1193,7 @@ def _chapter_boundary_impl(ctx, params):
 # ---------------------------------------------------------------------------
 
 def _note_block_impl(ctx, params):
-    max_candidates = optional_int(params, "max_candidates", 15, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 100, minimum=1)
     structure = ctx.structure
     blocks = ctx.popo_blocks
     runs = _note_runs(blocks)
@@ -1207,8 +1243,8 @@ def _note_block_impl(ctx, params):
     for entry in all_entries:
         counts[entry["check"]] = counts.get(entry["check"], 0) + 1
     return {
-        "candidates": candidates[:max_candidates],
-        "infos": infos[:max_candidates],
+        "candidates": _cap_candidates(candidates, max_candidates),
+        "infos": _cap_candidates(infos, max_candidates),
         "counts": counts,
         "total": len(all_entries),
         "truncated": len(all_entries) > max_candidates,
@@ -1237,7 +1273,7 @@ def _quote_impl(ctx, params):
                 name, "/".join(valid)))
         if name not in ordered:
             ordered.append(name)
-    max_items = optional_int(params, "max_items", 20, minimum=1)
+    max_items = optional_int(params, "max_items", 100, minimum=1)
     pdf_raw = optional_str(params, "pdf_path")
     if not ordered and pdf_raw is None:
         raise BcaError(
@@ -1257,11 +1293,12 @@ def _quote_impl(ctx, params):
             scanned[fmt] = {"path": None, "error": str(exc)}
             continue
         fmt_candidates, fmt_infos, fmt_counts, files = _scan_quotes(
-            ctx, fmt, path, max_items)
+            ctx, fmt, path)
         scanned[fmt] = {"path": _rel_path(ctx, path), "files": files}
         usable += 1
-        source_candidates.append(fmt_candidates)
-        source_infos.append(fmt_infos)
+        # 全量收集后按"全书均匀抽取"落 cap：单一格式候选很多时 back matter 也有代表
+        source_candidates.append(_cap_candidates(fmt_candidates, max_items))
+        source_infos.append(_cap_candidates(fmt_infos, max_items))
         for check, number in fmt_counts.items():
             counts[check] = counts.get(check, 0) + number
 
@@ -1276,18 +1313,17 @@ def _quote_impl(ctx, params):
         for _name, page, line, text in pdf_segments:
             for match in _SAME_SIDE_CURLY_RE.finditer(text):
                 pdf_counts["same_side_quote"] += 1
-                if len(pdf_candidates) < max_items:
-                    pdf_candidates.append({
-                        "check": "same_side_quote",
-                        "format": "pdf",
-                        "file": pdf_label,
-                        "page": page,
-                        "line": line,
-                        "snippet": _clip(text[max(0, match.start() - 20):
-                                               match.end() + 20], 160),
-                        "confidence": "high",
-                        "detail": "开引位置用了 U+201D（右双引号）",
-                    })
+                pdf_candidates.append({
+                    "check": "same_side_quote",
+                    "format": "pdf",
+                    "file": pdf_label,
+                    "page": page,
+                    "line": line,
+                    "snippet": _clip(text[max(0, match.start() - 20):
+                                           match.end() + 20], 160),
+                    "confidence": "high",
+                    "detail": "开引位置用了 U+201D（右双引号）",
+                })
                 break
             row["ascii_dquote"] += text.count('"')
             row["u201c"] += text.count("\u201C")
@@ -1307,7 +1343,8 @@ def _quote_impl(ctx, params):
             })
         scanned["pdf"] = {"path": pdf_label, "pages": pdf_page_count}
         usable += 1
-        source_candidates.insert(0, pdf_candidates)  # 显式要的 PDF 证据优先展示
+        source_candidates.insert(
+            0, _cap_candidates(pdf_candidates, max_items))  # 显式要的 PDF 证据优先展示
         for check, number in pdf_counts.items():
             counts[check] = counts.get(check, 0) + number
 
@@ -1401,7 +1438,8 @@ def _readability_pages(ctx, params):
         source = "page_range"
         requested_count = len(requested)
     else:
-        # 默认：按 level>0 标题边界 ±1 页取样（保持页序，取到 count 页为止）
+        # 默认：收集全书 level>0 标题边界 ±1 页，再均匀抽 target 页
+        # （跨全书取样：back matter 的标题边界也有代表，不再永远只抽前 20 页）
         target = min(count, MAX_SAMPLE_PAGES)
         requested = []
         for block in ctx.popo_blocks:
@@ -1416,17 +1454,14 @@ def _readability_pages(ctx, params):
                     continue
                 if max_page and candidate_page > max_page:
                     continue
-                if candidate_page in requested:
-                    continue
-                requested.append(candidate_page)
-                if len(requested) >= target:
-                    break
-            if len(requested) >= target:
-                break
+                if candidate_page not in requested:
+                    requested.append(candidate_page)
+        requested.sort()
         source = "title_boundary"
-        pages_final = requested
         requested_count = len(requested)
-        if not requested:  # 没有标题块的极端情况：从头均匀抽
+        if requested:
+            pages_final = _even_sample(requested, target)
+        else:  # 没有标题块的极端情况：从头均匀抽
             requested = list(range(1, (max_page or 1) + 1))
             pages_final = _even_sample(requested, target)
             requested_count = len(requested)
@@ -1653,7 +1688,7 @@ def _paragraph_continuation(text):
 
 
 def _section_number_body_impl(ctx, params):
-    max_candidates = optional_int(params, "max_candidates", 40, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
     candidates = []
     for block in ctx.popo_blocks or []:
         if block.get("type") != "text" or block.get("level", -1) > 0:
@@ -1669,7 +1704,7 @@ def _section_number_body_impl(ctx, params):
             })
     counts = {"section_number_body": len(candidates)}
     return {
-        "candidates": candidates[:max_candidates],
+        "candidates": _cap_candidates(candidates, max_candidates),
         "counts": counts,
         "total": len(candidates),
         "truncated": len(candidates) > max_candidates,
@@ -1679,7 +1714,7 @@ def _section_number_body_impl(ctx, params):
 
 
 def _paragraph_continuation_impl(ctx, params):
-    max_candidates = optional_int(params, "max_candidates", 60, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 400, minimum=1)
     candidates = []
     for block in ctx.popo_blocks or []:
         if block.get("type") != "text" or block.get("level", -1) > 0:
@@ -1698,7 +1733,7 @@ def _paragraph_continuation_impl(ctx, params):
         })
     counts = {"paragraph_continuation": len(candidates)}
     return {
-        "candidates": candidates[:max_candidates],
+        "candidates": _cap_candidates(candidates, max_candidates),
         "counts": counts,
         "total": len(candidates),
         "truncated": len(candidates) > max_candidates,
@@ -1708,7 +1743,7 @@ def _paragraph_continuation_impl(ctx, params):
 
 
 def _quote_pair_impl(ctx, params):
-    max_candidates = optional_int(params, "max_candidates", 60, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
     candidates = []
     for block in ctx.popo_blocks or []:
         if block.get("type") != "text" or block.get("level", -1) > 0:
@@ -1731,7 +1766,7 @@ def _quote_pair_impl(ctx, params):
         candidates.append(cand)
     counts = {"quote_pair": len(candidates)}
     return {
-        "candidates": candidates[:max_candidates],
+        "candidates": _cap_candidates(candidates, max_candidates),
         "counts": counts,
         "total": len(candidates),
         "truncated": len(candidates) > max_candidates,
@@ -1748,7 +1783,1065 @@ _QUOTE_PAIR_NOTE = ("段内日文/中文引号配对不平衡：开引号无闭�
                     "失败方向=只报候选；连续长引文跨段属合法排版，需看上下文判断。")
 
 
-#: 规范 check 名与执行顺序
+
+# ---------------------------------------------------------------------------
+# 2026-10-31 阶段 A1 新增 check（独立巡检工具缺口，SOP 检查项准入）：
+#   heading_coverage / latex_glyph / cover_guard / jp_proofread
+# 纪律同既有 check：只读、只报候选、失败方向=少报；
+# 数据缺失（无 structure/toc/Stage1/tex log/产物/块表）→ ok=true + note 软失败。
+# ---------------------------------------------------------------------------
+
+
+def _cap_candidates(candidates, cap):
+    """候选列表 cap：超出时按全量顺序均匀抽取（保持页序，back matter 也有代表）。
+
+    total/counts/truncated 由调用方按全量语义给出（截断不外推）。
+    """
+    return _even_sample(candidates, cap)
+
+
+def _rel_or_empty(ctx, path):
+    """证据里的文件路径（相对 workdir；取不到就空串）。"""
+    if path is None:
+        return ""
+    return _rel_path(ctx, path)
+
+
+def _block_display(block):
+    """popo 块的可读文本（去标签/实体/压白）；非块返回空串。"""
+    if not isinstance(block, dict):
+        return ""
+    return _display(block.get("content"))
+
+
+# ---- heading_coverage -----------------------------------------------------
+
+_HEADING_COVERAGE_NOTE = (
+    "三方覆盖比对：structure.toc_entries（只比有页码条目——无页码多为前言条目 → 少报）"
+    "× Stage1 text_level>0 标题 × popo title。归一化保守：压白/ASCII 折叠、去'假名-only'"
+    "括注振り仮名、去两端装饰符，不做新旧字体统一/语义模糊匹配；另支持竖排/拆字"
+    "（同页相邻短块合并 ≤5 块、单块≤8 字）与行内振り仮名（长者=短者+全假名后缀）。"
+    "kinds：toc_entry_without_heading（目录有标题、成品无，high）/ stage1_heading_lost"
+    "（Stage1 标了标题、该页 popo 里只有正文块，high）/ title_page_mismatch"
+    "（匹配标题页码差 > page_tolerance，medium）/ level_mismatch（层级不一致，medium）。"
+    "页码比对支持整书固定偏移（印刷目录页码 vs 扫描页；如 defend +23），偏移不一致时"
+    "跳过 title_page_mismatch（失败方向=不猜）。Stage1 标题侧过滤运行头（同文在 header 类"
+    "出现）、structure 明确不渲染页（keep=false/noise）与 front/back matter 全部页。只报候选、绝不改盘；"
+    "数据缺失 → ok=true + note 软失败。"
+)
+
+
+def _title_norm(text):
+    """标题归一（保守）：压白+ASCII 折叠 → 去假名-only 括注（振り仮名）→ 去两端装饰 → 去空白。"""
+    if not isinstance(text, str):
+        return ""
+    norm = _norm(text)
+    norm = _FURIGANA_PAREN_RE.sub("", norm)
+    norm = norm.strip(_TITLE_DECOR)
+    return _WS_RE.sub("", norm)
+
+
+def _kana_only(text):
+    return bool(text) and bool(_KANA_ONLY_RE.match(text))
+
+
+def _same_title(left, right):
+    """标题等价（保守）：精确相等，或长者 = 短者 + 全假名后缀（行内振り仮名/拆字残片）。
+
+    只放宽到"假名后缀"，不做编辑距离/模糊匹配；放宽方向的错配只会让检查少报。
+    """
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    rest = longer[len(shorter):]
+    return bool(rest) and longer.startswith(shorter) and _kana_only(rest)
+
+
+def _title_groups(blocks):
+    """popo 标题分组：{page -> [{page, norm, text, ids, level}]}，含相邻标题块合并（竖排/拆字）。"""
+    by_page = defaultdict(list)
+    for block in blocks or []:
+        if not isinstance(block, dict) or block.get("type") != "title":
+            continue
+        page = _block_page(block)
+        if page is None or not isinstance(block.get("content"), str):
+            continue
+        by_page[page].append(block)
+    groups = []
+    for page in sorted(by_page):
+        page_blocks = by_page[page]
+        seen_norms = set()
+
+        def add(ids, text, level):
+            norm = _title_norm(text)
+            if not norm or norm in seen_norms:
+                return
+            seen_norms.add(norm)
+            groups.append({
+                "page": page,
+                "norm": norm,
+                "text": _clip(text, 120),
+                "ids": ids,
+                "level": level,
+            })
+
+        for block in page_blocks:  # 单块标题
+            add([block.get("id")], _block_display(block),
+                _int_or_none(block.get("level")))
+        for start in range(len(page_blocks)):  # 竖排/拆字：相邻短块合并
+            parts = []
+            for end in range(start, min(start + _SPLIT_PARTS_MAX, len(page_blocks))):
+                display = _block_display(page_blocks[end])
+                if not display or len(display) > _SPLIT_PART_MAX:
+                    break
+                parts.append(display)
+                if len(parts) < 2:
+                    continue
+                concat = "".join(parts)
+                if len(concat) > _SPLIT_TOTAL_MAX:
+                    break
+                add([item.get("id") for item in page_blocks[start:end + 1]], concat,
+                    _int_or_none(page_blocks[start].get("level")))
+    return groups
+
+
+def _scan_ignored_pages(structure):
+    """structure 明确不渲染的页（front/back matter keep=false + noise_ranges）。
+
+    用于 heading_coverage：印刷目次页（keep=false）上的 Stage1 text_level 条目是目录行，
+    不是正文标题，不应报 stage1_heading_lost。失败方向=不动作：字段异常一律跳过。
+    """
+    pages = set()
+    if not isinstance(structure, dict):
+        return pages
+    for key in ("front_matter", "back_matter"):
+        entries = structure.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("keep") is not False:
+                continue
+            start = _int_or_none(entry.get("page_start"))
+            end = _int_or_none(entry.get("page_end"))
+            if start is None or end is None or start > end:
+                continue
+            pages.update(range(start, end + 1))
+    noises = structure.get("noise_ranges")
+    if isinstance(noises, list):
+        for noise in noises:
+            if not isinstance(noise, dict):
+                continue
+            start = _int_or_none(noise.get("page_start"))
+            end = _int_or_none(noise.get("page_end"))
+            if start is not None and end is not None and start <= end:
+                pages.update(range(start, end + 1))
+            raw_pages = noise.get("pages")
+            if isinstance(raw_pages, list):
+                pages.update(p for p in (_int_or_none(x) for x in raw_pages)
+                             if p is not None)
+    return pages
+
+
+def _all_matter_pages(structure):
+    """front/back matter 全部页（不论 keep）：这些页的 Stage1 标题不参与"标题丢失"。
+
+    前后页在成品里由 structure label 承载（nav/章题），页内 Stage1 标题（书名页/
+    年譜小标题等）不是结构章题；失败方向=少报，不误报 stage1_heading_lost。
+    """
+    pages = set()
+    if not isinstance(structure, dict):
+        return pages
+    for key in ("front_matter", "back_matter"):
+        entries = structure.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            start = _int_or_none(entry.get("page_start"))
+            end = _int_or_none(entry.get("page_end"))
+            if start is None or end is None or start > end:
+                continue
+            pages.update(range(start, end + 1))
+    return pages
+
+
+def _stage1_top_y(item):
+    """Stage1 块的页内归一化 y0（0..1）；取不到返回 None。"""
+    bbox = item.get("bbox")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        y0 = float(bbox[1])
+    except (TypeError, ValueError):
+        return None
+    return y0 / 1000.0 if y0 > 1.0 else y0
+
+
+def _stage1_running_head_norms(content_list):
+    """Stage1 里出现为 header/footer/page_number 的文本归一集合（识别被误标 title 的运行头）。
+
+    defend 实证：索引页页眉 "Index" 在部分页被 OCR 标成 text_level=1；用同一文本在
+    header 类里出现过这一事实过滤（失败方向=少报）。
+    """
+    norms = set()
+    for item in content_list:
+        if not isinstance(item, dict) or item.get("type") not in _HEADER_TYPES:
+            continue
+        raw = item.get("text")
+        if not isinstance(raw, str):
+            continue
+        norm = _title_norm(_WS_RE.sub(" ", raw).strip())
+        if len(norm) >= _HEADING_MIN_CHARS:
+            norms.add(norm)
+    return norms
+
+
+def _stage1_heading_items(ctx, ignored_pages=None):
+    """Stage1 text_level>0 的标题项（保守过滤）；Stage1 缺失返回 None（软失败）。
+
+    过滤：header/footer/page_number 类型、image/table、结构层明确不渲染页
+    （keep=false/noise）、以及同文在 header 类出现过（页眉被误标标题）。
+    """
+    try:
+        stage1 = ctx.discover_stage1()
+    except (BcaError, OSError):
+        return None
+    content_list = stage1.get("content_list") or []
+    running_head_norms = _stage1_running_head_norms(content_list)
+    items = []
+    for index, item in enumerate(content_list):
+        if not isinstance(item, dict):
+            continue
+        level = item.get("text_level")
+        if isinstance(level, bool) or not isinstance(level, int) or level <= 0:
+            continue
+        if item.get("type") in _HEADER_TYPES or item.get("type") in ("image", "table"):
+            continue
+        page = _stage1_page(item)
+        raw = item.get("text")
+        if page is None or not isinstance(raw, str):
+            continue
+        if ignored_pages and page in ignored_pages:
+            continue
+        display = _WS_RE.sub(" ", raw).strip()
+        norm = _title_norm(display)
+        if len(norm) < _HEADING_MIN_CHARS or len(display) > _HEADING_MAX_CHARS:
+            continue
+        if display.endswith(tuple(_HEADING_END_CHARS)):
+            continue
+        if norm in running_head_norms:
+            # 仅当该标题项本身位于页面顶部（页眉位）才过滤：正文中与页眉同文的
+            # 真实标题（izuno p294 語注「伊豆の踊子」）必须保留为候选。
+            top_y = _stage1_top_y(item)
+            if top_y is not None and top_y <= _HEADING_TOP_MARGIN:
+                continue
+        items.append({
+            "index": index,
+            "page": page,
+            "text": display,
+            "norm": norm,
+        })
+    return items
+
+
+def _page_text_windows(blocks):
+    """同页非 image/table 块的 (合并文本, ids) 列表（含单块），用于拆字/竖排证据。"""
+    values = []
+    for block in blocks or []:
+        if not isinstance(block, dict) or block.get("type") in ("image", "table"):
+            continue
+        display = _block_display(block)
+        if display:
+            values.append((block, display))
+    windows = []
+    for block, display in values:
+        windows.append((display, [block.get("id")]))
+    for start in range(len(values)):
+        parts = []
+        ids = []
+        for end in range(start, min(start + _SPLIT_PARTS_MAX, len(values))):
+            block, display = values[end]
+            if len(display) > _SPLIT_PART_MAX:
+                break
+            parts.append(display)
+            ids.append(block.get("id"))
+            if len(parts) < 2:
+                continue
+            concat = "".join(parts)
+            if len(concat) > _SPLIT_TOTAL_MAX:
+                break
+            windows.append((concat, list(ids)))
+    return windows
+
+
+def _heading_coverage_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
+    tolerance = optional_int(params, "page_tolerance", 2, minimum=0)
+    notes = []
+    structure = None
+    try:
+        structure = ctx.structure
+    except BcaError as exc:
+        notes.append("structure 不可读（{}）：跳过目录比对".format(_clip(str(exc), 120)))
+    blocks = None
+    try:
+        blocks = ctx.popo_blocks
+    except BcaError as exc:
+        notes.append("popo_blocks 不可读（{}）：跳过标题比对".format(_clip(str(exc), 120)))
+    if blocks is None:  # 没有块表 → 无法做任何覆盖比对（软失败）
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"toc_entries": 0, "toc_entries_with_page": 0,
+                      "popo_titles": 0, "popo_title_groups": 0,
+                      "stage1_headings": 0, "page_tolerance": tolerance,
+                      "page_offset": 0, "page_offset_pairs": 0,
+                      "page_offset_agreement": 0},
+            "note": _HEADING_COVERAGE_NOTE + "本轮说明：" + "；".join(notes),
+        }
+
+    toc_entries = []
+    if isinstance(structure, dict):
+        raw_entries = structure.get("toc_entries")
+        if isinstance(raw_entries, list):
+            for index, entry in enumerate(raw_entries):
+                if not isinstance(entry, dict):
+                    continue
+                text = entry.get("text")
+                norm = _title_norm(text)
+                if not norm:
+                    continue
+                toc_entries.append({
+                    "index": index,
+                    "text": _clip(text, 160),
+                    "norm": norm,
+                    "page": _int_or_none(entry.get("page")),
+                    "level": _int_or_none(entry.get("level")),
+                })
+        else:
+            notes.append("structure.toc_entries 缺失")
+    if structure is not None and not toc_entries:
+        notes.append("目录条目为空（只做 Stage1↔标题比对）")
+    groups = _title_groups(blocks)
+    popo_titles = sum(1 for block in blocks
+                      if isinstance(block, dict) and block.get("type") == "title")
+    ignored_pages = _scan_ignored_pages(structure) | _all_matter_pages(structure)
+    headings = _stage1_heading_items(ctx, ignored_pages)
+    if headings is None:
+        notes.append("Stage1 缺失：跳过 stage1_heading_lost（只做目录↔标题比对）")
+    blocks_by_page = _popo_by_page(blocks)
+    candidates = []
+
+    def _entry_candidate(kind, severity, text, page, evidence, detail):
+        candidates.append({
+            "kind": kind, "severity": severity, "page": page, "text": text,
+            "evidence": evidence, "detail": detail,
+        })
+
+    # 1) 印刷目次 → popo 标题覆盖（两遍：先配对并推断页码基准偏移，再判页码矛盾）
+    matched_entries = []
+    for entry in toc_entries:
+        matched = [group for group in groups
+                   if _same_title(entry["norm"], group["norm"])]
+        page = entry["page"]
+        if not matched:
+            if page is None:
+                continue  # 无页码条目多为前言条目，失败方向=少报
+            _entry_candidate(
+                "toc_entry_without_heading", "high", entry["text"], page,
+                {"toc_text": entry["text"], "toc_page": page,
+                 "toc_level": entry["level"], "popo_ids": [], "popo_pages": [],
+                 "stage1_idx": None},
+                "印刷目次条目有页码，但 popo 里找不到对应标题块"
+                "（含竖排/振り仮名/拆字合并比对）")
+            continue
+        if page is None:
+            continue
+        best = min(matched, key=lambda group: (abs(group["page"] - page), group["page"]))
+        matched_entries.append((entry, matched, best))
+
+    # 页码基准推断：印刷目录页码 vs popo 扫描页可能存在整本书固定偏移
+    # （defend 实证：目录印 1/23/43…，popo 标题在扫描页 24/46/66…，偏移 +23）。
+    # 失败方向=少报：偏移不一致/样本不足 → 跳过 title_page_mismatch，不猜。
+    page_offset = 0
+    offset_note = ""
+    deltas = [best["page"] - entry["page"] for entry, _, best in matched_entries]
+    offset_pairs = len(deltas)
+    offset_agreement = 0
+    if offset_pairs >= 2:
+        freq = {}
+        for delta in deltas:
+            freq[delta] = freq.get(delta, 0) + 1
+        best_delta, best_count = max(freq.items(),
+                                     key=lambda item: (item[1], -abs(item[0])))
+        if best_delta == 0:
+            # 多数配对同页：按原页码直接比（0 偏移是默认口径，无需修正）
+            page_offset = 0
+            offset_agreement = best_count
+        elif best_count >= max(3, (offset_pairs + 1) // 2):
+            # 非零偏移必须有强多数证据才应用（防猜错方向造成假阳性）
+            page_offset = best_delta
+            offset_agreement = best_count
+            offset_note = ("目录页码与 popo 标题页码存在整书固定偏移 {:+d}"
+                           "（{}/{} 对一致），已按偏移比对".format(
+                               page_offset, best_count, offset_pairs))
+        else:
+            page_offset = None
+            offset_note = ("目录页码与 popo 标题页码偏移不一致（{}/{} 对）"
+                           "→ 跳过 title_page_mismatch（失败方向=不猜）".format(
+                               best_count, offset_pairs))
+    elif offset_pairs:
+        page_offset = None
+        offset_note = ("仅 1 对目录↔标题匹配，无法推断整书页码偏移 → "
+                       "跳过 title_page_mismatch（失败方向=不猜）")
+    if offset_note:
+        notes.append(offset_note)
+
+    for entry, matched, best in matched_entries:
+        page = entry["page"]
+        if page_offset is None:
+            continue  # 基准不可判定：少报
+        adj_page = page + page_offset
+        diff = abs(best["page"] - adj_page)
+        if diff > tolerance:
+            _entry_candidate(
+                "title_page_mismatch", "medium", entry["text"], page,
+                {"toc_text": entry["text"], "toc_page": page,
+                 "toc_page_adj": adj_page,
+                 "toc_level": entry["level"],
+                 "popo_ids": [group["ids"] for group in matched][:5],
+                 "popo_pages": [group["page"] for group in matched][:5],
+                 "stage1_idx": None},
+                "目录页码 p{}（按整书偏移 {} 折算 p{}）与最近标题块页码 p{} "
+                "相差 {} 页（容差 {}）".format(
+                    page, page_offset, adj_page, best["page"], diff, tolerance))
+        best_level = best.get("level")
+        if (entry["level"] is not None and entry["level"] > 0
+                and best_level is not None and best_level > 0
+                and entry["level"] != best_level and len(best["ids"]) == 1):
+            _entry_candidate(
+                "level_mismatch", "medium", entry["text"], page,
+                {"toc_text": entry["text"], "toc_page": page,
+                 "toc_level": entry["level"], "popo_ids": [best["ids"]],
+                 "popo_pages": [best["page"]], "stage1_idx": None},
+                "目录层级 level={} 与标题块 level={} 不一致".format(
+                    entry["level"], best_level))
+
+    # 2) Stage1 标题 → popo 标题覆盖（该页附近无标题、但同页有对应正文 → 被降为正文）
+    for heading in headings or []:
+        page = heading["page"]
+        nearby = [group for group in groups
+                  if abs(group["page"] - page) <= tolerance
+                  and _same_title(heading["norm"], group["norm"])]
+        if nearby:
+            continue
+        evidence = None
+        for text, ids in _page_text_windows(blocks_by_page.get(page, [])):
+            if _same_title(heading["norm"], _title_norm(text)):
+                evidence = (text, ids)
+                break
+        if evidence is None:
+            continue  # 同页没有对应文本：可能是运行头/OCR 噪声 → 少报
+        _entry_candidate(
+            "stage1_heading_lost", "high", heading["text"], page,
+            {"stage1_idx": heading["index"], "stage1_page": page,
+             "stage1_text": heading["text"], "popo_ids": evidence[1],
+             "popo_text": _clip(evidence[0], 120), "toc_text": None},
+            "Stage1 text_level>0 标题在该页 popo 里只有正文块（未成 title）")
+
+    candidates.sort(key=lambda item: (item["page"] or 0, item["kind"], item["text"]))
+    counts = {}
+    for candidate in candidates:
+        counts[candidate["kind"]] = counts.get(candidate["kind"], 0) + 1
+    capped = _cap_candidates(candidates, max_candidates)
+    note = _HEADING_COVERAGE_NOTE
+    if notes:
+        note = note + "本轮说明：" + "；".join(notes)
+    return {
+        "candidates": capped,
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {
+            "toc_entries": len(toc_entries),
+            "toc_entries_with_page": sum(
+                1 for entry in toc_entries if entry["page"] is not None),
+            "popo_titles": popo_titles,
+            "popo_title_groups": len(groups),
+            "stage1_headings": len(headings or []),
+            "tolerance": tolerance,
+            "page_offset": page_offset,
+            "page_offset_pairs": offset_pairs,
+            "page_offset_agreement": offset_agreement,
+            "total_pages": _popo_page_bounds(blocks)[1],
+        },
+        "note": note,
+    }
+
+
+# ---- latex_glyph ----------------------------------------------------------
+
+_LATEX_GLYPH_NOTE = (
+    "TeX 缺字形与字符损坏体检：tex/*.log 里的 'Missing character: There is no X in font ...' "
+    "按字符聚合计数（kind=missing_glyph，high）；tex/md/epub 文本里的 U+FFFD/U+FFFF/NUL "
+    "按（字符×来源）报 kind=corrupt_char（high，带行号/snippet）。include_text_formats=false "
+    "时只扫日志。无 tex/log 或产物缺失 → 空结果 + note 软失败；只读，不改任何产物。"
+)
+
+
+def _corrupt_char_runs(text):
+    """返回 {label: (count, first_index)}：U+FFFD / U+FFFF / NUL 各自计数与首次位置。"""
+    out = {}
+    for marker, label in (("\ufffd", "U+FFFD"), ("\uffff", "U+FFFF"), ("\x00", "NUL")):
+        count = text.count(marker)
+        if count:
+            out[label] = (count, text.find(marker))
+    return out
+
+
+def _line_of(text, index):
+    if index is None or index < 0:
+        return None
+    return text.count("\n", 0, index) + 1
+
+
+def _snippet_at(text, index, width=40):
+    if index is None or index < 0:
+        return ""
+    start = max(0, index - width)
+    end = min(len(text), index + width)
+    return _clip(_WS_RE.sub(" ", text[start:end]), 160)
+
+
+def _corrupt_candidates(fmt, label, text):
+    """单文本来源的损坏字符候选（每字符一条，聚合 count）。"""
+    out = []
+    for label_char, (count, index) in _corrupt_char_runs(text).items():
+        out.append({
+            "kind": "corrupt_char", "severity": "high", "char": label_char,
+            "count": count, "source": label, "line": _line_of(text, index),
+            "snippet": _snippet_at(text, index),
+            "detail": "{} 文本含损坏字符（{}）".format(fmt.upper(), label_char),
+        })
+    return out
+
+
+def _latex_glyph_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
+    include_text = optional_bool(params, "include_text_formats", True)
+    notes = []
+    candidates = []
+    tex_dir = ctx.workdir / "tex"
+    log_paths = []
+    if tex_dir.is_dir():
+        log_paths = sorted(path for path in tex_dir.glob("*.log") if path.is_file())
+    else:
+        notes.append("无 tex 目录")
+    missing = {}
+    for log_path in log_paths:
+        try:
+            raw = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            notes.append("日志不可读 {}: {}".format(_rel_path(ctx, log_path), exc))
+            continue
+        for line_no, line in enumerate(raw.splitlines(), start=1):
+            match = _MISSING_CHAR_RE.search(line)
+            if not match:
+                continue
+            char = match.group(1).strip()
+            if not char or len(char) > 4:
+                continue
+            item = missing.get(char)
+            if item is None:
+                font_match = _MISSING_FONT_RE.search(line)
+                missing[char] = {
+                    "kind": "missing_glyph", "severity": "high", "char": char,
+                    "count": 1, "source": _rel_path(ctx, log_path),
+                    "line": line_no, "snippet": _clip(line, 160),
+                    "detail": "xelatex Missing character（字体缺字形）" + (
+                        "；font=" + _clip(font_match.group(1), 60)
+                        if font_match else ""),
+                }
+            else:
+                item["count"] += 1
+    if tex_dir.is_dir() and not log_paths:
+        notes.append("tex 目录下无 *.log（未渲染）")
+    for char in sorted(missing, key=lambda item: (-missing[item]["count"], item)):
+        candidates.append(missing[char])
+    missing_occurrences = sum(item["count"] for item in missing.values())
+
+    text_targets = 0
+    if include_text:
+        targets = []
+        tex_path = _locate_newest(tex_dir, ".tex") if tex_dir.is_dir() else None
+        if tex_path is not None:
+            targets.append(("tex", _rel_path(ctx, tex_path), tex_path))
+        try:
+            md_path = _locate_md(ctx)
+        except BcaError:
+            md_path = None
+        if md_path is not None:
+            targets.append(("md", _rel_path(ctx, md_path), md_path))
+        try:
+            epub_path = _locate_epub(ctx)
+        except BcaError:
+            epub_path = None
+        if epub_path is not None:
+            targets.append(("epub", _rel_path(ctx, epub_path), epub_path))
+        for fmt, label, path in targets:
+            try:
+                if fmt == "epub":
+                    with zipfile.ZipFile(str(path)) as archive:
+                        for name in sorted(archive.namelist()):
+                            if not name.lower().endswith(
+                                    (".xhtml", ".html", ".htm", ".opf", ".ncx", ".css", ".txt", ".md")):
+                                continue
+                            text = archive.read(name).decode("utf-8", errors="replace")
+                            text_targets += 1
+                            candidates.extend(_corrupt_candidates(
+                                "epub", "{}#{}".format(label, name), text))
+                    continue
+                if fmt == "md" and path.is_dir():
+                    files = [path / "index.md"] + sorted(
+                        item for item in path.rglob("*.md") if item != path / "index.md")
+                    for item in files:
+                        if not item.is_file():
+                            continue
+                        text = item.read_text(encoding="utf-8", errors="replace")
+                        text_targets += 1
+                        candidates.extend(_corrupt_candidates(
+                            "md", _rel_path(ctx, item), text))
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                text_targets += 1
+                candidates.extend(_corrupt_candidates(fmt, label, text))
+            except (OSError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
+                notes.append("读取失败 {}: {}".format(label, exc))
+        if not targets:
+            notes.append("无可扫描文本产物（tex/md/epub 均缺失）")
+
+    counts = {}
+    for candidate in candidates:
+        counts[candidate["kind"]] = counts.get(candidate["kind"], 0) + 1
+    capped = _cap_candidates(candidates, max_candidates)
+    note = _LATEX_GLYPH_NOTE
+    if notes:
+        note = note + "本轮说明：" + "；".join(notes)
+    return {
+        "candidates": capped,
+        "counts": {"missing_glyph": counts.get("missing_glyph", 0),
+                   "corrupt_char": counts.get("corrupt_char", 0)},
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {
+            "tex_logs": [_rel_path(ctx, path) for path in log_paths],
+            "include_text_formats": include_text,
+            "text_targets": text_targets,
+            "missing_glyph_occurrences": missing_occurrences,
+        },
+        "note": note,
+    }
+
+
+# ---- cover_guard ----------------------------------------------------------
+
+_COVER_GUARD_NOTE = (
+    "封面守卫（check_format '三格式全都没有=consistent' 假绿的检查项侧）：检查 "
+    "EPUB（images/cover.jpg 条目 / content.opf cover-image 元数据 / 封面 xhtml）、"
+    "MD（cover.jpg 引用 + images/cover.jpg 文件）、TeX（includegraphics cover.jpg + "
+    "images/cover.jpg 文件）与源图（workdir/cover.jpg 或 run_dir/assets/cover.jpg）。"
+    "kinds：cover_missing_<fmt>（该格式成品有引用/文件缺失，high）/ cover_inconsistent"
+    "（三格式有的有封面有的没有，medium）/ cover_not_in_nav（封面 xhtml 存在但 nav 无入口，"
+    "low）/ cover_missing_source（三格式有封面但源图不在，下次重渲染可能丢封面，medium）。"
+    "无任何产物 → ok=true + note 软失败；只读。"
+)
+
+
+def _locate_soft(locator, ctx):
+    try:
+        return locator(ctx)
+    except BcaError:
+        return None
+
+
+def _cover_source_paths(ctx):
+    return [ctx.workdir / "cover.jpg", Path(ctx.run_dir) / "assets" / "cover.jpg"]
+
+
+def _md_cover_info(ctx, path):
+    info = {"format": "md", "file": _rel_path(ctx, path), "reference": False,
+            "image": False, "image_file": "", "line": None, "snippet": ""}
+    if path.is_dir():
+        label = _rel_path(ctx, path / "index.md")
+        image = path / "images" / "cover.jpg"
+        files = [path / "index.md"] + sorted(
+            item for item in path.rglob("*.md") if item != path / "index.md")
+    else:
+        label = _rel_path(ctx, path)
+        image = path.parent / "images" / "cover.jpg"
+        files = [path]
+    texts = []
+    try:
+        for item in files:
+            if item.is_file():
+                texts.append(item.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        info["error"] = "{}: {}".format(type(exc).__name__, exc)
+        return info
+    text = "\n".join(texts)
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if "cover.jpg" in line:
+            info["reference"] = True
+            info["line"] = line_no
+            info["snippet"] = _clip(line, 160)
+            break
+    info["file"] = label
+    info["image_file"] = _rel_or_empty(ctx, image)
+    info["image"] = image.is_file()
+    return info
+
+
+def _tex_cover_info(ctx, path):
+    info = {"format": "tex", "file": _rel_path(ctx, path), "reference": False,
+            "image": False, "image_file": "", "line": None, "snippet": ""}
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        info["error"] = "{}: {}".format(type(exc).__name__, exc)
+        return info
+    for line_no, line in enumerate(raw.splitlines(), start=1):
+        if "includegraphics" in line and "cover.jpg" in line:
+            info["reference"] = True
+            info["line"] = line_no
+            info["snippet"] = _clip(line, 160)
+            break
+    image = path.parent / "images" / "cover.jpg"
+    info["image_file"] = _rel_or_empty(ctx, image)
+    info["image"] = image.is_file()
+    return info
+
+
+def _epub_cover_info(ctx, path):
+    info = {"format": "epub", "file": _rel_path(ctx, path), "reference": False,
+            "image": False, "image_entry": "", "cover_xhtml": None,
+            "nav_has_cover": None, "opf_meta": False, "line": None, "snippet": ""}
+    try:
+        with zipfile.ZipFile(str(path)) as archive:
+            names = archive.namelist()
+            image_entry = next(
+                (name for name in names
+                 if name.lower().endswith("images/cover.jpg")), None)
+            opf_names = [name for name in names if name.lower().endswith(".opf")]
+            opf_raw = (archive.read(opf_names[0]).decode("utf-8", errors="replace")
+                       if opf_names else "")
+            opf_meta = bool(re.search(
+                r"cover-image|name\s*=\s*[\"']cover[\"']", opf_raw, re.I))
+            xhtml = [name for name in names
+                     if name.lower().endswith((".xhtml", ".html", ".htm"))]
+            cover_xhtml = next(
+                (name for name in xhtml if "cover" in name.lower()), None)
+            nav_names = [name for name in xhtml if "nav" in name.lower()]
+            nav_has_cover = None
+            if nav_names:
+                nav_raw = "\n".join(
+                    archive.read(name).decode("utf-8", errors="replace")
+                    for name in nav_names)
+                nav_lower = nav_raw.lower()
+                nav_has_cover = bool(
+                    "cover.jpg" in nav_lower
+                    or (cover_xhtml
+                        and Path(cover_xhtml).name.lower() in nav_lower))
+            info.update({
+                "reference": bool(image_entry) or opf_meta or cover_xhtml is not None,
+                "image": image_entry is not None,
+                "image_entry": image_entry or "",
+                "cover_xhtml": cover_xhtml,
+                "nav_has_cover": nav_has_cover,
+                "opf_meta": opf_meta,
+            })
+    except (zipfile.BadZipFile, OSError) as exc:
+        info["error"] = "{}: {}".format(type(exc).__name__, exc)
+    return info
+
+
+def _cover_guard_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 50, minimum=1)
+    notes = []
+    locations = {}
+    epub_path = _locate_soft(_locate_epub, ctx)
+    md_path = _locate_soft(_locate_md, ctx)
+    tex_path = _locate_soft(_locate_tex, ctx)
+    if epub_path is not None:
+        locations["epub"] = _epub_cover_info(ctx, epub_path)
+    if md_path is not None:
+        locations["md"] = _md_cover_info(ctx, md_path)
+    if tex_path is not None:
+        locations["tex"] = _tex_cover_info(ctx, tex_path)
+    if not locations:
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"formats_present": [], "artifacts": {}, "source_image": []},
+            "note": _COVER_GUARD_NOTE + "无 epub/md/tex 产物：跳过（软失败）",
+        }
+    candidates = []
+    for fmt in ("epub", "md", "tex"):
+        info = locations.get(fmt)
+        if info is None:
+            continue
+        if info.get("error"):
+            notes.append("{} 读取失败: {}".format(fmt, info["error"]))
+            continue
+        if not info["reference"]:
+            candidates.append({
+                "kind": "cover_missing_" + fmt, "severity": "high",
+                "format": fmt, "page": None, "file": info["file"],
+                "snippet": info.get("snippet") or "",
+                "detail": "{} 成品里没有 cover.jpg 引用/元数据".format(fmt.upper()),
+            })
+        elif not info["image"]:
+            candidates.append({
+                "kind": "cover_missing_" + fmt, "severity": "high",
+                "format": fmt, "page": None, "file": info["file"],
+                "snippet": info.get("snippet") or "",
+                "detail": "cover 引用/元数据存在，但 images/cover.jpg 文件缺失",
+            })
+    usable = [fmt for fmt in ("epub", "md", "tex")
+              if fmt in locations and not locations[fmt].get("error")]
+    patterns = {fmt: bool(locations[fmt]["reference"] and locations[fmt]["image"])
+                for fmt in usable}
+    if len(usable) >= 2 and len(set(patterns.values())) > 1:
+        candidates.append({
+            "kind": "cover_inconsistent", "severity": "medium",
+            "format": "/".join(usable), "page": None, "file": "",
+            "snippet": "",
+            "detail": "三格式封面不一致：{}".format(
+                "，".join("{}={}".format(fmt, "有" if patterns[fmt] else "无")
+                          for fmt in usable)),
+        })
+    epub_info = locations.get("epub")
+    if (epub_info is not None and not epub_info.get("error")
+            and epub_info.get("cover_xhtml")
+            and epub_info.get("nav_has_cover") is False):
+        candidates.append({
+            "kind": "cover_not_in_nav", "severity": "low",
+            "format": "epub", "page": None, "file": epub_info["file"],
+            "snippet": "",
+            "detail": "封面 xhtml（{}）存在但 nav 里没有封面入口".format(
+                epub_info["cover_xhtml"]),
+        })
+    source_paths = _cover_source_paths(ctx)
+    source_present = any(path.is_file() for path in source_paths)
+    if not source_present and any(patterns.values()):
+        candidates.append({
+            "kind": "cover_missing_source", "severity": "medium",
+            "format": "", "page": None, "file": "", "snippet": "",
+            "detail": "三格式有封面，但源图 workdir/cover.jpg 与 "
+                      "run_dir/assets/cover.jpg 都不存在（下次重渲染可能丢封面）",
+        })
+    counts = {}
+    for candidate in candidates:
+        counts[candidate["kind"]] = counts.get(candidate["kind"], 0) + 1
+    capped = _cap_candidates(candidates, max_candidates)
+    note = _COVER_GUARD_NOTE
+    if notes:
+        note = note + "本轮说明：" + "；".join(notes)
+    return {
+        "candidates": capped,
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {
+            "formats_present": usable,
+            "artifacts": {
+                fmt: {"file": locations[fmt]["file"],
+                      "cover_reference": bool(locations[fmt]["reference"]),
+                      "cover_image": bool(locations[fmt]["image"])}
+                for fmt in usable
+            },
+            "source_image": [str(path) for path in source_paths if path.is_file()],
+            "source_image_candidates": [str(path) for path in source_paths],
+            "max_candidates": max_candidates,
+        },
+        "note": note,
+    }
+
+
+# ---- jp_proofread ---------------------------------------------------------
+
+_JP_PROOFREAD_NOTE = (
+    "日文 OCR 校对（只报候选，需人工判断）：①年号年份越界 = 明治/大正/昭和/平成/令和 + "
+    "漢数字年份解析后 >64 或 =0（疑似掉首「一」，如 九〇一年）；②漢数字年份上下文里的"
+    "拉丁 O/o（如 昭和O九年、一九六O）与混入的阿拉伯 0；③段内「」『』只有闭引号没有开引号"
+    "（close-only，逐段候选，不是错误断言）。注：连续长引文/跨页引用/跨段对话的闭引号可能"
+    "合法，需看上下文；常见异体字等无确定性依据的混淆不报（不堆噪声）。高严重度在前；只读。"
+)
+
+_JP_ERA_YEAR_MAX = 64  # 昭和 64 年是已知最长年号年数；超过多为 OCR 掉字
+_JP_YEAR_CHARS = "〇零一二三四五六七八九元０-９0-9"
+_JP_DIGITS = {
+    "〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "元": 1,
+    "０": 0, "１": 1, "２": 2, "３": 3, "４": 4, "５": 5,
+    "６": 6, "７": 7, "８": 8, "９": 9,
+    "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5,
+    "6": 6, "7": 7, "8": 8, "9": 9,
+}
+_JP_ERA_RE = re.compile(
+    r"(明治|大正|昭和|平成|令和)([" + _JP_YEAR_CHARS + r"Oo]{1,4})(?=年|[）)])")
+_JP_WESTERN_RE = re.compile(
+    r"([" + _JP_YEAR_CHARS + r"Oo]{3,4})[（(](明治|大正|昭和|平成|令和)")
+
+
+def _jp_number(raw):
+    """漢数字/全角/ASCII 数字串 → int；含非数字字符（O 等）返回 None。"""
+    value = 0
+    for char in raw:
+        digit = _JP_DIGITS.get(char)
+        if digit is None:
+            return None
+        value = value * 10 + digit
+    return value
+
+
+def _jp_year_findings(text):
+    """返回年号/西历年候选 [(kind, severity, detail, extra)]（确定性模式，不猜）。"""
+    out = []
+    for match in _JP_ERA_RE.finditer(text):
+        era, raw = match.group(1), match.group(2)
+        if re.search(r"[Oo]", raw):
+            out.append(("latin_o_in_year", "high",
+                        "年号年份里出现拉丁 O/o（应为漢数字「〇」）：{}{}".format(era, raw),
+                        {"era": era, "year_text": raw}))
+            continue
+        if re.search(r"[0０]", raw):
+            out.append(("digit_in_kanji_year", "medium",
+                        "年号年份里混入阿拉伯数字 0：{}{}".format(era, raw),
+                        {"era": era, "year_text": raw}))
+            continue
+        value = _jp_number(raw)
+        if value is None:
+            continue
+        if value == 0 or value > _JP_ERA_YEAR_MAX:
+            out.append(("era_year_out_of_range", "high",
+                        "年号年份越界：{}{} = {}（疑似 OCR 掉首「一」或数字拼错）".format(
+                            era, raw, value),
+                        {"era": era, "year_text": raw, "year": value}))
+    for match in _JP_WESTERN_RE.finditer(text):
+        raw, era = match.group(1), match.group(2)
+        if re.search(r"[Oo]", raw):
+            out.append(("latin_o_in_year", "high",
+                        "西历漢数字年份里出现拉丁 O/o（应为「〇」）：{}（后面跟 {}）".format(
+                            raw, era),
+                        {"era": era, "year_text": raw}))
+            continue
+        if re.search(r"[0０]", raw):
+            out.append(("digit_in_kanji_year", "medium",
+                        "西历漢数字年份里混入阿拉伯数字 0：{}".format(raw),
+                        {"era": era, "year_text": raw}))
+            continue
+        value = _jp_number(raw)
+        if value is None:
+            continue
+        if len(raw) == 3:
+            out.append(("western_year_out_of_range", "high",
+                        "3 位漢数字年份 {} = {}（疑似掉首「一」/「二」，如 九〇一 应为 一九〇一）".format(
+                            raw, value),
+                        {"era": era, "year_text": raw, "year": value}))
+        elif len(raw) == 4 and not (1800 <= value <= 2100):
+            out.append(("western_year_out_of_range", "medium",
+                        "4 位漢数字年份 {} = {} 超出常见年谱范围（1800-2100）".format(
+                            raw, value),
+                        {"era": era, "year_text": raw, "year": value}))
+    return out
+
+
+def _jp_quote_counts(text):
+    return [{"pair": "「」", "open": "「", "close": "」"},
+            {"pair": "『』", "open": "『", "close": "』"}]
+
+
+def _jp_proofread_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
+    try:
+        blocks = ctx.popo_blocks
+    except BcaError as exc:
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"blocks_scanned": 0, "pages": 0,
+                      "max_candidates": max_candidates},
+            "note": _JP_PROOFREAD_NOTE + "popo_blocks 不可读（{}）：跳过（软失败）".format(
+                _clip(str(exc), 120)),
+        }
+    notes = []
+    candidates = []
+    blocks_scanned = 0
+    pages = set()
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in ("text", "page_footnote"):
+            continue
+        content = block.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        blocks_scanned += 1
+        page = _block_page(block)
+        if page is not None:
+            pages.add(page)
+        text = _display(content)
+        for kind, severity, detail, extra in _jp_year_findings(text):
+            candidate = {
+                "kind": kind, "severity": severity, "page": page,
+                "block_id": block.get("id"), "snippet": _clip(text, 160),
+                "detail": detail,
+            }
+            candidate.update(extra)
+            candidates.append(candidate)
+        for pair in _jp_quote_counts(text):
+            open_count = text.count(pair["open"])
+            close_count = text.count(pair["close"])
+            if close_count > open_count:
+                candidates.append({
+                    "kind": "close_only_quote", "severity": "low", "page": page,
+                    "block_id": block.get("id"), "snippet": _clip(text, 160),
+                    "pair": pair["pair"],
+                    "open_count": open_count,
+                    "close_count": close_count,
+                    "detail": "{} 只有闭引号 {} 个、开引号 {} 个"
+                              "（可能跨段/跨页引用，需人工判断）".format(
+                                  pair["pair"], close_count, open_count),
+                })
+    if blocks_scanned == 0:
+        notes.append("没有可校对的 text 块")
+    severity_rank = {"high": 0, "medium": 1, "low": 2}
+    candidates.sort(key=lambda item: (
+        severity_rank.get(item["severity"], 3),
+        item["page"] or 0,
+        item["block_id"] if isinstance(item["block_id"], int) else -1,
+        item["kind"],
+    ))
+    counts = {}
+    for candidate in candidates:
+        counts[candidate["kind"]] = counts.get(candidate["kind"], 0) + 1
+    capped = candidates[:max_candidates]  # 高严重度在前：截断也先保住年号类
+    note = _JP_PROOFREAD_NOTE
+    if notes:
+        note = note + "本轮说明：" + "；".join(notes)
+    return {
+        "candidates": capped,
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {"blocks_scanned": blocks_scanned,
+                  "pages": len(pages),
+                  "max_candidates": max_candidates},
+        "note": note,
+    }
+
+
+#: 规范 check 名与执行顺序（12 项；单 check 平铺旧契约，多 check 返回 results 分组）
 _READABILITY_CHECKS = (
     "running_head",
     "chapter_boundary",
@@ -1758,9 +2851,13 @@ _READABILITY_CHECKS = (
     "quote_pair",
     "quote",
     "readability_sample",
+    "heading_coverage",
+    "latex_glyph",
+    "cover_guard",
+    "jp_proofread",
 )
 
-#: 每个 check 接受的参数（其余参数拒绝；max_candidates 是三个结构巡检共享参数）
+#: 每个 check 接受的参数（其余参数拒绝；max_candidates 是候选列表共享参数）
 _CHECK_PARAMS = {
     "running_head": ("max_candidates",),
     "chapter_boundary": ("max_candidates",),
@@ -1770,6 +2867,10 @@ _CHECK_PARAMS = {
     "quote_pair": ("max_candidates",),
     "quote": ("formats", "pdf_path", "max_items"),
     "readability_sample": ("pages", "page_start", "page_end", "count"),
+    "heading_coverage": ("max_candidates", "page_tolerance"),
+    "latex_glyph": ("max_candidates", "include_text_formats"),
+    "cover_guard": ("max_candidates",),
+    "jp_proofread": ("max_candidates",),
 }
 
 #: check -> 实现函数（单项返回旧工具的完整契约）
@@ -1782,6 +2883,10 @@ _CHECK_IMPLS = {
     "quote_pair": _quote_pair_impl,
     "quote": _quote_impl,
     "readability_sample": _readability_sample_impl,
+    "heading_coverage": _heading_coverage_impl,
+    "latex_glyph": _latex_glyph_impl,
+    "cover_guard": _cover_guard_impl,
+    "jp_proofread": _jp_proofread_impl,
 }
 
 
@@ -1805,29 +2910,41 @@ def _readability_checks(params):
 
 @tool(
     name="readability_scan",
-    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~5 项——"
+    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~12 项——"
             "running_head 运行头/页码泄漏 / chapter_boundary 章节边界吞章 / "
             "note_block 连续注文块（N./[N]/①-⑳/a)）/ "
             "section_number_body 独立编号正文段 / paragraph_continuation 段末延续断段 / "
             "quote_pair 日文引号配对 / quote 引号方向 / "
-            "readability_sample 抽读 N 页 digest；"
+            "readability_sample 抽读 N 页 digest / heading_coverage 目录↔Stage1↔标题三方覆盖 / "
+            "latex_glyph TeX 缺字形与损坏字符 / cover_guard 封面三格式+源图守卫 / "
+            "jp_proofread 日文 OCR 校对（年号/拉丁 O/close-only 引号）；"
             "单 check 返回平铺旧契约，多 check 返回 results 分组",
     params={
         "checks": {"type": "list[str]", "required": True,
-                   "desc": "要跑的巡检项（可多选）：running_head / chapter_boundary / "
+                   "desc": "要跑的巡检项（可多选，共 12 项）：running_head / chapter_boundary / "
                            "note_block / section_number_body / paragraph_continuation / "
-                           "quote_pair / quote / readability_sample"},
+                           "quote_pair / quote / readability_sample / heading_coverage / "
+                           "latex_glyph / cover_guard / jp_proofread"},
         "max_candidates": {"type": "int", "required": False,
-                           "desc": "running_head/chapter_boundary/note_block：候选列表最多返回条数"
-                                   "（缺省各用原默认：running_head 60 / chapter_boundary 40 / "
-                                   "note_block 15；总数见各自 total）"},
+                           "desc": "候选列表最多返回条数（各 check 缺省：running_head 200 / "
+                                   "chapter_boundary 200 / note_block 100 / section_number_body 200 / "
+                                   "paragraph_continuation 400 / quote_pair 200 / heading_coverage 200 / "
+                                   "latex_glyph 200 / cover_guard 50 / jp_proofread 200）；cap 只影响返回条数，"
+                                   "total/counts 仍是全量（截断看 truncated；超出 cap 时按全量顺序均匀抽取，"
+                                   "back matter 也有代表；jp_proofread 按高严重度在前截断）"},
+        "page_tolerance": {"type": "int", "required": False, "default": 2,
+                           "desc": "仅 heading_coverage：标题/目录页码允许的页差（默认 2；超过才报 page_mismatch）"},
+        "include_text_formats": {"type": "bool", "required": False, "default": True,
+                                 "desc": "仅 latex_glyph：是否同时扫 tex/md/epub 文本里的 U+FFFD/U+FFFF/NUL"
+                                         "（默认 true；false 时只扫 tex/*.log 缺字形）"},
         "formats": {"type": "list[str]", "required": False,
                     "desc": "仅 quote：要巡检的格式列表，取值 epub/md/tex；缺省三种全查；"
                             "空列表仅在另给 pdf_path 时表示只扫 PDF"},
         "pdf_path": {"type": "str", "required": False,
                      "desc": "仅 quote：真值/成品 PDF 路径（给了才扫 PDF；相对路径按 cwd/workdir/run_dir 解析）"},
-        "max_items": {"type": "int", "required": False, "default": 20,
-                      "desc": "仅 quote：候选/信息列表最多返回条数（跨来源轮转取样；各检查总数见 counts）"},
+        "max_items": {"type": "int", "required": False, "default": 100,
+                      "desc": "仅 quote：候选/信息列表最多返回条数（默认 100；跨来源轮转取样；"
+                              "各检查总数见 counts）"},
         "pages": {"type": "list[int]", "required": False,
                   "desc": "仅 readability_sample：1-based 页码列表（显式指定要抽读的页）"},
         "page_start": {"type": "int", "required": False,
@@ -1841,16 +2958,18 @@ def _readability_checks(params):
         "checks": "list[str]：本次跑的 check（去重保序，回显）",
         # 单 check 平铺（向后兼容旧工具契约）
         "check": "str：仅单 check 时出现——该 check 的规范名",
-        "candidates": "list[...]：候选（running_head/chapter_boundary/note_block/quote，单 check 平铺）",
+        "candidates": "list[...]：候选（单 check 平铺；带 page/block_id/文件/snippet 证据）",
         "infos": "list[...]：只提示项（note_block/quote，单 check 平铺）",
-        "counts": "dict[check -> int]：各信号命中总数（单 check 平铺）",
-        "total": "int：候选总数（running_head/chapter_boundary/note_block，单 check 平铺）",
-        "truncated": "bool（单 check 平铺）",
-        "scope": "dict：扫描范围（单 check 平铺）",
+        "counts": "dict[kind -> int]：各信号命中数（单 check 平铺，全量）",
+        "total": "int：候选总数（单 check 平铺，cap 前全量）",
+        "truncated": "bool：候选数超过 cap（单 check 平铺）",
+        "scope": "dict：扫描范围/输入统计（单 check 平铺）",
         "note": "str：口径说明（单 check 平铺；多 check 时各 results 内自带 note）",
         "body_start/body_end/total_pages": "int（chapter_boundary 单 check 平铺）",
         "scanned": "dict（quote 单 check 平铺）",
         "sample/pages/summary": "（readability_sample 单 check 平铺；见旧契约）",
+        "evidence/kinds": "（heading_coverage 候选带 evidence{toc_text/popo_ids/stage1_idx}；"
+                          "latex_glyph/cover_guard/jp_proofread 候选带 kind/char 或 format/detail）",
         # 多 check
         "results": "dict[check -> 该 check 的完整旧契约 payload]（多 check 时）",
     },

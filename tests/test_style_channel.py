@@ -86,7 +86,7 @@ GOLDEN_UNITS = [{
 }]
 
 GOLDEN_MD = (
-    "# 第一章 测试\n\n正文第一段，带脚注标记[^1]。\n\n正文第二段。\n\n"
+    "## 第一章 测试\n\n正文第一段，带脚注标记[^1]。\n\n正文第二段。\n\n"
     "跨页续段 the\n\ncontinuation\n\n---\n\n[^1]: 注文甲。\n"
 )
 
@@ -623,11 +623,15 @@ class RealCopiesNoStyleTest(unittest.TestCase):
                         str(wd / "md" / "images"), lang=lang)
                     new = produced[0].read_text(encoding="utf-8")
                 # 2026-10-31 跨块段落/引号合并规则修复后，md 的段落换行会发生变化
-                # （内容字符不变）；逐字节守卫改为"去空白后内容完全一致"，仍能
-                # 抓住 style 通道对无 style 书的内容级影响。
+                # （内容字符不变）；A2 标题层级映射后标题的 # 数量也变化。
+                # 逐字节守卫改为"去标题记号+空白后内容完全一致"，仍能抓住
+                # style 通道对无 style 书的内容级影响。
+                def _content(text):
+                    return re.sub(r"\s+", "",
+                                  re.sub(r"(?m)^#{1,6}[ \t]*", "", text))
                 self.assertEqual(
-                    re.sub(r"\s+", "", old), re.sub(r"\s+", "", new),
-                    "%s: md 产物内容与旧版不一致（允许段落合并的空白差异）" % name)
+                    _content(old), _content(new),
+                    "%s: md 产物内容与旧版不一致（允许段落合并/标题层级差异）" % name)
                 tested.append(name)
         if not tested:
             self.skipTest("无 baci/born 真实副本（_regress 缺失）")

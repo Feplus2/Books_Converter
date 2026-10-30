@@ -1,4 +1,4 @@
-# bca/ — BCA 工具台 v0.2（第 5 场工具治理后）
+# bca/ — BCA 工具台 v0.3（第 5 场工具治理 + 阶段 A1 感官工具后）
 
 把"修一本书最后一公里"的动作封装成稳定 JSON 工具。本包不绑定任何 Agent 框架：
 内置 BCA 可直接调 Python 函数，外部 Agent 可经 CLI（将来 MCP）调用同一套工具。
@@ -13,7 +13,8 @@
 4. **每个工具必须有**：一句话语义、参数/返回契约、失败方向（不动作）、dry_run/备份/
    审计（写工具）、测试、README 条目；
 5. **模型面工具预算 ≈20 是参考线（防无限扩张），不是硬性 DoD**：质量（语义清晰、参数契约
-   自然、安全护栏、可测试、可发现）优先于数字。当前 22 个——其中 `diagnose`/`verify`、
+   自然、安全护栏、可测试、可发现）优先于数字。当前 **26 个**（阶段 A1 新增 4 个：
+   `pdf_read` / `structure_rebuild` / `popo_insert_text` / `structure_popo_nav_audit`）——其中 `diagnose`/`verify`、
    `check_format_consistency`/`compare_epub_text` 因语义/输入/返回不同而**保持独立**：
    硬塞 union 参数只会让契约变糊（详见 `_regress/agent-runs/bca-live-005/toolsmith/REPORT.md`）；
 6. **每场收尾审计**：`python -m bca list` 一遍，新增/合并/降级/删除都登记；工具目录牌
@@ -26,19 +27,20 @@
 | `context.py` | BcaContext：workdir / run_dir / 真值 PDF / Stage1 缓存定位、原子读写、审计日志 |
 | `registry.py` | @tool 注册器 + JSON 契约 + 参数校验（必填/未知参数）+ 统一错误包装 |
 | `cli.py` / `__main__.py` | `python -m bca list|describe|call`（stdout 统一 UTF-8） |
-| `pdf_tools.py` | 真值层：`pdf_text(mode=page|search)` + 跨模块共享的压白/折叠/校验助手 |
+| `pdf_tools.py` | 真值层：`pdf_text(mode=page|search)`、`pdf_read`（页级文字 + 可选 VLM OCR）+ 跨模块共享的压白/折叠/校验助手 |
 | `stage1_tools.py` | Stage1 原始 OCR 层：`stage1(mode=list|search)` |
 | `popo_tools.py` | Stage2 块层：`popo_list` / `popo_diff_stage1` |
 | `read_tools.py` | 跨层检索 `search_everywhere`、单页全景 `page_dossier`、书内事实 `extract_facts` |
-| `structure_tools.py` | `structure_get` / `structure_set`（结构树/目录/前后页） |
+| `structure_tools.py` | `structure_get` / `structure_set`（结构树/目录/前后页）/ `structure_rebuild`（整树确定性重建） |
 | `safety_tools.py` | `backup` + `snapshot(action=diff|rollback|list)`（写前快照、可回滚、可审计） |
-| `mutate_tools.py` | `popo_update(op=update|unescape)`（含 style 白名单）/ `popo_remove` / `popo_insert` |
+| `mutate_tools.py` | `popo_update(op=update|unescape)`（含 style 白名单）/ `popo_remove` / `popo_insert` / `popo_insert_text`（合成块） |
 | `render_tools.py` | `render_outputs(formats=[epub|md|tex])`、`render_page`（页图）；nav/validate 实现 |
 | `export_tools.py` | md/tex 导出内部实现（由 `render_outputs` 调用） |
 | `epub_read_tools.py` | `epub_inspect(mode=nav|validate|locate)`、`compare_epub_text`（两版正文对比） |
-| `format_tools.py` | `check_format_consistency`（EPUB/md/tex 三格式一致性体检） |
+| `format_tools.py` | `check_format_consistency`（EPUB/md/tex 三格式一致性体检；封面全缺=不一致；keep=false 页不参与比对） |
 | `diagnose_tools.py` | `diagnose`（判卷器体检）/ `verify`（改前改后验收） |
-| `scan_tools.py` | `readability_scan(checks=[...])`（运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读 8 项巡检） |
+| `scan_tools.py` | `readability_scan(checks=[...])`（12 项巡检：运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读/标题覆盖/TeX 缺字/封面守卫/日文校对） |
+| `audit_tools.py` | `structure_popo_nav_audit`（tree↔popo↔toc↔nav 四方一致性只读审计） |
 
 ## 统一契约
 
@@ -62,7 +64,7 @@ def pdf_text(ctx, params):
 - 所有输出必须 JSON-able、小、带证据定位（page / block_id / file / snippet）。
 - **失败方向 = 不动作**：拿不准就 ok=false / needs_human=true，绝不乱写、绝不丢内容。
 
-## 工具清单（22 个；预算 ≈20 参考线，质量优先）
+## 工具清单（26 个；预算 ≈20 参考线，质量优先）
 
 | # | 工具 | 作用 | 关键参数 → 返回 |
 |---|---|---|---|
@@ -84,12 +86,20 @@ def pdf_text(ctx, params):
 | 16 | `verify` | 改前/改后两份 exam 报告验收 | before/after/require_fixed → accepted/verdict/*_fixed |
 | 17 | `render_outputs` | 一次产出交付格式（先 EPUB 后 md/tex） | formats=[epub|md|tex]、dry_run、stem/md_*/tex_*/export_lang → epub/exports/produced |
 | 18 | `epub_inspect` | 只读检查/定位 EPUB | mode=nav(pages 无)/validate/locate(pages,block_ids,query,max_hits) → nav/valid+issues/blocks+summary |
-| 19 | `check_format_consistency` | 三格式一致性体检 | formats/include_titles/include_footnotes/include_cover/min_block_chars/max_samples → formats/cover/footnotes/consistent |
+| 19 | `check_format_consistency` | 三格式一致性体检（封面必须三格式全 present；keep=false/noise 页不参与比对） | formats/include_titles/include_footnotes/include_cover/min_block_chars/max_samples → formats/cover/footnotes/excluded/consistent |
 | 20 | `compare_epub_text` | 两版 EPUB 正文对比 | before/after/max_samples → real_loss/boundary/display_changes/content_preserved |
-| 21 | `readability_scan` | 可读性巡检（8 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample]、各 check 参数 → candidates/counts/results |
+| 21 | `readability_scan` | 可读性巡检（12 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample·heading_coverage·latex_glyph·cover_guard·jp_proofread]、各 check 参数 → candidates/counts/results |
 | 22 | `render_page` | 真值 PDF 页 → PNG（多模态读版式） | pages、dpi、bbox、mode=page·stitch·contact、cols、binarize、out_dir → images[{path,width,height,page_px}] |
+| 23 | `pdf_read` | 页级文字读取：文字层优先，扫描页可选 VLM OCR 兜底（只读） | pages、vlm、dpi、max_chars_per_page、min_text_chars → pdf/page_count/vlm/dpi/pages[{page,has_text,has_text_layer,chars,text,truncated,source,error?}]/notes |
+| 24 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts/backup/notes |
+| 25 | `popo_insert_text` | 插入 Stage1 不存在的合成块（如「一」「三」区切标题） | items[{page,content,type,level,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
+| 26 | `structure_popo_nav_audit` | 四方一致性只读审计（tree↔popo↔toc↔nav） | sources、epub_path、max_findings → sources/findings/counts/truncated/note |
 
 ## 旧工具 → 新工具迁移映射（第 5 场 32→22）
+
+> 阶段 A1（2026-10-31）22→26：新增 `pdf_read` / `structure_rebuild` / `popo_insert_text` /
+> `structure_popo_nav_audit` 四个**新能力**（不是旧工具合并/改名），准入依据见
+> `docs/BCA-研发闭环.md` 与 `docs/BCA-工具台-v0.md` §17；各自去重说明见下文「阶段 A1 新增工具」。
 
 | 旧工具（第 4 场） | 新工具与参数 | 能力保留说明 |
 |---|---|---|
@@ -108,9 +118,9 @@ def pdf_text(ctx, params):
 | `epub_locate(...)` | `epub_inspect(mode="locate", …)` | 返回契约不变 |
 | `check_format_consistency(...)` | `check_format_consistency(...)`（保持独立） | 原样保留（审计结论：与 compare_epub_text 语义不同） |
 | `compare_epub_text(...)` | `compare_epub_text(...)`（保持独立） | 原样保留 |
-| `running_head_scan(max_candidates)` | `readability_scan(checks=["running_head"], max_candidates)` | 单 check 平铺旧契约；缺省默认 60 |
-| `chapter_boundary_audit(max_candidates)` | `readability_scan(checks=["chapter_boundary"], …)` | 缺省默认 40 |
-| `note_block_scan(max_candidates)` | `readability_scan(checks=["note_block"], …)` | 缺省默认 15 |
+| `running_head_scan(max_candidates)` | `readability_scan(checks=["running_head"], max_candidates)` | 单 check 平铺旧契约；A1 起缺省默认 200（原 60） |
+| `chapter_boundary_audit(max_candidates)` | `readability_scan(checks=["chapter_boundary"], …)` | 缺省默认 200（原 40） |
+| `note_block_scan(max_candidates)` | `readability_scan(checks=["note_block"], …)` | 缺省默认 100（原 15） |
 | `quote_scan(formats,pdf_path,max_items)` | `readability_scan(checks=["quote"], …)` | 全保留 |
 | `readability_sample(pages,page_start,page_end,count)` | `readability_scan(checks=["readability_sample"], …)` | 全保留 |
 | `popo_unescape(ids,fields,reason,evidence,dry_run)` | `popo_update(op="unescape", …)` | 反转义规则/skipped 摘要/快照/审计全保留（text_tools.py 并入 mutate_tools.py） |
@@ -126,7 +136,7 @@ def pdf_text(ctx, params):
   nav/validate 拒收 locate 的过滤参数。
 - `render_outputs(formats=[epub|md|tex])`：同一批交付格式、同一份 structure/popo 输入；
   顺序固定"先 EPUB 后 md/tex"，一次调用让三格式同口径（防 md/tex 过期）。旧产物归档、可回滚。
-- `readability_scan(checks=[...])`：八项只读巡检共用"产物 + 证据定位 + 少报"口径；
+- `readability_scan(checks=[...])`：十二项只读巡检共用"产物 + 证据定位 + 少报"口径；
   **单 check 返回平铺旧契约**（向后兼容），多 check 返回 `results` 按 check 分组。
 - `popo_update(op=update|unescape)`：同一个写通道（popo_blocks.json + evidence + dry_run + 快照 + 审计）；
   op 决定字段改写 or 机械反转义。
@@ -153,6 +163,28 @@ def pdf_text(ctx, params):
   不够就降低单图页数或提高 dpi；
 - 只写 out_dir 预览图，不改任何产物（structure/popo/epub 均只读）。
 
+## 阶段 A1 新增工具（2026-10-31，审计 H1–H6 工具缺口）
+
+> 准入：docs/BCA-研发闭环.md（重复动作 ≥2 次 + 现有工具覆盖不了 + 契约稳定 + 沙盒内可执行 + 测试）；
+> 逐项准入证据与真实数据验证见 docs/BCA-工具台-v0.md §17 与 _regress/agent-runs/bca-a1-001/。
+
+- **pdf_read**：扫描书（izuno 全书无文字层）需要"页级重读后与成品 diff"，pdf_text 做不到
+  （只读文字层）、stage1 只读管线缓存；与 pdf_text 分工：pdf_text=文字层检索/比对，
+  pdf_read=页级读取 + 可选 VLM OCR 兜底。VLM 未配置/失败 → 该页 error + note，不编文字。
+- **structure_rebuild**：tree 旧化（审计 H3）需要"从 popo title + toc 整树重建"；与
+  structure_set 分工：structure_set=受控改单点（path 白名单），本工具=确定性整树重建
+  （无 path、不接受人工节点），契约不同保持独立。
+- **popo_insert_text**：Stage1 不存在的块（M1「一」「三」区切标题、审计 H1 語注小标题）
+  无法用 popo_insert（它只从 Stage1 原样插回）；本工具插合成块，evidence 必填、
+  同页同 type 同内容去重 skip、失败方向=不动作。
+- **structure_popo_nav_audit**：H3 四方不一致（tree/popo/toc/nav）需要一次性只读体检；
+  10 个 finding kind（幻影节点/标题缺失/页码层级矛盾/nav 重复与倒序等），纯只读不写审计。
+- **check_format_consistency 修复**：① 封面"三格式全缺=一致"假绿 → 必须三格式全 present
+  才 consistent，新增 all_missing/present_count/missing_formats；② 归一化误报（md pipe
+  table / tex dash 码点）；③ 排除面：front/back matter keep=false 与 noise_ranges 页
+  （封面 OCR/印刷目次等结构层明确不渲染内容）不参与文本/标题/脚注比对，见
+  `excluded`——izuno 修复后 missing 3/4/4 → 0/0/0、consistent=true（真实缺失为 0）。
+
 ## 风格通道（popo block `style` / `style_group`，第 5 场）
 
 - 数据面：popo block 可选 `style`（语义风格名）+ `style_group`（分组）；缺省=普通渲染，旧产物零影响；
@@ -163,10 +195,10 @@ def pdf_text(ctx, params):
   - 仍走 `dry_run`（默认 true）→ 真写前自动快照 → 审计日志，与其它写工具一致；
 - 模型侧判断依据/词汇表见 `docs/BCA-风格词汇.md`；拿不准不要标（失败方向=不动作）。
 
-## 可读性巡检（readability_scan，8 项 check）
+## 可读性巡检（readability_scan，12 项 check）
 
 判卷器（exam）覆盖"目录题/召回/残留"，但覆盖不了"读起来是否像一本正常的书"。
-`readability_scan(checks=[...])` 八项只读巡检，全部确定性、小输出（列表 cap + 总数），
+`readability_scan(checks=[...])` 十二项只读巡检，全部确定性、小输出（列表 cap + 总数），
 候选带 page / block_id / 文件 / 行号 / snippet 证据；**只报候选，绝不改盘**：
 
 | check | 对应旧工具 | 作用 |
@@ -178,10 +210,20 @@ def pdf_text(ctx, params):
 | `paragraph_continuation` | 新增（FIXLOG 078） | 段末延续标记（顿号/逗号/开引号）却断开成段 → 跨页/跨块断句候选 |
 | `quote_pair` | 新增（FIXLOG 078） | 段内日文/中文引号配对不平衡（「」『』“”‘’）→ 断引候选 |
 | `quote` | quote_scan | EPUB/md/tex（+可选 PDF）同侧弯引号/弯引号失衡/直弯混用/TeX 裸 ASCII 双引号 |
-| `readability_sample` | readability_sample | 按标题边界抽读 ≤20 页：title/首末正文段/flags → 可疑页清单 |
+| `readability_sample` | readability_sample | 按全书标题边界均匀抽读 ≤20 页（含 back matter）：title/首末正文段/flags → 可疑页清单 |
+| `heading_coverage` | 新增（阶段 A1） | 三方覆盖：印刷目录(structure.toc_entries) ↔ Stage1 text_level 标题 ↔ popo title；kinds=toc_entry_without_heading / stage1_heading_lost / title_page_mismatch / level_mismatch；保守归一（振り仮名括注/装饰符）+ 竖排拆字同页拼接；page_tolerance 可调；整书页码偏移推断（印刷页 vs 扫描页，如 defend +23）+ keep=false/页眉误标标题噪声过滤 |
+| `latex_glyph` | 新增（阶段 A1） | TeX 缺字形（tex/*.log `Missing character` 按字符聚合）+ tex/md/epub 文本 U+FFFD/U+FFFF/NUL → high；无产物软失败 |
+| `cover_guard` | 新增（阶段 A1） | 封面三格式 + 源图守卫：cover_missing_epub/md/tex（全缺=3×high，对应 check_format 旧假绿）、cover_inconsistent、cover_missing_source、cover_not_in_nav（L3 时序 bug 信号） |
+| `jp_proofread` | 新增（阶段 A1） | 日文 OCR 校对：年号年份越界 / 3 位漢数字年掉首「一」/ 拉丁 O 代替〇 / 汉字年里的阿拉伯 0 / close-only 引号（low）；只报候选，高严重度优先 |
+
+**cap 口径（阶段 A1 修复）**：默认 cap 提到"常见书全书不截断"水平——running_head /
+chapter_boundary / section_number_body / quote_pair / heading_coverage / latex_glyph /
+jp_proofread 200、note_block 100、cover_guard 50、paragraph_continuation 400、quote
+max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matter 有代表），`total`
+与 `counts` 仍是全量语义。修复前 cap 60 曾让 p308 年譜永远看不到（审计病例）。
 
 设计纪律（docs/BCA-工具台-v0.md §9.2）：只读、只报候选、失败方向=少报；
-修复仍由 dry_run 写工具完成（structure_set / popo_remove / popo_update 等）。
+修复仍由 dry_run 写工具完成（structure_set / popo_remove / popo_update / structure_rebuild / popo_insert_text 等）。
 
 ## 安全纪律
 
@@ -205,7 +247,7 @@ def pdf_text(ctx, params):
 ## CLI 示例
 
 ```bash
-.venv/Scripts/python.exe -m bca list                 # 22 个工具（count=22）
+.venv/Scripts/python.exe -m bca list                 # 26 个工具（count=26）
 .venv/Scripts/python.exe -m bca describe popo_update
 .venv/Scripts/python.exe -m bca call pdf_text \
     --workdir _regress/agent-runs/bca-live-001/baci \

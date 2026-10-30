@@ -4,6 +4,7 @@
 运行：.venv/Scripts/python.exe tests/test_stage3_export.py
 """
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -35,7 +36,8 @@ def _unit(kind="chapter", title="第一章 测试"):
 class TestMarkdown(unittest.TestCase):
     def test_basic_shapes(self):
         md = render_unit_md(_unit())
-        self.assertIn("# 第一章 测试", md)
+        # A2：单元标题默认 H2（书题才是 H1，见 TestMarkdownHeadingHierarchy）
+        self.assertIn("## 第一章 测试", md)
         self.assertIn("$E=mc^2$", md)                                  # 行内
         self.assertIn("$$H = \\sum_i p_i \\dot q_i - L \\qquad (3.47)$$", md)  # display
         self.assertIn("[^1]", md)                                      # 脚注引用
@@ -141,6 +143,13 @@ class TestTex(unittest.TestCase):
             self.assertIn("xeCJK", en)  # EN 也带 CJK 兜底（[插图：]占位符实测）
             # fontspec 必须先于 \IfFontExistsTF（EN preamble 顺序事故实测）
             self.assertLess(en.find("fontspec"), en.find("IfFontExistsTF"))
+            zh = export_tex([_unit()], Path(td), "zh", "测试书", "",
+                             full=True, lang="zh")[0].read_text(encoding="utf-8")
+            # A2 C-R1：三份 preamble 都把 U+25CB 归入 CJK 字符类
+            # （默认落西文字体 lmroman → TeX PDF 空白，izuno 年譜/版权页实测）
+            marker = '\\xeCJKDeclareCharClass{CJK}{"25CB}'
+            for lang, text in (("zh", zh), ("en", en), ("ja", ja)):
+                self.assertIn(marker, text, msg="%s preamble 缺 ○ 字符类" % lang)
 
     def test_sub_accent_atom(self):
         """E_\\bar\\nu → E_{\\bar{\\nu}}（QFT l.8272 Missing { 实测）。"""
@@ -571,6 +580,108 @@ class TestTexQuotes(unittest.TestCase):
         md = render_unit_md(self._unit('<p>"Society Must Be Defended"</p>'))
         self.assertIn('"Society Must Be Defended"', md)
         self.assertNotIn("`", md)
+
+
+# ---------------------------------------------------------------------------
+# A2（2026-10-31 渲染层修复）：md 标题层级
+#   书题唯一 H1 / front-back-编-章 H2 / 章内小节 H3+；编下章 H3（小节 H4）；
+#   分章形态每章独立文件：章题 H1、小节 H2；同名作品/章不重复 H1（内容保留）。
+# ---------------------------------------------------------------------------
+
+def _unit_parts(kind, title, parts, matter=None):
+    unit = {"kind": kind, "title": title, "title_display": title,
+            "parts": parts, "subs": []}
+    if matter is not None:
+        unit["matter"] = matter
+    return unit
+
+
+def _headings(md_text):
+    return [(len(m.group(1)), m.group(2))
+            for m in (re.match(r"^(#{1,6})\s+(.*)$", ln)
+                      for ln in md_text.splitlines()) if m]
+
+
+def _body_lines(md_text):
+    return [ln for ln in md_text.splitlines()
+            if ln.strip() and not re.match(r"^#{1,6}\s", ln)]
+
+
+class TestMarkdownHeadingHierarchy(unittest.TestCase):
+    """A2：md 标题层级映射（书题 H1 唯一、单元 H2、小节相对下移）。"""
+
+    _SECTION = "<h3>小节 甲</h3><p>小节正文。</p>"
+    _BODY = "<p>正文。</p>"
+
+    def test_single_file_hierarchy(self):
+        units = [
+            _unit_parts("chapter", "前页 甲", ["<h3>前页小节</h3>"], matter="front"),
+            _unit_parts("chapter", "第一章 乙", [self._SECTION]),
+            _unit_parts("chapter", "后页 丙", ["<h3>后页小节</h3>"], matter="back"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            md = export_markdown(units, Path(td), "书", "书题", "")[0].read_text(
+                encoding="utf-8")
+        heads = _headings(md)
+        self.assertEqual([t for lv, t in heads if lv == 1], ["书题"])
+        self.assertEqual([t for lv, t in heads if lv == 2],
+                         ["前页 甲", "第一章 乙", "后页 丙"])
+        self.assertEqual([t for lv, t in heads if lv == 3],
+                         ["前页小节", "小节 甲", "后页小节"])
+
+    def test_divider_chapter_nesting(self):
+        units = [
+            _unit_parts("divider", "第一部 编", ["<p>编引言。</p>"]),
+            _unit_parts("chapter", "第一章 甲", [self._SECTION]),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            md = export_markdown(units, Path(td), "书", "书题", "")[0].read_text(
+                encoding="utf-8")
+        heads = _headings(md)
+        self.assertEqual([t for lv, t in heads if lv == 2], ["第一部 编"])
+        self.assertEqual([t for lv, t in heads if lv == 3], ["第一章 甲"])
+        self.assertEqual([t for lv, t in heads if lv == 4], ["小节 甲"])
+
+    def test_title_level_parameter(self):
+        unit = _unit_parts("chapter", "章题", [self._SECTION])
+        md2 = render_unit_md(unit, title_level=2)
+        self.assertEqual(_headings(md2)[0], (2, "章题"))
+        self.assertIn((3, "小节 甲"), _headings(md2))
+        md3 = render_unit_md(unit, title_level=3)
+        self.assertEqual(_headings(md3)[0], (3, "章题"))
+        self.assertIn((4, "小节 甲"), _headings(md3))
+
+    def test_body_content_preserved_across_levels(self):
+        unit = _unit_parts("chapter", "章题", [self._SECTION])
+        rendered = {lv: render_unit_md(unit, title_level=lv) for lv in (1, 2, 3, 4)}
+        bodies = {lv: _body_lines(md) for lv, md in rendered.items()}
+        self.assertEqual(bodies[1], bodies[2])
+        self.assertEqual(bodies[2], bodies[3])
+        self.assertEqual(bodies[3], bodies[4])
+
+    def test_split_chapter_h1_and_sections_h2(self):
+        units = [_unit_parts("chapter", "第一章 甲", [self._SECTION])]
+        with tempfile.TemporaryDirectory() as td:
+            bundle = export_markdown(units, Path(td), "书", "书题", "",
+                                     split=True)[0]
+            chapter_md = next((bundle / "chapters").glob("*.md")).read_text(
+                encoding="utf-8")
+            index_md = (bundle / "index.md").read_text(encoding="utf-8")
+        heads = _headings(chapter_md)
+        self.assertEqual(heads[0], (1, "第一章 甲"))   # 独立文档：章题 H1
+        self.assertIn((2, "小节 甲"), heads)           # 小节降到 H2
+        self.assertIn("# 书题", index_md)              # 包级 index 书题 H1
+        self.assertIn("## 目录", index_md)
+
+    def test_duplicate_book_title_single_h1(self):
+        # 「两个 H1 伊豆の踊子」：书题 H1 + 同名作品/章 H2，内容保留（不删标题）
+        units = [_unit_parts("chapter", "同名书", [self._BODY])]
+        with tempfile.TemporaryDirectory() as td:
+            md = export_markdown(units, Path(td), "书", "同名书", "")[0].read_text(
+                encoding="utf-8")
+        self.assertEqual([t for lv, t in _headings(md) if lv == 1], ["同名书"])
+        self.assertIn("## 同名书", md)
+        self.assertIn("正文。", md)
 
 
 if __name__ == "__main__":

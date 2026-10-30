@@ -3,8 +3,12 @@
 """test_bca_scan_tools.py —— BCA 可读性巡检层（scan_tools）回归测试。
 
 第 5 场工具治理后只注册 1 个只读工具 readability_scan(checks=[...])，
-本文件按 check 组织断言（单 check 平铺旧契约，多 check 返回 results 分组）：
-  running_head / chapter_boundary / note_block / quote / readability_sample
+2026-10-31 阶段 A1 扩到 12 项 check；本文件按 check 组织断言（单 check 平铺旧契约，
+多 check 返回 results 分组）：
+  running_head / chapter_boundary / note_block / section_number_body /
+  paragraph_continuation / quote_pair / quote / readability_sample
+  （4 项阶段 A1 新 check —— heading_coverage / latex_glyph / cover_guard /
+  jp_proofread —— 的详细 fixture 在 tests/test_bca_scan_extra.py）
 
 三层夹具：
 1) 合成 "dirty" 小书（tempfile，6 页）：structure/popo/content_list/epub/md/tex/PDF
@@ -369,6 +373,18 @@ class TestScanRegistryContract(ScanFixtureBase):
                 self.assertIn("type", meta, (name, param_name))
                 self.assertIn("desc", meta, (name, param_name))
             self.assertGreaterEqual(len(payload["returns"]), 3, name)
+
+    def test_all_twelve_checks_dispatch(self):
+        # 注册表/文档同步：12 项 check 都能一次跑通（多 check 返回 results 分组）
+        from bca.scan_tools import _READABILITY_CHECKS
+        self.assertEqual(len(_READABILITY_CHECKS), 12)
+        result = self.call("readability_scan", {"checks": list(_READABILITY_CHECKS)})
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(set(result["results"]), set(_READABILITY_CHECKS))
+        for check, payload in result["results"].items():
+            self.assertIn("note", payload, check)
+            if check != "readability_sample":  # sample 契约是 pages/summary，不是候选列表
+                self.assertIn("candidates", payload, check)
 
     def test_unknown_param_is_readable_error(self):
         result = self.call("readability_scan", {"checks": ["running_head"], "bogus": 1})
@@ -811,10 +827,22 @@ class StructuralBodyChecksTest(unittest.TestCase):
         self.assertTrue(_quote_imbalance("そうでしょう。」"))
 
     def test_new_checks_registered(self):
-        from bca.scan_tools import _READABILITY_CHECKS, _CHECK_IMPLS
-        for name in ("section_number_body", "paragraph_continuation", "quote_pair"):
+        from bca.scan_tools import (
+            _CHECK_IMPLS, _CHECK_PARAMS, _READABILITY_CHECKS)
+        expected = ("section_number_body", "paragraph_continuation", "quote_pair",
+                    "heading_coverage", "latex_glyph", "cover_guard", "jp_proofread")
+        for name in expected:
             self.assertIn(name, _READABILITY_CHECKS)
             self.assertIn(name, _CHECK_IMPLS)
+            self.assertIn(name, _CHECK_PARAMS)
+        self.assertEqual(len(_READABILITY_CHECKS), 12)
+        # 新 check 的参数按契约注册（其余参数拒绝由 readability_scan 统一处理）
+        self.assertEqual(tuple(_CHECK_PARAMS["heading_coverage"]),
+                         ("max_candidates", "page_tolerance"))
+        self.assertEqual(tuple(_CHECK_PARAMS["latex_glyph"]),
+                         ("max_candidates", "include_text_formats"))
+        self.assertEqual(tuple(_CHECK_PARAMS["cover_guard"]), ("max_candidates",))
+        self.assertEqual(tuple(_CHECK_PARAMS["jp_proofread"]), ("max_candidates",))
 
 
 class TestDefendBaseline(unittest.TestCase):
@@ -947,6 +975,9 @@ class TestDefendBaseline(unittest.TestCase):
         self.call("readability_scan", {"checks": ["note_block"], })
         self.call("readability_scan", {"checks": ["quote"], })
         self.call("readability_scan", {"checks": ["readability_sample"], "pages": [24, 25, 26]})
+        # 阶段 A1 新增 4 项同样必须只读
+        for check in ("heading_coverage", "latex_glyph", "cover_guard", "jp_proofread"):
+            self.call("readability_scan", {"checks": [check]})
         after = {str(path): sha256_of(path) for path in targets}
         self.assertEqual(before, after)
 

@@ -10,15 +10,21 @@ format_audit(mode=...) 只会让两者契约都变糊。质量优先，故不合
 - 文本覆盖：popo 指定类型块归一后取前 40 字 needle，在各格式纯文本里找；
 - 标题：popo title 块是否出现在 EPUB nav anchor + h1-6、MD 标题行、TEX 标题命令实参里；
 - 脚注：popo page_footnote 块（归一 ≥10 字）在三种格式里是否都存在；
-- 封面：三格式是否都引用 cover.jpg。
+- 封面：三格式是否都引用 cover.jpg（include_cover=true 时**必须三格式全 present**
+  才判一致；三格式全缺或部分缺都判不一致，cover.all_missing / present_count /
+  missing_formats / detail 明确说明）；
+- 排除面：structure.front_matter/back_matter 中 keep=false 的页与 noise_ranges 页
+  （封面/印刷目次等明确不渲染的内容）不参与文本/标题/脚注比对，见 excluded。
 
 失败方向 = 不动作：某格式产物缺失/读不了只在该格式记 error，不抛；consistent 由
 各项计数汇总。只读，不写盘。
 
-近似口径（与 note 一致）：跨格式比对前统一归一——全角标点折半角、ASCII 大小写折叠、
-压掉全部空白、去 HTML 标签、去 LaTeX 上标/脚注引用标记；EPUB 正文排除 nav.xhtml
-（标题另查 nav anchor + h1-6）；MD 去图片/链接/标题符号/脚注引用；TEX 去命令名保留
-花括号实参、脚注正文单独计入、数学段做近似降级（\\times→× 等，保留数字与常见符号）、
+近似口径（与 note 一致）：跨格式比对前统一归一——全角标点折半角、dash/横线变体
+（—、―、─、－…）统一折成 "-"、ASCII 大小写折叠、压掉全部空白、去 HTML 标签、
+去 LaTeX 上标/脚注引用标记；EPUB 正文排除 nav.xhtml（标题另查 nav anchor + h1-6）；
+MD 去图片/链接/标题符号/脚注引用，并把 Markdown 表格语法（|---| 分隔行、行内 "|"）
+剥成单元格文本（否则 popo table 块会被误报缺失）；TEX 去命令名保留花括号实参、
+脚注正文单独计入、数学段做近似降级（\\times→× 等，保留数字与常见符号）、
 去注释行/换行命令/~。因此这是近似文本比对，不判标点宽度与数学排版差异。
 """
 
@@ -52,6 +58,8 @@ _MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _MD_HEAD_RE = re.compile(r"^[ \t]*#{1,6}[ \t]*", re.M)
 _MD_QUOTE_RE = re.compile(r"^[ \t]*>[ \t]?", re.M)
+#: Markdown 表格的分隔行字符集（|---| 行整行丢弃；行内 "|" 当单元格分隔符去掉）
+_MD_TABLE_CHARS = frozenset("|-: \t")
 
 #: 全角标点 -> 半角（跨格式比对时抹平排版差异）
 _PUNCT_MAP = str.maketrans({
@@ -59,6 +67,10 @@ _PUNCT_MAP = str.maketrans({
     "（": "(", "）": ")", "【": "[", "】": "]", "“": "\"", "”": "\"",
     "‘": "'", "’": "'", "、": ",", "—": "-", "–": "-", "～": "~",
     "·": ".", "\u3000": " ",
+    # dash/horizontal-bar 变体：popo 里可能是 U+2500「─」，TeX/md 渲染成 U+2014
+    # 「—」或 ASCII "-"；不统一会把同一句判成 missing（izuno id=2505 实证）。
+    "―": "-", "‐": "-", "‑": "-", "‒": "-", "−": "-",
+    "─": "-", "━": "-", "﹘": "-", "﹣": "-",
 })
 
 #: TEX 数学段近似降级用的符号表
@@ -153,6 +165,24 @@ def _footnote_needle(content):
 # MD / TEX 纯文本清洗
 # ---------------------------------------------------------------------------
 
+def _strip_md_table_syntax(text):
+    """去掉 Markdown 表格语法（表格分隔行 + 行内 "|"），保留单元格文本。
+
+    popo 的 table 块是 HTML（单元格文本直接相接），md 导出成 pipe table 后
+    单元格之间多 "|"、表头/分隔行多 "---"；不剥掉会让 table 块在跨格式比对中
+    被误报 missing（izuno id=3327 版权页表格实证）。失败方向=少报：只动表格行，
+    不删任何单元格文本（"|" 换成空格，normalize 随后压白）。
+    """
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if (stripped and set(stripped) <= _MD_TABLE_CHARS
+                and "|" in stripped and "-" in stripped):
+            continue  # 分隔行 |---| / |:--:| 无正文
+        lines.append(line.replace("|", " "))
+    return "\n".join(lines)
+
+
 def _clean_md(raw_text):
     text = _SCRIPT_RE.sub(" ", raw_text)
     text = _strip_tags(text)
@@ -162,6 +192,7 @@ def _clean_md(raw_text):
     text = _MD_NUM_REF_RE.sub(" ", text)
     text = _MD_HEAD_RE.sub(" ", text)
     text = _MD_QUOTE_RE.sub(" ", text)
+    text = _strip_md_table_syntax(text)
     return text
 
 
@@ -447,12 +478,90 @@ def _block_content(block):
     return content if isinstance(content, str) else ""
 
 
-def _coverage_blocks(popo_blocks, min_block_chars):
+#: structure 里"明确不渲染"的前/后页来源
+_MATTER_KEYS = ("front_matter", "back_matter")
+
+
+def _ignored_pages(structure):
+    """返回 structure 明确不渲染的扫描页集合（只读口径，不因脏数据扩大范围）。
+
+    - front_matter / back_matter 中 keep is False 的页（如封面、印刷目次：
+      由 nav 承载/有意略过，不参与三格式正文比对）；
+    - noise_ranges（blank_page 等噪音页）。
+    失败方向=不动作：字段缺失/类型异常一律跳过，绝不猜测扩大排除面。
+    """
+    pages = set()
+    if not isinstance(structure, dict):
+        return pages
+    for key in _MATTER_KEYS:
+        entries = structure.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("keep") is not False:
+                continue
+            start = entry.get("page_start")
+            end = entry.get("page_end")
+            if not _is_int(start) or not _is_int(end) or start > end:
+                continue
+            pages.update(range(start, end + 1))
+    noises = structure.get("noise_ranges")
+    if isinstance(noises, list):
+        for noise in noises:
+            if not isinstance(noise, dict):
+                continue
+            start = noise.get("page_start")
+            end = noise.get("page_end")
+            if _is_int(start) and _is_int(end) and start <= end:
+                pages.update(range(start, end + 1))
+            raw_pages = noise.get("pages")
+            if isinstance(raw_pages, list):
+                pages.update(p for p in raw_pages if _is_int(p))
+    return pages
+
+
+def _page_of(block):
+    return block.get("page") if isinstance(block, dict) else None
+
+
+def _split_ignored(blocks, ignored_pages):
+    """把落在 structure 明确不渲染页的块剔除；返回 (保留块, 剔除数)。"""
+    if not ignored_pages:
+        return blocks, 0
+    kept = []
+    excluded = 0
+    for block in blocks:
+        page = _page_of(block)
+        if _is_int(page) and page in ignored_pages:
+            excluded += 1
+            continue
+        kept.append(block)
+    return kept, excluded
+
+
+def _count_ignored_blocks(popo_blocks, ignored_pages):
+    """统计被排除的 popo 比对块数（BLOCK_TYPES 口径，用于 excluded 回显）。"""
+    if not ignored_pages:
+        return 0
+    count = 0
+    for block in popo_blocks:
+        if not isinstance(block, dict) or block.get("type") not in BLOCK_TYPES:
+            continue
+        page = _page_of(block)
+        if _is_int(page) and page in ignored_pages:
+            count += 1
+    return count
+
+
+def _coverage_blocks(popo_blocks, min_block_chars, ignored_pages=None):
     blocks = []
     for block in popo_blocks:
         if not isinstance(block, dict):
             continue
         if block.get("type") not in BLOCK_TYPES:
+            continue
+        page = _page_of(block)
+        if ignored_pages and _is_int(page) and page in ignored_pages:
             continue
         content = _block_content(block)
         if len(normalize(_strip_tags(content))) < min_block_chars:
@@ -516,9 +625,12 @@ _NOTE = (
     "数字与常见符号）、去注释行/换行命令/~。文本覆盖=popo 指定类型块归一后 ≥ "
     "min_block_chars 的前 40 字 needle；标题=每个格式的标题候选 exact 或（互相包含"
     "且较长一方 ≥6 字）；脚注=去掉上标/编号标记后的前 30 字 needle；封面=三格式是否"
-    "都引用 cover.jpg。各 missing 列表按 max_samples 截断，总数看 *_total。consistent = "
-    "所有被请求格式无 error 且文本覆盖/标题/脚注无缺失且封面一致；include_* 关闭的"
-    "检查项不参与 consistent。"
+    "都引用 cover.jpg（include_cover=true 时三格式必须全 present 才一致——全缺也判"
+    "不一致，见 cover.missing_formats / all_missing / detail）。各 missing 列表按 "
+    "max_samples 截断，总数看 *_total。structure.front_matter/back_matter 中 keep=false "
+    "的页与 noise_ranges 页（封面/印刷目次等明确不渲染的内容）不参与文本/标题/脚注"
+    "比对，排除范围见 excluded。consistent = 所有被请求格式无 error 且文本覆盖/标题/"
+    "脚注无缺失且封面一致；include_* 关闭的检查项不参与 consistent。"
 )
 
 
@@ -543,16 +655,30 @@ def _consistency_impl(ctx, params):
     max_samples = optional_int(params, "max_samples", 10, minimum=1)
 
     popo_blocks = ctx.popo_blocks
-    blocks = _coverage_blocks(popo_blocks, min_block_chars)
+    # structure 明确不渲染的页（前/后页 keep=false、noise_ranges）不参与比对：
+    # 否则封面 OCR/印刷目次等"有意略过"的块会被误报成三格式 missing（izuno 实证）。
+    # 失败方向=不动作：structure.json 缺失/不可读时不做排除（保持旧行为，只报真实比对）。
+    try:
+        structure = ctx.structure
+    except BcaError:
+        structure = None
+    ignored_pages = _ignored_pages(structure)
+    blocks = _coverage_blocks(popo_blocks, min_block_chars, ignored_pages)
     title_blocks = []
     for block in popo_blocks:
         if not isinstance(block, dict) or block.get("type") != "title":
+            continue
+        page = _page_of(block)
+        if ignored_pages and _is_int(page) and page in ignored_pages:
             continue
         if normalize(_LATEX_SUP_RE.sub("", _strip_tags(_block_content(block)))):
             title_blocks.append(block)
     footnote_blocks = []
     for block in popo_blocks:
         if not isinstance(block, dict) or block.get("type") != "page_footnote":
+            continue
+        page = _page_of(block)
+        if ignored_pages and _is_int(page) and page in ignored_pages:
             continue
         content = _block_content(block)
         if len(normalize(_strip_tags(content))) >= FOOTNOTE_MIN_CHARS:
@@ -616,11 +742,24 @@ def _consistency_impl(ctx, params):
             else:
                 cover[name] = {"present": bool(data.get("cover_present")),
                                "detail": data.get("cover_detail") or ""}
-    cover_consistent = False
-    if include_cover:
-        presents = [cover[name]["present"] for name in formats]
-        cover_consistent = len(set(presents)) <= 1
-    cover["consistent"] = cover_consistent
+        missing_formats = [name for name in formats
+                           if not cover[name]["present"]]
+        present_count = len(formats) - len(missing_formats)
+        cover["present_count"] = present_count
+        cover["missing_formats"] = missing_formats
+        cover["all_missing"] = present_count == 0
+        cover["consistent"] = not missing_formats
+        if missing_formats:
+            cover["detail"] = "封面缺失：{}{}".format(
+                "/".join(missing_formats),
+                "（三格式全缺）" if present_count == 0 else "（部分格式缺）")
+        else:
+            cover["detail"] = "三格式均引用 cover.jpg"
+    else:
+        cover["present_count"] = 0
+        cover["missing_formats"] = []
+        cover["all_missing"] = False
+        cover["consistent"] = False
 
     consistent = bool(formats)
     for name in formats:
@@ -640,12 +779,19 @@ def _consistency_impl(ctx, params):
                 consistent = False
                 break
     if consistent and include_cover:
-        consistent = cover_consistent
+        consistent = cover["consistent"]
 
     return {
         "formats": format_results,
         "cover": cover,
         "footnotes": footnotes,
+        "excluded": {
+            "structure_available": structure is not None,
+            "pages": sorted(ignored_pages),
+            "blocks": _count_ignored_blocks(popo_blocks, ignored_pages),
+            "reason": "structure.front_matter/back_matter keep=false 与 noise_ranges 页"
+                      "（明确不渲染：封面/印刷目次等）不参与文本/标题/脚注比对",
+        },
         "consistent": consistent,
         "note": _NOTE,
     }
@@ -656,7 +802,8 @@ def _consistency_impl(ctx, params):
 
 @tool(
     name="check_format_consistency",
-    summary="三格式（EPUB/md/tex）一致性体检：文本覆盖/标题/脚注/封面，暴露格式间不一致（P5/P3a）",
+    summary="三格式（EPUB/md/tex）一致性体检：文本覆盖/标题/脚注/封面（封面必须三格式全 present），"
+            "暴露格式间不一致（P5/P3a；封面全缺不再假绿）",
     params={
         "formats": {"type": "list[str]", "required": False,
                     "default": ["epub", "md", "tex"],
@@ -676,9 +823,13 @@ def _consistency_impl(ctx, params):
         "formats": "dict{epub|md|tex: {source, blocks_checked, missing_blocks_total, "
                    "missing_blocks:[{id,page,type,snippet}], missing_titles_total, "
                    "missing_titles:[{page,text}], error}}",
-        "cover": "dict{checked, epub|md|tex: {present, detail}, consistent}",
+        "cover": "dict{checked, epub|md|tex: {present, detail}, present_count, "
+                 "missing_formats, all_missing, consistent, detail}（include_cover=true 时"
+                 "三格式全 present 才 consistent；全缺/fail 见 all_missing/detail）",
         "footnotes": "dict{checked, expected_total, epub|md|tex: {found, missing_total, "
                      "missing_samples:[{id,page,snippet}]}}",
+        "excluded": "dict{pages:[int], blocks:int, reason:str}：structure 明确不渲染"
+                    "（前/后页 keep=false、noise_ranges）的页与块，不参与比对",
         "consistent": "bool：所有被请求格式无 error、无 missing、脚注齐全、封面一致",
         "note": "str：比较口径说明",
     },

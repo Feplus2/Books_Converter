@@ -1,6 +1,51 @@
-# HANDOFF — 入口（更新于 2026-10-31 第 6 场收尾）
+# HANDOFF — 入口（更新于 2026-10-31 阶段 A2 交付后；A1 见下）
+
+**阶段 A2 已交付（2026-10-31，待 A3 fresh-context 独立巡检复验）**：
+- 隔离 run `_regress/agent-runs/bca-prod-002`（v2 基线 bca-prod-001 原样保留）；4 个 fresh-context
+  分析员只读取证 → BCA 工具写修复（全程 backup/dry_run/审计）。
+- 修复：H1 注/語注五小标题、H2 乙女の港 10 内部章+断引、H5 缺字（页→頁/○→〇/OCR 勘误+U+25CB 字符类）、
+  H6 年譜 p307-310 VLM+页图复核（19 掉首「一」等）、M1 一/三、M2/M3、L1 md 层级、L2 日文标签、L3 封面进 nav。
+- 渲染层 4 处窄修（FIXLOG 081-084）：md 层级、封面 nav、○ 字符类、前后页文本与 popo 同步。
+- 最终：audit **0**（v2 19/high8）；heading_coverage 1（p217 检查项 FP）；latex_glyph 0；cover_guard 0；
+  jp_proofread 38（high 0）；check_format 0/0/0；EPUB nav 35 valid/broken 0；md 1×H1/12×H2/22×H3；
+  TeX Missing 0；PDF 233 页无 NUL/FFFD；qc 🟡（missing_real 1 解释项）；内容守恒 md 精确对账通过。
+- 验收包：**output/BCA验收-阶段A2-izuno-v3-2026-10-31/**（PDF 233 页 + EPUB + md + 00-验收说明 +
+  A2-FINDINGS + RUNLOG + evidence）。交付报告：docs/BCA-阶段A2-交付-2026-10-31.md。
+- **A3 已完成（2026-10-31）**：fresh-context 独立巡检 **ACCEPT-WITH-FIXES，高严重度 0 条**；内容守恒
+  unexplained=0；三格式/PDF 亲读通过；报告 _regress/agent-runs/bca-a3-001/verify/AUDIT-A3.md（含在验收包）。
+  medium 挂账：断引残留 71 处（v2 73→v3 71；文本完整不丢内容）→ 作为 A4/阶段 B 前置质量项书面挂账。
+- **下一轮（阶段 B）**：2–3 本新书（无 gold、无用户提示）的 BCA 自主修复验证；B2 汉语语义学怪图/错字符
+  专项（局部重 OCR/bbox 裁图/多模态读译）；B3 自主度统计与沉淀。
+- 残余/挂账：O1 p2 整页肖像图三格式全丢（Stage1 版面检测范围，新发现）；heading_coverage p217 FP；
+  jp close-only 38 low；C-R2 通用 CJK fallback 待开发者批准。未 commit（AGENTS）。
+
+# HANDOFF — 入口（更新于 2026-10-31 第 6 场收尾；阶段 A1 交付后补充）
+
+**阶段 A1 已交付（2026-10-31，待独立 verifier 复核后进入 A2）**：
+- 开发者口径（2026-10-31）：A1 八项工具/检查项**全批**；izuno 验收标准=**高严重度清零**；
+  readability prop 放阶段 C；**A 先工具后产品修复**；产品化整体后置。
+- 交付：pdf_read（文字层+VLM OCR）/ structure_rebuild（整树重建）/ popo_insert_text（合成块如「一」「三」）/
+  structure_popo_nav_audit（tree↔popo↔toc↔nav 四方只读审计）；readability_scan 新增
+  heading_coverage / latex_glyph / cover_guard / jp_proofread，checks 8→12、工具面 22→26；
+  另修 readability caps/抽样（back matter 不再被 cap 吞）与 check_format_consistency 封面假绿/
+  归一化误报/keep=false 排除面（izuno missing 3/4/4→0/0/0）。
+- 验证：bca 15 个测试文件 **468 tests 全绿**（基线 323）；独立 verifier **ACCEPT**
+  （初判 ACCEPT-WITH-FIXES，must-fix 5 文档 + R1/R2 已闭环；84/84 探测 PASS、数字独立复算一致；
+  verdict + delta 见 _regress/agent-runs/bca-a1-001/verify/{A1_VERDICT.md,A1_VERDICT_DELTA.md}）；
+  izuno 真实产物只读跑 8 项 + 6 文件
+  sha256 守卫，证据 `_regress/agent-runs/bca-a1-001/evidence/realdata_summary.json`。
+- 交付报告：**docs/BCA-阶段A1-交付-2026-10-31.md**（逐项契约/测试/真实数据/集成决策/残余）；
+  工具台 §17；FIXLOG 080。
+- **下一轮（A2：izuno 产品修复）**：H1 語注边界/五小标题（popo_insert_text + structure_set/structure_rebuild）；
+  H2 乙女の港章题提升与拆字/断引（popo_update + heading_coverage 定位）；H5 页→頁/○→〇/化粧/糸/五/
+  字体 fallback（latex_glyph + popo_update）；H6 年譜 p307-310 看图/VLM 重读+年号校验（pdf_read +
+  render_page + jp_proofread）；M1「一」「三」区切标题；M2/M3 OCR 错字；L1-L3 渲染层/标签/nav。
+  标准=**高严重度清零**；完成后再做 A3 fresh-context 独立巡检 + v3 验收包（含 TeX→PDF）。
+- 证据/run 目录：_regress/agent-runs/bca-a1-001/（evidence、verify 由独立 verifier 写）。
+- 未 commit（AGENTS：未获明确要求不 commit）。
 
 **第 6 场已收尾并 commit（主提交 `36bc8db`，工作树 clean；交接/交付文档随其后一小提交入库，见 git log -2）**：
+（主提交 `36bc8db`，工作树 clean；交接/交付文档随其后一小提交入库，见 git log -2）**：
 - 规则层 R1–R5 + P2-B/P1-B' 收口并**冻结**（方向 §13；FIXLOG 077）；verifier 独立复核 **ACCEPT 50/50 required PASS**（_regress/agent-runs/bca-live-006/verify/ROUND6_RULES_VERDICT.md）。
 - **BCA 产品态验证（伊豆の踊子）执行完成，待开发者验收**：验收包 `output/BCA验收-第六场-规则层与BCA验证-2026-10-31/` —— **先看 PDF**：`伊豆の踊子-修复后.pdf`（TeX 两遍 xelatex，237 页）；EPUB/md 对照；`00-验收说明.md` + FINDINGS/RUNLOG + ROUND6 verdict。
 - **新验收约定**：DSH→开发者验收包含 TeX→PDF（工具台 §15.1）；**产品交付给用户仍是 EPUB/MD/TeX 可选，不强制 PDF**；PDF 字体告警如实写说明（本轮「○」「页」缺字形，非内容丢失）。

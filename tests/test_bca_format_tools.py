@@ -6,13 +6,21 @@
   - EPUB 少一条 page_footnote（md/tex 有）-> footnotes.epub.missing_total≥1；
   - md 少一个 popo 文本块 -> md.missing_blocks 命中；
   - EPUB 少一个 title（nav + 标题标签都没有）-> missing_titles 命中；
-  - 封面只有 md/tex 有 -> cover.consistent=false；
+  - 封面只有 md/tex 有 -> cover.consistent=false（部分缺，missing_formats 明确）；
+  - 封面三格式全缺 -> cover.consistent=false 且 cover.all_missing=true（旧版假绿回归）；
   - 某格式文件缺失 -> 该格式 error、consistent=false 但不抛；
   - max_samples 截断（12 条缺失 -> total=12，samples≤max_samples）；
   - min_block_chars / include_* / formats 子集 / 默认参数 / 未知格式。
+归一化口径正反例（真实数据驱动，见 _regress/agent-runs/bca-a1-001/evidence/format-normalization.md）：
+  - Markdown pipe table 语法（|---| 分隔行、行内 "|"）剥掉后，popo table 块不再误报；
+  - dash/横线变体（popo U+2500「─」vs TeX U+2014「—」）统一折 "-" 后不再误报；
+  - 真缺失（正文里根本没有该句）仍照常报 missing（防归一化过宽）。
 末尾真实只读集成（目录不存在自动 skipTest）：
   - baci live-002：EPUB 缺前页 7 条 page_footnote（P5 证据），md/tex 齐全；
   - born / defend live-003：冒烟（三格式可读、脚注齐全、封面一致）；
+  - izuno 真实产物：归一化修复后 md/tex 各只剩 3 条真缺失（id 2/12/13，均属
+    front_matter keep=false 的有意略过页），id=3327（md 表格）/2505（tex dash）
+    两条误报消失；调用前后产物 sha256 不变；
   - 调用前后产物 sha256 不变（只读）。
 
 运行：
@@ -164,12 +172,12 @@ def build_tex(path, blocks, omit_ids=(), cover=True):
 
 def build_book(root, name="book", *, popo=None, epub_omit=(), md_omit=(),
                tex_omit=(), epub_cover=True, md_cover=True, tex_cover=True,
-               drop_md=False, drop_tex=False):
+               drop_md=False, drop_tex=False, structure=None):
     base = root / name
     base.mkdir(parents=True)
     blocks = popo if popo is not None else BASE_POPO
     write_json(base / "popo_blocks.json", blocks)
-    write_json(base / "structure.json", {
+    write_json(base / "structure.json", structure or {
         "engine": "hybrid",
         "metadata": {"title": "合成书", "language": "zh"},
         "front_matter": [], "back_matter": [], "noise_ranges": [],
@@ -274,9 +282,70 @@ class TestFormatScenarios(FormatConsistencyTestBase):
             self.assertEqual(result["footnotes"][name]["found"], 2, name)
             self.assertEqual(result["footnotes"][name]["missing_total"], 0, name)
         self.assertTrue(result["cover"]["consistent"])
+        self.assertEqual(result["cover"]["present_count"], 3)
+        self.assertEqual(result["cover"]["missing_formats"], [])
+        self.assertFalse(result["cover"]["all_missing"])
         for name in ("epub", "md", "tex"):
             self.assertTrue(result["cover"][name]["present"], name)
         self.assertIn("近似", result["note"])
+
+    def test_keep_false_pages_excluded_from_coverage(self):
+        """structure 明确不渲染的页（封面/印刷目次 keep=false、noise 页）不参与比对。
+
+        旧行为会把"结构层有意略过"的封面 OCR/目次表格报成三格式 missing（izuno
+        实证 id=2/12/13）；修复后这些块进入 excluded，不再产生假阳性。
+        """
+        structure = {
+            "engine": "hybrid",
+            "metadata": {"title": "合成书", "language": "zh"},
+            "front_matter": [
+                {"type": "cover", "label": "封面",
+                 "page_start": 1, "page_end": 1, "keep": False},
+                {"type": "toc", "label": "目次",
+                 "page_start": 2, "page_end": 2, "keep": False},
+            ],
+            "back_matter": [],
+            "noise_ranges": [{"type": "blank_page", "pages": [7]}],
+            "toc_entries": [],
+            "popo_blocks_file": "popo_blocks.json",
+        }
+        kept = [
+            {"id": 1, "page": 3, "type": "title",
+             "content": "第三章 只渲染这一章", "level": 1, "title_level": 1},
+            {"id": 2, "page": 3, "type": "text",
+             "content": "这一段正文会出现在三种格式里，用于覆盖检查。", "level": -1},
+        ]
+        ignored = [
+            {"id": 101, "page": 1, "type": "text",
+             "content": "封面上的书名与作者文字足够长，但结构层有意不渲染。", "level": -1},
+            {"id": 102, "page": 2, "type": "table",
+             "content": "<table><tr><td>●目次条目一……八</td></tr></table>", "level": -1},
+        ]
+        book = self.make_book(popo=kept, structure=structure)
+        # 模拟：popo 块表里仍有 keep=false 页的块，但三格式产物按 structure 略过
+        write_json(book / "popo_blocks.json", kept + ignored)
+        result = self.call_book(book)
+        for name in ("epub", "md", "tex"):
+            self.assertEqual(result["formats"][name]["missing_blocks_total"], 0, name)
+        self.assertTrue(result["consistent"])
+        self.assertTrue(result["excluded"]["structure_available"])
+        self.assertEqual(result["excluded"]["pages"], [1, 2, 7])
+        self.assertEqual(result["excluded"]["blocks"], 2)
+        self.assertIn("keep=false", result["excluded"]["reason"])
+
+    def test_kept_page_missing_still_reported(self):
+        """排除面只限 structure 明确不渲染的页；保留页的缺失仍必须报。"""
+        book = self.make_book()
+        write_json(book / "popo_blocks.json", BASE_POPO + [
+            {"id": 99, "page": 5, "type": "text",
+             "content": "这一页不在任何 keep=false 区间里，三格式都没有它。", "level": -1},
+        ])
+        result = self.call_book(book)
+        self.assertFalse(result["consistent"])
+        self.assertEqual(result["excluded"]["pages"], [])
+        for name in ("epub", "md", "tex"):
+            self.assertEqual(result["formats"][name]["missing_blocks_total"], 1, name)
+            self.assertEqual(result["formats"][name]["missing_blocks"][0]["id"], 99)
 
     def test_default_params_work(self):
         book = self.make_book()
@@ -322,9 +391,28 @@ class TestFormatScenarios(FormatConsistencyTestBase):
         self.assertFalse(result["consistent"])
         cover = result["cover"]
         self.assertFalse(cover["consistent"])
+        self.assertFalse(cover["all_missing"])
+        self.assertEqual(cover["present_count"], 2)
+        self.assertEqual(cover["missing_formats"], ["epub"])
+        self.assertIn("epub", cover["detail"])
         self.assertFalse(cover["epub"]["present"])
         self.assertTrue(cover["md"]["present"])
         self.assertTrue(cover["tex"]["present"])
+
+    def test_cover_all_missing_is_inconsistent(self):
+        # 旧口径 len(set(presents))<=1 把"三格式全缺"判成一致（假绿）；
+        # 修复后封面必须三格式全 present 才 consistent。
+        book = self.make_book(epub_cover=False, md_cover=False, tex_cover=False)
+        result = self.call_book(book)
+        self.assertFalse(result["consistent"])
+        cover = result["cover"]
+        self.assertTrue(cover["all_missing"])
+        self.assertFalse(cover["consistent"])
+        self.assertEqual(cover["present_count"], 0)
+        self.assertEqual(cover["missing_formats"], ["epub", "md", "tex"])
+        self.assertIn("三格式全缺", cover["detail"])
+        for name in ("epub", "md", "tex"):
+            self.assertFalse(cover[name]["present"], name)
 
     def test_missing_format_file_is_error_not_raise(self):
         book = self.make_book(drop_md=True)
@@ -395,7 +483,10 @@ class TestFormatScenarios(FormatConsistencyTestBase):
         result = self.call_book(book, {"formats": ["md", "epub"]})
         self.assertTrue(result["consistent"])
         self.assertEqual(set(result["formats"]), {"epub", "md"})
-        self.assertEqual(set(result["cover"]), {"checked", "consistent", "epub", "md"})
+        self.assertEqual(set(result["cover"]),
+                         {"checked", "consistent", "epub", "md",
+                          "present_count", "missing_formats", "all_missing",
+                          "detail"})
         self.assertEqual(set(result["footnotes"]),
                          {"checked", "expected_total", "epub", "md"})
 
@@ -430,6 +521,72 @@ class TestTexQuoteLigature(unittest.TestCase):
         self.assertIn('"book"', text)
         self.assertIn("Foucault's", text)
         self.assertIn("'quoted'", text)
+
+
+class TestNormalizationFixes(unittest.TestCase):
+    """归一化误报修复正反例（证据：_regress/agent-runs/bca-a1-001/evidence/
+    format-normalization.md）。
+
+    - md pipe table 语法（|---| 分隔行、行内 "|"）打断 popo table 块的 needle
+      连续性 -> 误报；剥掉后命中；
+    - popo 的 U+2500「─」与 TeX 的 U+2014「—」是同一条横线 -> 折成 "-" 后命中；
+    - 正文里确实没有该句时仍必须报 missing（防归一化过宽）。
+    """
+
+    def test_md_pipe_table_syntax_stripped(self):
+        mod = bca.format_tools
+        popo_content = ("<table><tr><td>振替 東京五十一三五二番</td></tr>"
+                        "<tr><td>東京都新宿区市ガ谷砂土原町三の五</td></tr>"
+                        "</table>")
+        blocks = [{"id": 3327, "page": 311, "type": "table",
+                   "content": popo_content}]
+        markdown = ("| 振替 東京五十一三五二番 |\n"
+                    "|---|\n"
+                    "| 東京都新宿区市ガ谷砂土原町三の五 |\n")
+        needle = mod._coverage_needle(popo_content)
+        self.assertTrue(needle)
+        # 修复前：md 表格分隔符打断连续匹配 -> 误报
+        self.assertNotIn(needle, mod.normalize(markdown))
+        data = {"body": mod.normalize(mod._clean_md(markdown)),
+                "footnote_text": ""}
+        self.assertIn(needle, data["body"])
+        self.assertEqual(mod._check_text_coverage(blocks, data), [])
+
+    def test_md_missing_table_still_reported(self):
+        mod = bca.format_tools
+        popo_content = ("<table><tr><td>振替 東京五十一三五二番</td></tr>"
+                        "<tr><td>東京都新宿区市ガ谷砂土原町三の五</td></tr>"
+                        "</table>")
+        blocks = [{"id": 3327, "page": 311, "type": "table",
+                   "content": popo_content}]
+        data = {"body": mod.normalize("完全无关的正文内容"), "footnote_text": ""}
+        missing = mod._check_text_coverage(blocks, data)
+        self.assertEqual([item["id"] for item in missing], [3327])
+
+    def test_dash_variants_folded(self):
+        mod = bca.format_tools
+        popo_content = ("三千子も赤くなりながら、心のなかで、自問自答してみる。"
+                        "──クラスのお友だちが、こんなに、")
+        tex_style = popo_content.replace("\u2500\u2500", "\u2014\u2014")
+        self.assertNotEqual(popo_content, tex_style)
+        # U+2500（popo）与 U+2014（TeX）是同一条横线，归一后必须相等
+        self.assertEqual(mod.normalize(popo_content),
+                         mod.normalize(tex_style))
+        self.assertEqual(mod.normalize("A\u2500B"), mod.normalize("A-B"))
+        blocks = [{"id": 2505, "page": 230, "type": "text",
+                   "content": popo_content}]
+        data = {"body": mod.normalize(tex_style), "footnote_text": ""}
+        self.assertEqual(mod._check_text_coverage(blocks, data), [])
+
+    def test_dash_missing_still_reported(self):
+        mod = bca.format_tools
+        popo_content = ("三千子も赤くなりながら、心のなかで、自問自答してみる。"
+                        "──クラスのお友だちが、こんなに、")
+        blocks = [{"id": 2505, "page": 230, "type": "text",
+                   "content": popo_content}]
+        data = {"body": mod.normalize("完全无关的正文内容"), "footnote_text": ""}
+        missing = mod._check_text_coverage(blocks, data)
+        self.assertEqual([item["id"] for item in missing], [2505])
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +664,58 @@ class TestRealBooks(unittest.TestCase):
         after = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in watched}
         self.assertEqual(before, after)
+
+
+IZUNO_BOOK = REPO_ROOT / "_regress" / "agent-runs" / "bca-prod-001" / "izuno"
+
+
+class TestRealIzunoNormalization(unittest.TestCase):
+    """izuno 真实产物：归一化 + 排除面修复后 missing 清零回归（误报修复证据）。
+
+    修复前基线（_regress/agent-runs/bca-a1-001/evidence/format_baseline_before.json）：
+      epub missing 3（id 2/12/13）、md missing 4（+3327）、tex missing 4（+2505）。
+    修复后：
+      - 归一化：md pipe table（3327）、tex dash 码点（2505）两条误报消除；
+      - 排除面：id 2/12/13 落在 structure.front_matter keep=false 页（封面/印刷目次，
+        结构层明确不渲染），进入 excluded 不参与比对；
+      三格式 missing 归零，consistent=true（封面三格式都在）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not IZUNO_BOOK.is_dir():
+            raise unittest.SkipTest("izuno 真实产物不存在: {}".format(IZUNO_BOOK))
+
+    def test_izuno_missing_after_normalization_fixes(self):
+        watched = [IZUNO_BOOK / "structure.json",
+                   IZUNO_BOOK / "popo_blocks.json"]
+        for pattern in ("epub/*.epub", "md/*.md", "tex/*.tex"):
+            watched.extend(sorted(IZUNO_BOOK.glob(pattern)))
+        watched = [path for path in watched if path.is_file()]
+        before = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                  for path in watched}
+        result = call_tool(EXPECTED_TOOL, {},
+                           BcaContext(IZUNO_BOOK, run_dir=IZUNO_BOOK.parent))
+        after = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in watched}
+        self.assertEqual(before, after, "check_format_consistency 必须只读")
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["consistent"], result)
+        for name in ("epub", "md", "tex"):
+            fmt = result["formats"][name]
+            self.assertIsNone(fmt["error"], name)
+            self.assertEqual(fmt["missing_blocks_total"], 0, name)
+            self.assertEqual(fmt["missing_blocks"], [], name)
+            self.assertEqual(fmt["missing_titles_total"], 0, name)
+        # 排除面：封面(p1)/印刷目次(p4/p5) 在 front_matter keep=false，进 excluded
+        self.assertTrue(result["excluded"]["structure_available"])
+        for page in (1, 4, 5):
+            self.assertIn(page, result["excluded"]["pages"])
+        self.assertGreaterEqual(result["excluded"]["blocks"], 3)
+        # 封面口径修复不误伤 izuno（三格式封面都在）
+        self.assertTrue(result["cover"]["consistent"])
+        self.assertFalse(result["cover"]["all_missing"])
+        self.assertEqual(result["cover"]["present_count"], 3)
 
 
 if __name__ == "__main__":

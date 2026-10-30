@@ -1,9 +1,13 @@
-"""structure_tools.py — 结构树读写：structure_get / structure_set。
+"""structure_tools.py — 结构树读写：structure_get / structure_set / structure_rebuild。
 
 - structure_get：读 <workdir>/structure.json（不写盘，可按顶层键/toc 区间截取）；
 - structure_set：受控改结构树。只允许根键 toc_entries / metadata / front_matter /
   back_matter / noise_ranges；path 必须已存在（禁止新增数组元素/未知字段）；
   全量校验通过才一次性应用（all-or-nothing）；dry_run 默认 true，真写前自动快照。
+- structure_rebuild：以当前 popo 块表为唯一输入，确定性重建 structure.json 的
+  tree（解决审计 H3：BCA 改过块表后 tree 旧化）。只替换 tree 一个键，其它键原样
+  保留；直接复用管线自己的 popo.build_tree（节点 schema 与 Stage2 产物完全一致）；
+  层级证据顺序 title_level → level →（use_toc 时）同文 toc 条目；失败方向=不动作。
 
 path 语法：点号 + 下标，例如 'toc_entries[41].text'、'metadata.title'。
 """
@@ -14,6 +18,7 @@ import copy
 import re
 
 from .context import BcaError, write_json_atomic
+from .pdf_tools import squash_fold
 from .registry import tool
 from .safety_tools import create_snapshot
 
@@ -292,3 +297,438 @@ def structure_set(ctx, params):
     return {"dry_run": False, "changes": changes,
             "backup": snapshot["snapshot"], "written": True,
             "backup_dir": snapshot["dir"]}
+
+
+# ── structure_rebuild ──────────────────────────────────────────
+#
+# 与 structure_set 的分工（去重说明）：
+# - structure_set 是"受控改单点"：path 必须已存在、只允许白名单根键，适合 BCA
+#   逐条改目录条目 / 前后页 / metadata；
+# - structure_rebuild 是"整树确定性重建"：输入是当前 popo 块表，输出是新的 tree；
+#   没有 path 概念、不接受人工指定节点。二者输入/返回契约不同，保持独立。
+#
+# 为什么直接调用管线自己的 popo.build_tree：structure.json 的 tree 本来就是我方
+# Stage2 用 popo.build_tree(blocks) 生成的（stage2_common.finish_structure）。重建时
+# 复用同一个构建器，节点 schema（type/title/metadata/content/level/location/
+# block_ids/children）、跨页表格合并、图表挂载、页眉页脚挂载等行为与管线产物完全
+# 一致，不另造一套。
+#
+# 排序口径：按 (page, 块表内原顺序) 升序。不用 (page, id) 排序：popo_insert /
+# popo_insert_text 给新块的 id 是"现有最大 id+1"，但可插在任意位置（例如把 OCR
+# 漏掉的「一」标题插在页首）；按 id 排序会把它排到页尾，tree 章序就与块表/渲染读序
+# 不一致。页内保持块表顺序 = 保持 Stage2 的阅读顺序，也保证幂等（块表不变 →
+# 重建出同一棵树）。
+#
+# 失败方向 = 不动作：无 title 块 / 绝大多数 title 缺有效层级 / 块表数据异常
+# （重复 id、id/page 非整数、title 无内容）→ BcaError，不写盘、不拍快照。
+
+#: tree 重建接受的标题层级范围（与管线 title_level/text_level 口径一致）
+_LEVEL_MIN = 1
+_LEVEL_MAX = 6
+#: "绝大多数 title 缺有效层级"的失败阈值：有效层级 <= 1/3 即拒绝建树
+_MIN_VALID_DENOMINATOR = 3
+#: 预览（扁平 DFS）最多返回节点数 / 单条标题截断长度
+_PREVIEW_LIMIT = 200
+_PREVIEW_TITLE_CHARS = 80
+#: notes 里最多列出多少个被降级的 title 块
+_MAX_DEMOTED_NOTE = 10
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _level_or_none(value):
+    """把层级值规整成 1..6 的整数；非整数/不在范围内 -> None（无效层级）。"""
+    if not _is_int(value):
+        return None
+    if _LEVEL_MIN <= value <= _LEVEL_MAX:
+        return value
+    return None
+
+
+def _norm_title(text):
+    """标题/toc 条目归一文本（压白 + ASCII 折叠；只用于比较，不回写）。"""
+    return squash_fold(text)
+
+
+def _popo_api():
+    """懒加载 popo 包（树构建唯一真源）；不可用返回 None -> 拒绝重建。"""
+    try:
+        import popo  # 仓库根包；BCA 从仓库根运行/测试时可用
+    except Exception:  # noqa: BLE001 —— 依赖不可用是可控失败，不猜
+        return None
+    if not callable(getattr(popo, "build_tree", None)):
+        return None
+    return popo
+
+
+def _validate_blocks_for_tree(blocks):
+    """校验块表可用于确定性建树；数据异常 -> BcaError（失败方向=不动作）。"""
+    if not isinstance(blocks, list):
+        raise BcaError("popo_blocks.json 顶层不是数组，拒绝重建 tree（数据异常，未写盘）")
+    seen = set()
+    duplicates = []
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            raise BcaError(
+                "popo_blocks[{}] 不是对象，拒绝重建 tree（数据异常，未写盘）".format(index))
+        block_id = block.get("id")
+        if not _is_int(block_id):
+            raise BcaError(
+                "popo_blocks[{}].id 不是整数，拒绝重建 tree（数据异常，未写盘）".format(index))
+        if block_id in seen:
+            duplicates.append(block_id)
+        seen.add(block_id)
+        if not _is_int(block.get("page")):
+            raise BcaError(
+                "popo_blocks[id={}] 的 page 不是整数，拒绝重建 tree"
+                "（数据异常，未写盘）".format(block_id))
+        block_type = block.get("type")
+        if not isinstance(block_type, str) or not block_type.strip():
+            raise BcaError(
+                "popo_blocks[id={}] 的 type 不是非空字符串，拒绝重建 tree"
+                "（数据异常，未写盘）".format(block_id))
+        if block_type == "title":
+            content = block.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise BcaError(
+                    "title 块 id={} 的 content 为空，拒绝重建 tree"
+                    "（数据异常，未写盘）".format(block_id))
+    if duplicates:
+        raise BcaError(
+            "popo_blocks.json 存在重复 id {}，拒绝重建 tree（数据异常，未写盘）".format(
+                sorted(set(duplicates))))
+
+
+def _toc_level_index(toc_entries):
+    """toc_entries -> ({归一文本: level}, 非法条数)；只收 level 在 1..6 的条目。"""
+    index = {}
+    invalid = 0
+    for entry in toc_entries:
+        if not isinstance(entry, dict):
+            invalid += 1
+            continue
+        text = _norm_title(entry.get("text"))
+        level = _level_or_none(entry.get("level"))
+        if not text or level is None:
+            invalid += 1
+            continue
+        index.setdefault(text, level)
+    return index, invalid
+
+
+def _title_levels(blocks, toc_index, use_toc, notes):
+    """给每个 title 块定有效层级：title_level -> level ->（use_toc 时）同文 toc 层级。
+
+    Returns:
+        (effective {id: level|None}, counts dict)
+    """
+    effective = {}
+    counts = {
+        "titles": 0,
+        "valid_levels": 0,
+        "from_title_level": 0,
+        "from_level": 0,
+        "from_toc": 0,
+        "demoted": 0,
+        "matched": 0,
+    }
+    demoted = []
+    for block in blocks:
+        if block.get("type") != "title":
+            continue
+        counts["titles"] += 1
+        block_id = block["id"]
+        toc_level = None
+        if use_toc:
+            text = _norm_title(block.get("content"))
+            toc_level = toc_index.get(text) if text else None
+            if toc_level is not None:
+                counts["matched"] += 1
+        level = _level_or_none(block.get("title_level"))
+        source = "from_title_level"
+        if level is None:
+            level = _level_or_none(block.get("level"))
+            source = "from_level"
+        if level is None and toc_level is not None:
+            level = toc_level
+            source = "from_toc"
+            notes.append(
+                "title 块 id={}（p{}）自身无有效层级（title_level/level 均无效），"
+                "按归一文本完全一致的 toc 条目 level={} 兜底".format(
+                    block_id, block.get("page"), toc_level))
+        effective[block_id] = level
+        if level is None:
+            counts["demoted"] += 1
+            demoted.append((block_id, block.get("page")))
+        else:
+            counts["valid_levels"] += 1
+            counts[source] += 1
+    if demoted:
+        shown = "、".join("id={}(p{})".format(block_id, page)
+                          for block_id, page in demoted[:_MAX_DEMOTED_NOTE])
+        if len(demoted) > _MAX_DEMOTED_NOTE:
+            shown += " 等 {} 个".format(len(demoted))
+        notes.append(
+            "{} 个 title 块无有效层级（title_level/level 均无效），按管线既有语义"
+            "降级为正文、不猜层级：{}".format(len(demoted), shown))
+    return effective, counts
+
+
+def _blocks_for_tree(blocks, effective_levels):
+    """深拷贝块表供 build_tree 使用：写入有效层级、按 (page, 块表顺序) 排序、补默认字段。
+
+    title 块有效层级为 None 时写 level=-1 —— 由 build_tree 按管线既有语义把
+    level<0 的 title 降级为正文（不猜层级、不丢内容）。
+    """
+    rows = []
+    for index, block in enumerate(blocks):
+        item = copy.deepcopy(block)
+        item.setdefault("bbox", None)
+        item.setdefault("contd", -1)
+        item.setdefault("image", -1)
+        if item.get("type") == "title":
+            level = effective_levels.get(item.get("id"))
+            item["level"] = level if level is not None else -1
+        else:
+            item.setdefault("level", -1)
+        rows.append((item["page"], index, item))
+    rows.sort(key=lambda row: (row[0], row[1]))
+    return [item for _page, _order, item in rows]
+
+
+def _tree_nodes(tree):
+    """把 tree 压平成 {节点键: 结构信息}；节点键优先 block_ids，缺失时用父路径+序号。
+
+    只用于"旧树 vs 新树"变化统计（added/removed/moved/retitled/unchanged），
+    不参与 tree 内容本身。
+    """
+    nodes = {}
+
+    def walk(node, parent_key, index, depth):
+        block_ids = node.get("block_ids")
+        if isinstance(block_ids, list) and block_ids:
+            base_key = ("block_ids", tuple(block_ids))
+        else:
+            base_key = ("position", parent_key, index)
+        key = base_key
+        suffix = 0
+        while key in nodes:  # 极端数据兜底：同键重复出现时加序号，保证统计确定
+            suffix += 1
+            key = (base_key, suffix)
+        nodes[key] = {
+            "type": node.get("type"),
+            "title": node.get("title"),
+            "level": node.get("level"),
+            "parent": parent_key,
+            "index": index,
+            "depth": depth,
+        }
+        children = node.get("children")
+        if not isinstance(children, list):
+            return
+        for child_index, child in enumerate(children):
+            if isinstance(child, dict):
+                walk(child, key, child_index, depth + 1)
+
+    if isinstance(tree, dict):
+        walk(tree, None, 0, 0)
+    return nodes
+
+
+def _diff_tree(old_tree, new_tree):
+    """旧树 -> 新树的变化统计（每个共有节点只归入一个桶：改题 > 移动 > 不变）。"""
+    old_nodes = _tree_nodes(old_tree)
+    new_nodes = _tree_nodes(new_tree)
+    old_keys = set(old_nodes)
+    new_keys = set(new_nodes)
+    added = len(new_keys - old_keys)
+    removed = len(old_keys - new_keys)
+    moved = retitled = unchanged = 0
+    for key in old_keys & new_keys:
+        before = old_nodes[key]
+        after = new_nodes[key]
+        if before["title"] != after["title"]:
+            retitled += 1
+        elif (before["level"] != after["level"]
+              or before["parent"] != after["parent"]
+              or before["index"] != after["index"]
+              or before["depth"] != after["depth"]
+              or before["type"] != after["type"]):
+            moved += 1
+        else:
+            unchanged += 1
+    return {
+        "added": added,
+        "removed": removed,
+        "moved": moved,
+        "retitled": retitled,
+        "unchanged": unchanged,
+        "total_nodes": len(new_nodes),
+    }
+
+
+def _preview_title(value):
+    text = "" if value is None else str(value).replace("\n", " ")
+    if len(text) > _PREVIEW_TITLE_CHARS:
+        return text[:_PREVIEW_TITLE_CHARS] + "…"
+    return text
+
+
+def _tree_preview(tree):
+    """扁平 DFS 预览（深度/类型/标题/层级/子节点数），最多 _PREVIEW_LIMIT 个节点。"""
+    preview = []
+    total = 0
+    if not isinstance(tree, dict):
+        return preview, total, False
+    stack = [(tree, 0)]
+    while stack:
+        node, depth = stack.pop()
+        total += 1
+        if len(preview) < _PREVIEW_LIMIT:
+            children = node.get("children")
+            preview.append({
+                "depth": depth,
+                "type": node.get("type"),
+                "title": _preview_title(node.get("title")),
+                "level": node.get("level"),
+                "children": len(children) if isinstance(children, list) else 0,
+            })
+        children = node.get("children")
+        if isinstance(children, list):
+            for child in reversed(children):
+                if isinstance(child, dict):
+                    stack.append((child, depth + 1))
+    return preview, total, total > len(preview)
+
+
+@tool(
+    name="structure_rebuild",
+    summary="从 popo 块表确定性重建 structure.json 的 tree（title_level→level→toc 层级证据，"
+            "复用管线 popo.build_tree；只替换 tree，其它键保留）",
+    params={
+        "dry_run": {"type": "bool", "required": False,
+                    "desc": "true 只预览重建结果与变化统计，不写盘（默认 true）"},
+        "use_toc": {"type": "bool", "required": False,
+                    "desc": "true 时用 toc_entries 作层级兜底证据（仅当 title 块自身无有效"
+                            "层级、且归一文本与 toc 条目完全一致；默认 true）"},
+    },
+    returns={
+        "dry_run": "bool",
+        "written": "bool 是否真写盘（tree 已一致时不写：幂等）",
+        "changes": "dict{added, removed, moved, retitled, unchanged, total_nodes}："
+                   "旧树→新树统计；共有节点只归一个桶（改题>移动>不变）",
+        "changed": "bool 是否有任何 added/removed/moved/retitled（false=tree 已最新）",
+        "preview": "list[{depth, type, title, level, children}]：重建后 tree 的扁平 DFS 预览"
+                   "（最多 200 节点；完整树用 structure_get(keys=['tree']) 读）",
+        "preview_truncated": "bool 预览是否被截断",
+        "source_counts": "dict{titles, valid_levels, from_title_level, from_level, from_toc,"
+                         " demoted, matched, toc_entries}：层级证据来源计数"
+                         "（matched=标题归一文本与 toc 条目完全一致的数量，use_toc=false 时为 0）",
+        "backup": "str|null 快照名（真写时）",
+        "backup_dir": "str 快照目录（真写时）",
+        "notes": "list[str] 说明（toc 兜底/降级/无需写盘等）",
+    },
+    tags=("structure", "write"),
+)
+def structure_rebuild(ctx, params):
+    dry_run = _get_bool(params, "dry_run", True)
+    use_toc = _get_bool(params, "use_toc", True)
+
+    api = _popo_api()
+    if api is None:
+        raise BcaError("popo 包不可用（需在仓库根目录运行），拒绝重建 tree（未写盘）")
+
+    blocks = ctx.popo_blocks
+    _validate_blocks_for_tree(blocks)
+
+    data = ctx.structure
+    toc_entries = data.get("toc_entries")
+    if not isinstance(toc_entries, list):
+        toc_entries = []
+    toc_index, invalid_toc = _toc_level_index(toc_entries)
+
+    notes = []
+    if invalid_toc:
+        notes.append(
+            "toc_entries 有 {} 条缺 text/level（或 level 不在 1..6），已忽略".format(
+                invalid_toc))
+    if not use_toc:
+        notes.append("use_toc=false：不用 toc_entries 做层级兜底")
+    elif not toc_index:
+        notes.append("toc_entries 为空或不可用：只用 title 块自身层级")
+
+    effective, source_counts = _title_levels(blocks, toc_index, use_toc, notes)
+    source_counts["toc_entries"] = len(toc_entries)
+    titles = source_counts["titles"]
+    if titles == 0:
+        raise BcaError(
+            "popo_blocks 没有 type=title 的块，拒绝重建 tree"
+            "（无可信标题层级；未写盘）")
+    if source_counts["valid_levels"] == 0:
+        raise BcaError(
+            "所有 {} 个 title 块都缺有效层级（title_level/level 均不在 1..6），"
+            "拒绝重建 tree（失败方向=不动作；未写盘）".format(titles))
+    if source_counts["valid_levels"] * _MIN_VALID_DENOMINATOR <= titles:
+        raise BcaError(
+            "绝大多数 title 块缺有效层级（有效 {}/{}，<= 1/{}），拒绝重建 tree"
+            "（失败方向=不动作；未写盘）".format(
+                source_counts["valid_levels"], titles, _MIN_VALID_DENOMINATOR))
+
+    ordered_blocks = _blocks_for_tree(blocks, effective)
+    try:
+        new_tree = api.build_tree(ordered_blocks)
+    except Exception as exc:  # noqa: BLE001 —— 构建器异常不写盘，包成可读错误
+        raise BcaError("popo.build_tree 建树失败（未写盘）: {}: {}".format(
+            type(exc).__name__, exc))
+    if not isinstance(new_tree, dict) or new_tree.get("type") != "root":
+        raise BcaError("建树结果不是 root 树（未写盘），拒绝写 structure.json")
+
+    old_tree = data.get("tree")
+    changes = _diff_tree(old_tree, new_tree)
+    changed = (changes["added"] + changes["removed"] + changes["moved"]
+               + changes["retitled"])
+    preview, preview_total, preview_truncated = _tree_preview(new_tree)
+
+    payload = {
+        "dry_run": dry_run,
+        "written": False,
+        "changes": changes,
+        "changed": changed > 0,
+        "preview": preview,
+        "preview_truncated": preview_truncated,
+        "source_counts": source_counts,
+        "backup": None,
+        "notes": notes,
+    }
+    if preview_truncated:
+        notes.append("预览只含前 {} 个节点（重建后共 {} 个节点）".format(
+            _PREVIEW_LIMIT, preview_total))
+
+    if dry_run:
+        return payload
+    if changed == 0:
+        notes.append("tree 与块表已一致（0 变化），未写盘、未拍快照")
+        return payload
+
+    snapshot = create_snapshot(
+        ctx, label="structure_rebuild", files=[_STRUCTURE_NAME])
+    updated = copy.deepcopy(data)
+    updated["tree"] = new_tree
+    write_json_atomic(ctx.structure_path, updated)
+    ctx.invalidate()
+    ctx.record_action(
+        "structure_rebuild",
+        {"use_toc": use_toc, "changes": changes,
+         "source_counts": source_counts},
+        "重建 structure tree：{} 个节点（新增 {} / 删除 {} / 移动 {} / 改题 {}）".format(
+            changes["total_nodes"], changes["added"], changes["removed"],
+            changes["moved"], changes["retitled"]),
+        extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
+    payload.update({
+        "written": True,
+        "backup": snapshot["snapshot"],
+        "backup_dir": snapshot["dir"],
+    })
+    return payload
