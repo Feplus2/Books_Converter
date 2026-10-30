@@ -207,6 +207,49 @@ class UnescapeStrategyTest(AgentLoopTestBase):
         self.assertTrue(detect["result"]["skipped"])
 
 
+class FormatCheckInvariantTest(AgentLoopTestBase):
+    def _make_format_book(self):
+        """合成一本三格式小书：epub 缺页脚注，md/tex 有 → 应触发关键不变量回滚。"""
+        import zipfile as _zip
+        popo = [
+            {"id": 1, "page": 1, "type": "text", "level": -1, "content": "Part Two"},
+            {"id": 2, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "① 这是一条足够长的前页注文内容甲乙丙丁"},
+        ]
+        content_list = [{"page_idx": 0, "type": "text", "text": "Part Two"}]
+        work, pdf = _make_book(self.root, popo, content_list, ["Part Two"], [])
+        # EPUB：有正文、缺注文
+        with _zip.ZipFile(work / "epub" / "book.epub", "w") as archive:
+            archive.writestr("EPUB/chapter_001.xhtml",
+                             "<html><body><h1>Part Two</h1><p>Part Two</p></body></html>")
+        # MD/TEX：有正文、有注文
+        (work / "md").mkdir(exist_ok=True)
+        note = "这是一条足够长的前页注文内容甲乙丙丁"
+        (work / "md" / "book.md").write_text(
+            "# Part Two\n\nPart Two\n\n" + note + "\n", encoding="utf-8")
+        (work / "tex").mkdir(exist_ok=True)
+        (work / "tex" / "book.tex").write_text(
+            "\\chapter*{Part Two}\nPart Two\n\\footnote{" + note + "}\n", encoding="utf-8")
+        return work, pdf
+
+    def test_format_footnote_loss_rolls_back(self):
+        if "check_format_consistency" not in TOOLS:
+            self.skipTest("check_format_consistency 尚未注册")
+        work, pdf = self._make_format_book()
+        ctx = BcaContext(work, run_dir=self.root / "run", pdf_path=pdf)
+        case = {"case_id": "fmt", "kind": "text_title_promote",
+                "params": {"block_id": 1}, "render": False,
+                "content_check": False, "refresh_exports": False}
+        out = run_case(ctx, case, apply=True)
+        self.assertEqual(out["status"], "escalate")
+        self.assertTrue(out["result"]["needs_human"])
+        self.assertIn("三格式关键一致性", out["result"]["reason"])
+        self.assertTrue(out["result"]["rollback"]["ok"])
+        self.assertFalse(out["result"]["format_check"]["critical_ok"])
+        blocks = json.loads((work / "popo_blocks.json").read_text(encoding="utf-8"))
+        self.assertEqual(blocks[0]["type"], "text")  # 已回滚
+
+
 class EscalationStrategyTest(AgentLoopTestBase):
     def test_missing_in_epub_escalates(self):
         popo = [{"id": 1, "page": 1, "type": "text", "level": -1,

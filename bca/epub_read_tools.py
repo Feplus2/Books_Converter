@@ -14,6 +14,7 @@ title 块与 nav 节点文本做前缀/包含匹配，两侧都 ≥6 字才做�
 
 from __future__ import annotations
 
+import difflib
 import html
 import re
 import zipfile
@@ -393,9 +394,12 @@ _COMPARE_NOTE = (
     "口径：段落=正文 xhtml（排除 nav.xhtml）里 <p>/<h1-6>/<li>/<td>/<th> 的归一文本多重集；"
     "missing/added 段落按 max_samples 截断，总数见 *_total 字段。缺失段落归因："
     "该段归一文本前 80 字仍出现在 after 正文全文里 -> boundary（段落合并/拆分/分章位移，"
-    "不算丢失），否则 real_loss；added 同理（出现在 before 正文里 -> boundary，否则 "
-    "real_added，合法恢复内容不判失败）。5-gram 是压白正文字符的 5 字滑窗多重集差；"
-    "content_preserved 只看 real_loss 是否为零，added 不判失败。"
+    "不算丢失）；否则与 added 段落做相似度匹配（difflib ratio≥0.90）-> display_change"
+    "（只改显示形态，如 ^{26}→<sup>26</sup>、标题富化，不算丢失，配对记入 display_changes）；"
+    "否则 real_loss。added 同理（出现在 before 正文里 -> boundary，否则 real_added，"
+    "合法恢复内容不判失败；与 missing 配成 display_change 的 added 段不再列出）。"
+    "5-gram 是压白正文字符的 5 字滑窗多重集差；"
+    "content_preserved 只看 real_loss 是否为零，added/display_change 不判失败。"
 )
 
 
@@ -444,6 +448,29 @@ def _gram_diff_samples(before_flat, after_flat, max_samples):
     return missing_total, added_total, missing_samples, added_samples
 
 
+# 显示层归一差异的相似度门槛：marker→<sup>/富化标题等只改显示形态时，
+# 段落文本相似度仍很高；低于它才当"真丢失"（失败方向=不误报丢失）。
+_DISPLAY_MATCH_MIN = 0.90
+
+
+def _best_display_match(norm, candidates):
+    """在候选段落里找与 norm 最相似的（difflib）；返回 (index, ratio) 或 (None, 0)。"""
+    if not norm or not candidates:
+        return None, 0.0
+    best_index, best_ratio = None, 0.0
+    # 只对候选做线性扫描；missing/added 通常是个位数，最多看前 200 个防极端
+    for index, other in enumerate(candidates[:200]):
+        if not other:
+            continue
+        matcher = difflib.SequenceMatcher(None, norm, other)
+        if matcher.real_quick_ratio() < _DISPLAY_MATCH_MIN:
+            continue
+        ratio = matcher.ratio()
+        if ratio > best_ratio:
+            best_index, best_ratio = index, ratio
+    return best_index, best_ratio
+
+
 def _compare_epubs(before_info, after_info, max_samples):
     before_paragraphs = _extract_paragraphs(before_info)
     after_paragraphs = _extract_paragraphs(after_info)
@@ -468,14 +495,29 @@ def _compare_epubs(before_info, after_info, max_samples):
 
     missing_paragraphs = []
     real_loss = []
+    display_changes = []
+    added_left = list(added_norm)
     for norm in missing_norm:
-        reason = "boundary" if norm[:80] in after_flat else "real_loss"
         snippet = _clip(before_display.get(norm, norm), 100)
-        missing_paragraphs.append({"snippet": snippet, "reason": reason})
-        if reason == "real_loss":
-            real_loss.append(snippet)
+        if norm[:80] in after_flat:
+            missing_paragraphs.append({"snippet": snippet, "reason": "boundary"})
+            continue
+        # 显示层归一差异（如 ^{26} → <sup>26</sup>、标题富化/清洗）：
+        # 段落文本高度相似 → 不算丢失，记 display_change。
+        match_index, match_ratio = _best_display_match(norm, added_left)
+        if match_index is not None and match_ratio >= _DISPLAY_MATCH_MIN:
+            matched = added_left.pop(match_index)
+            display_changes.append({
+                "before_snippet": snippet,
+                "after_snippet": _clip(after_display.get(matched, matched), 100),
+                "ratio": round(match_ratio, 3),
+            })
+            missing_paragraphs.append({"snippet": snippet, "reason": "display_change"})
+            continue
+        missing_paragraphs.append({"snippet": snippet, "reason": "real_loss"})
+        real_loss.append(snippet)
     added_paragraphs = []
-    for norm in added_norm:
+    for norm in added_left:
         reason = "boundary" if norm[:80] in before_flat else "real_added"
         snippet = _clip(after_display.get(norm, norm), 100)
         added_paragraphs.append({"snippet": snippet, "reason": reason})
@@ -497,6 +539,8 @@ def _compare_epubs(before_info, after_info, max_samples):
         "added_5grams": added_5grams,
         "missing_5gram_samples": missing_gram_samples,
         "added_5gram_samples": added_gram_samples,
+        "display_changes": display_changes[:max_samples],
+        "display_changes_total": len(display_changes),
         "real_loss": real_loss[:max_samples],
         "real_loss_total": real_loss_count,
         "content_preserved": real_loss_count == 0,
@@ -520,7 +564,9 @@ def _compare_epubs(before_info, after_info, max_samples):
         "chars_before": "int：改前正文归一字符数", "chars_after": "int：改后正文归一字符数",
         "paragraphs_before": "int：改前正文段落数", "paragraphs_after": "int：改后正文段落数",
         "missing_paragraphs": "list[{snippet, reason:'real_loss'|'boundary'}]（≤max_samples）",
-        "added_paragraphs": "list[{snippet, reason:'real_added'|'boundary'}]（≤max_samples）",
+        "added_paragraphs": "list[{snippet, reason:'real_added'|'boundary'}]（≤max_samples；display_change 配对段不列出）",
+        "display_changes": "list[{before_snippet, after_snippet, ratio}]：只改显示形态的配对（≤max_samples）",
+        "display_changes_total": "int：只改显示形态的配对数",
         "missing_5grams": "int", "added_5grams": "int",
         "missing_5gram_samples": "list[str]（≤max_samples）", "added_5gram_samples": "list[str]（≤max_samples）",
         "real_loss": "list[str]：真丢失段落样例（≤max_samples）",

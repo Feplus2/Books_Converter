@@ -310,6 +310,28 @@ class TestCompareEpubText(unittest.TestCase):
         self.assertGreater(result["missing_5grams"], 0)
         self.assertIn("口径", result["note"])
 
+    def test_display_change_not_counted_as_loss(self):
+        """P3b：^{26} → <sup>26</sup> 只改显示形态，不算内容丢失（第三阶段 defend 实测）。"""
+        ctx, book = self.make_ctx("display")
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [
+            "Or do we have to say that domination is a continued form of war?^{26}",
+            "另一段正文",
+        ])
+        text_epub(after, [
+            "Or do we have to say that domination is a continued form of war? 26",
+            "另一段正文",
+        ])
+        result = self.call(ctx, {"before": str(before), "after": str(after)})
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"])
+        self.assertEqual(result["real_loss"], [])
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["display_changes_total"], 1)
+        self.assertEqual(result["display_changes"][0]["ratio"] >= 0.90, True)
+        self.assertEqual(result["missing_paragraphs"][0]["reason"], "display_change")
+
     def test_boundary_merge_not_counted_as_loss(self):
         ctx, book = self.make_ctx("merge")
         before = book / "before.epub"

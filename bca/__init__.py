@@ -32,4 +32,5 @@ from . import render_tools  # noqa: F401
 from . import epub_read_tools  # noqa: F401
 from . import text_tools  # noqa: F401
 from . import export_tools  # noqa: F401
+from . import format_tools  # noqa: F401
 from . import diagnose_tools  # noqa: F401

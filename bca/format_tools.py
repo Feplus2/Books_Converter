@@ -1,0 +1,672 @@
+"""BCA 渲染层工具：三格式（EPUB / md / tex）一致性体检。
+
+check_format_consistency 对同一本书的三种产物做只读对照，暴露渲染层格式间
+不一致（P5：EPUB 前页脚注丢失；P3a：标题/目录残留上标；封面行缺失；文本块丢失等）：
+- 文本覆盖：popo 指定类型块归一后取前 40 字 needle，在各格式纯文本里找；
+- 标题：popo title 块是否出现在 EPUB nav anchor + h1-6、MD 标题行、TEX 标题命令实参里；
+- 脚注：popo page_footnote 块（归一 ≥10 字）在三种格式里是否都存在；
+- 封面：三格式是否都引用 cover.jpg。
+
+失败方向 = 不动作：某格式产物缺失/读不了只在该格式记 error，不抛；consistent 由
+各项计数汇总。只读，不写盘。
+
+近似口径（与 note 一致）：跨格式比对前统一归一——全角标点折半角、ASCII 大小写折叠、
+压掉全部空白、去 HTML 标签、去 LaTeX 上标/脚注引用标记；EPUB 正文排除 nav.xhtml
+（标题另查 nav anchor + h1-6）；MD 去图片/链接/标题符号/脚注引用；TEX 去命令名保留
+花括号实参、脚注正文单独计入、数学段做近似降级（\\times→× 等，保留数字与常见符号）、
+去注释行/换行命令/~。因此这是近似文本比对，不判标点宽度与数学排版差异。
+"""
+
+from __future__ import annotations
+
+import html
+import re
+import zipfile
+
+from .context import BcaError
+from .pdf_tools import optional_bool, optional_int, optional_str_list
+from .registry import tool
+
+FORMATS = ("epub", "md", "tex")
+BLOCK_TYPES = ("text", "title", "page_footnote", "image_caption",
+               "table_caption", "table")
+FOOTNOTE_MIN_CHARS = 10
+NEEDLE_LEN = 40
+FOOTNOTE_NEEDLE_LEN = 30
+TITLE_MIN_FUZZY = 6
+SAMPLE_SNIPPET_CHARS = 80
+ERROR_MAX_CHARS = 300
+
+_WS_RE = re.compile(r"\s+")
+_TAG_RE = re.compile(r"<[^>]+>")
+_SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1\s*>", re.S | re.I)
+_LATEX_SUP_RE = re.compile(r"\$\^\{[^}]*\}\$|\^\{[^}]*\}")
+_MD_FN_REF_RE = re.compile(r"\[\^[^\]]*\]")
+_MD_NUM_REF_RE = re.compile(r"\[[0-9]{1,3}\]")
+_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_MD_HEAD_RE = re.compile(r"^[ \t]*#{1,6}[ \t]*", re.M)
+_MD_QUOTE_RE = re.compile(r"^[ \t]*>[ \t]?", re.M)
+
+#: 全角标点 -> 半角（跨格式比对时抹平排版差异）
+_PUNCT_MAP = str.maketrans({
+    "，": ",", "。": ".", "：": ":", "；": ";", "！": "!", "？": "?",
+    "（": "(", "）": ")", "【": "[", "】": "]", "“": "\"", "”": "\"",
+    "‘": "'", "’": "'", "、": ",", "—": "-", "–": "-", "～": "~",
+    "·": ".", "\u3000": " ",
+})
+
+#: TEX 数学段近似降级用的符号表
+_MATH_SYMBOLS = {
+    "\\times": "×", "\\ldots": "…", "\\dots": "…", "\\cdot": "·",
+    "\\sim": "~", "\\leq": "≤", "\\geq": "≥", "\\to": "→",
+    "\\rightarrow": "→", "\\pm": "±", "\\mp": "∓", "\\infty": "∞",
+}
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
+_TEX_SENTINELS = {
+    "\\$": "\u0001", "\\%": "\u0002", "\\&": "\u0003", "\\_": "\u0004",
+    "\\#": "\u0005", "\\{": "\u0006", "\\}": "\u0007",
+}
+_TEX_SENTINEL_BACK = {value: key[1:] for key, value in _TEX_SENTINELS.items()}
+_TEX_FOOTNOTE_RE = re.compile(r"\\(?:footnote|footnotetext)\*?(?:\[[^\]]*\])?\{", re.S)
+_TEX_TITLE_RE = re.compile(
+    r"\\(?:part|chapter|section|subsection|subsubsection|paragraph|subparagraph)"
+    r"\*?(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
+
+
+# ---------------------------------------------------------------------------
+# 跨格式归一
+# ---------------------------------------------------------------------------
+
+def _strip_tags(fragment):
+    if not isinstance(fragment, str):
+        return ""
+    text = _SCRIPT_RE.sub(" ", fragment)
+    text = _TAG_RE.sub(" ", text)
+    return html.unescape(text)
+
+
+def _narrow(text):
+    """全角 ASCII 区（！..～）折半角。"""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:
+            out.append(chr(code - 0xFEE0))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _fold_ascii(text):
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
+                   for ch in text)
+
+
+def normalize(text):
+    """匹配口径：全角折半角 + 标点归并 + 压白 + ASCII 折叠。"""
+    if not isinstance(text, str):
+        return ""
+    text = _narrow(text).translate(_PUNCT_MAP)
+    text = _WS_RE.sub("", text)
+    text = re.sub(r"-{2,}", "-", text)
+    text = re.sub(r"\.{2,}", ".", text)
+    return _fold_ascii(text)
+
+
+def _clip(text, limit=SAMPLE_SNIPPET_CHARS):
+    if not isinstance(text, str):
+        return ""
+    text = _WS_RE.sub(" ", text).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+def _display_text(fragment):
+    """去标签/实体后的可读文本（snippet 用，保留单空格）。"""
+    return _WS_RE.sub(" ", _strip_tags(fragment)).strip()
+
+
+def _coverage_needle(content, for_footnote=False):
+    """popo 块 -> 文本覆盖 needle：去标签/LaTeX 上标/脚注引用后归一取前 40 字。"""
+    text = _strip_tags(content)
+    text = _LATEX_SUP_RE.sub("", text)
+    if for_footnote:
+        text = re.sub(
+            r"^\s*(?:[①-⑳]|\[\^?[0-9]{1,3}\]|[0-9]{1,3}[.、．:：)\]])?\s*", "", text)
+    text = _MD_FN_REF_RE.sub("", text)
+    text = _MD_NUM_REF_RE.sub("", text)
+    return normalize(text)[:NEEDLE_LEN]
+
+
+def _footnote_needle(content):
+    return _coverage_needle(content, for_footnote=True)[:FOOTNOTE_NEEDLE_LEN]
+
+
+# ---------------------------------------------------------------------------
+# MD / TEX 纯文本清洗
+# ---------------------------------------------------------------------------
+
+def _clean_md(raw_text):
+    text = _SCRIPT_RE.sub(" ", raw_text)
+    text = _strip_tags(text)
+    text = _MD_IMG_RE.sub(" ", text)
+    text = _MD_LINK_RE.sub(lambda match: match.group(1), text)
+    text = _MD_FN_REF_RE.sub(" ", text)
+    text = _MD_NUM_REF_RE.sub(" ", text)
+    text = _MD_HEAD_RE.sub(" ", text)
+    text = _MD_QUOTE_RE.sub(" ", text)
+    return text
+
+
+def _tex_extract_brace(text, start):
+    """start 指向 '{' 之后，返回 (实参, 结束下标)；支持嵌套花括号。"""
+    depth = 1
+    index = start
+    while index < len(text):
+        ch = text[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index], index + 1
+        index += 1
+    return text[start:], len(text)
+
+
+def _tex_math_text(segment):
+    """数学段近似降级：保留数字/常见符号，去掉上下标与未知命令。"""
+    segment = re.sub(r"\^\s*\{[^{}]*\}", "", segment)
+    segment = re.sub(r"_\s*\{[^{}]*\}", "", segment)
+    segment = re.sub(
+        r"\\textcircled\s*\{([0-9]{1,2})\}",
+        lambda match: (_CIRCLED[int(match.group(1)) - 1]
+                       if 1 <= int(match.group(1)) <= 20 else ""),
+        segment)
+    for command, symbol in _MATH_SYMBOLS.items():
+        segment = segment.replace(command, symbol)
+    segment = re.sub(r"\\[a-zA-Z@]+\*?", " ", segment)
+    segment = segment.replace("{", " ").replace("}", " ")
+    return " " + segment + " "
+
+
+def _tex_to_text(body):
+    # 脚注上标写法：$\textasciicircum{}\{\textcircled{1}\}\$（末尾 $ 已变哨兵）
+    body = re.sub(r"\$[^$\u0001]{0,120}\u0001", " ", body)
+    body = re.sub(r"(?<!\$)\$\$(?!\$).*?(?<!\$)\$\$(?!\$)",
+                  lambda match: _tex_math_text(match.group(0)), body, flags=re.S)
+    body = re.sub(r"\$([^$]*)\$",
+                  lambda match: _tex_math_text(match.group(1)), body)
+    body = re.sub(r"\\\\", " ", body)
+    body = re.sub(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?", " ", body)
+    body = body.replace("{", " ").replace("}", " ").replace("~", " ")
+    for sentinel, original in _TEX_SENTINEL_BACK.items():
+        body = body.replace(sentinel, original)
+    return _strip_tags(body)
+
+
+def _clean_tex(raw_text):
+    """返回 (正文文本, 脚注文本)：正文不含 \\footnote{} 内联内容（避免打断 needle）。"""
+    text = raw_text
+    for old, new in _TEX_SENTINELS.items():
+        text = text.replace(old, new)
+    lines = [re.sub(r"%.*$", "", line) for line in text.splitlines()]
+    text = "\n".join(lines)
+    footnotes = []
+    parts = []
+    pos = 0
+    while True:
+        match = _TEX_FOOTNOTE_RE.search(text, pos)
+        if not match:
+            break
+        parts.append(text[pos:match.start()])
+        argument, end = _tex_extract_brace(text, match.end())
+        footnotes.append(argument)
+        parts.append(" ")
+        pos = end
+    parts.append(text[pos:])
+    body = _tex_to_text("".join(parts))
+    footnote_text = _tex_to_text("\n".join(footnotes))
+    return body, footnote_text
+
+
+# ---------------------------------------------------------------------------
+# 产物定位与各格式抽取（失败只记 error）
+# ---------------------------------------------------------------------------
+
+def _newest(files):
+    return max(files, key=lambda path: (path.stat().st_mtime, path.name))
+
+
+def _error_text(exc):
+    text = "{}: {}".format(type(exc).__name__, exc)
+    return text[:ERROR_MAX_CHARS]
+
+
+def _locate_epub(ctx):
+    directory = ctx.workdir / "epub"
+    if not directory.is_dir():
+        raise BcaError("找不到 EPUB 目录: {}".format(directory))
+    files = [path for path in directory.glob("*.epub") if path.is_file()]
+    if not files:
+        raise BcaError("EPUB 目录下没有 .epub: {}".format(directory))
+    return _newest(files).resolve()
+
+
+def _read_epub_format(path):
+    with zipfile.ZipFile(str(path)) as archive:
+        names = archive.namelist()
+        xhtml = [name for name in names
+                 if name.lower().endswith((".xhtml", ".html", ".htm"))]
+        if not xhtml:
+            raise BcaError("EPUB 里找不到 xhtml: {}".format(path))
+        nav_files = [name for name in xhtml if "nav" in name.lower()]
+        body_files = [name for name in xhtml if name not in nav_files]
+        raws = {name: archive.read(name).decode("utf-8", errors="replace")
+                for name in xhtml}
+        opf_files = [name for name in names if name.endswith(".opf")]
+        opf_raw = (archive.read(opf_files[0]).decode("utf-8", errors="replace")
+                   if opf_files else "")
+    body_text = " ".join(_strip_tags(raws[name]) for name in body_files)
+    nav_titles = []
+    for name in nav_files:
+        for match in re.finditer(r"<a\b[^>]*>(.*?)</a>", raws[name],
+                                 re.S | re.I):
+            title = normalize(_strip_tags(match.group(1)))
+            if title:
+                nav_titles.append(title)
+    headings = []
+    for name in body_files:
+        for match in re.finditer(r"<h([1-6])\b[^>]*>(.*?)</h\1\s*>",
+                                 raws[name], re.S | re.I):
+            heading = normalize(_strip_tags(match.group(2)))
+            if heading:
+                headings.append(heading)
+    cover_path = next((name for name in names
+                       if name.lower().endswith("images/cover.jpg")), None)
+    cover_meta = bool(re.search(r"cover-image|name=[\"']cover[\"']", opf_raw,
+                                re.I))
+    return {
+        "source": str(path),
+        "body": body_text,
+        "title_candidates": nav_titles + headings,
+        "footnote_text": "",
+        "cover_present": bool(cover_path) or cover_meta,
+        "cover_detail": (cover_path if cover_path
+                         else ("content.opf cover 元数据" if cover_meta
+                               else "未发现 cover.jpg")),
+    }
+
+
+def _locate_md(ctx):
+    directory = ctx.workdir / "md"
+    if not directory.is_dir():
+        raise BcaError("找不到 md 目录: {}".format(directory))
+    root_files = [path for path in directory.glob("*.md") if path.is_file()]
+    if root_files:
+        return _newest(root_files).resolve()
+    bundles = sorted(path for path in directory.iterdir()
+                     if path.is_dir() and path.name.endswith("_md")
+                     and (path / "index.md").is_file())
+    if bundles:
+        return bundles[0].resolve()
+    raise BcaError("md 目录下找不到 *.md 或 <stem>_md/index.md: {}".format(directory))
+
+
+def _read_md_format(path):
+    if path.is_dir():  # bundle 形态：index + chapters 拼接
+        files = [path / "index.md"]
+        files += [item for item in sorted(path.rglob("*.md"))
+                  if item != path / "index.md"]
+        raw = "\n".join(item.read_text(encoding="utf-8") for item in files
+                        if item.is_file())
+        source = str(path / "index.md")
+    else:
+        raw = path.read_text(encoding="utf-8")
+        source = str(path)
+    text = _clean_md(raw)
+    titles = []
+    for line in raw.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith("#"):
+            continue
+        heading = re.sub(r"^#{1,6}[ \t]*", "", stripped).strip()
+        heading = re.sub(r"[ \t]*#+[ \t]*$", "", heading).strip()
+        if heading:
+            title = normalize(heading)
+            if title:
+                titles.append(title)
+    cover_lines = [line.strip() for line in raw.splitlines()
+                   if "cover.jpg" in line]
+    return {
+        "source": source,
+        "body": text,
+        "title_candidates": titles,
+        "footnote_text": "",
+        "cover_present": bool(cover_lines),
+        "cover_detail": (cover_lines[0][:120] if cover_lines
+                         else "未发现 cover.jpg"),
+    }
+
+
+def _locate_tex(ctx):
+    directory = ctx.workdir / "tex"
+    if not directory.is_dir():
+        raise BcaError("找不到 tex 目录: {}".format(directory))
+    files = [path for path in directory.glob("*.tex") if path.is_file()]
+    if not files:
+        raise BcaError("tex 目录下没有 .tex: {}".format(directory))
+    return _newest(files).resolve()
+
+
+def _read_tex_format(path):
+    raw = path.read_text(encoding="utf-8")
+    body, footnote_text = _clean_tex(raw)
+    titles = []
+    for match in _TEX_TITLE_RE.finditer(raw):
+        title = normalize(_tex_to_text(match.group(1)))
+        if title:
+            titles.append(title)
+    cover_detail = ""
+    if "includegraphics" in raw and "cover.jpg" in raw:
+        for line in raw.splitlines():
+            if "includegraphics" in line and "cover.jpg" in line:
+                cover_detail = line.strip()[:120]
+                break
+        cover_present = True
+    else:
+        cover_present = False
+        cover_detail = "未发现 includegraphics{cover.jpg}"
+    return {
+        "source": str(path),
+        "body": body,
+        "title_candidates": titles,
+        "footnote_text": footnote_text,
+        "cover_present": cover_present,
+        "cover_detail": cover_detail,
+    }
+
+
+_LOADERS = {
+    "epub": (_locate_epub, _read_epub_format),
+    "md": (_locate_md, _read_md_format),
+    "tex": (_locate_tex, _read_tex_format),
+}
+
+
+def _load_format(ctx, name):
+    locate, read = _LOADERS[name]
+    try:
+        path = locate(ctx)
+        data = read(path)
+    except Exception as exc:  # noqa: BLE001 —— 契约：单格式读不到只记 error
+        return {"error": _error_text(exc), "source": None}
+    data["error"] = None
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 匹配
+# ---------------------------------------------------------------------------
+
+def _title_hit(title_norm, candidates):
+    """标题命中：归一后完全相等，或互相包含且较长一方 ≥6 字（容忍目录富化）。"""
+    if not title_norm:
+        return False
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if candidate == title_norm:
+            return True
+        if (title_norm in candidate or candidate in title_norm) \
+                and max(len(title_norm), len(candidate)) >= TITLE_MIN_FUZZY:
+            return True
+    return False
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _block_content(block):
+    content = block.get("content")
+    return content if isinstance(content, str) else ""
+
+
+def _coverage_blocks(popo_blocks, min_block_chars):
+    blocks = []
+    for block in popo_blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in BLOCK_TYPES:
+            continue
+        content = _block_content(block)
+        if len(normalize(_strip_tags(content))) < min_block_chars:
+            continue
+        blocks.append(block)
+    return blocks
+
+
+def _check_text_coverage(blocks, data):
+    body = normalize(data.get("body") or "")
+    footnote_text = normalize(data.get("footnote_text") or "")
+    missing = []
+    for block in blocks:
+        content = _block_content(block)
+        block_type = block.get("type")
+        needle = _coverage_needle(content, for_footnote=(block_type == "page_footnote"))
+        if not needle:
+            continue
+        haystack = body
+        if block_type == "page_footnote":
+            haystack = body + footnote_text
+        if needle in haystack:
+            continue
+        missing.append({
+            "id": block.get("id"),
+            "page": block.get("page"),
+            "type": block_type,
+            "snippet": _clip(_display_text(content)),
+        })
+    return missing
+
+
+def _check_titles(blocks, data):
+    candidates = data.get("title_candidates") or []
+    missing = []
+    for block in blocks:
+        if block.get("type") != "title":
+            continue
+        content = _block_content(block)
+        title = normalize(_LATEX_SUP_RE.sub("", _strip_tags(content)))
+        if not title:
+            continue
+        if _title_hit(title, candidates):
+            continue
+        missing.append({
+            "page": block.get("page"),
+            "text": _clip(_display_text(content)),
+        })
+    return missing
+
+
+# ---------------------------------------------------------------------------
+# 工具：check_format_consistency
+# ---------------------------------------------------------------------------
+
+_NOTE = (
+    "口径（近似文本比对）：三种格式先统一归一——全角标点折半角、ASCII 大小写折叠、"
+    "压掉全部空白、去 HTML 标签、去 LaTeX 上标/脚注引用标记；EPUB 正文排除 nav.xhtml"
+    "（标题另查 nav anchor + h1-6）；MD 去图片/链接/标题符号/脚注引用；TEX 去命令名"
+    "保留花括号实参、\\footnote{} 正文单独计入、数学段做近似降级（\\times→× 等，保留"
+    "数字与常见符号）、去注释行/换行命令/~。文本覆盖=popo 指定类型块归一后 ≥ "
+    "min_block_chars 的前 40 字 needle；标题=每个格式的标题候选 exact 或（互相包含"
+    "且较长一方 ≥6 字）；脚注=去掉上标/编号标记后的前 30 字 needle；封面=三格式是否"
+    "都引用 cover.jpg。各 missing 列表按 max_samples 截断，总数看 *_total。consistent = "
+    "所有被请求格式无 error 且文本覆盖/标题/脚注无缺失且封面一致；include_* 关闭的"
+    "检查项不参与 consistent。"
+)
+
+
+@tool(
+    name="check_format_consistency",
+    summary="三格式（EPUB/md/tex）一致性体检：文本覆盖/标题/脚注/封面，暴露格式间不一致（P5/P3a）",
+    params={
+        "formats": {"type": "list[str]", "required": False,
+                    "default": ["epub", "md", "tex"],
+                    "desc": "要检查的格式，取值 epub/md/tex（可只查部分）"},
+        "include_titles": {"type": "bool", "required": False, "default": True,
+                           "desc": "是否检查 popo title 块在三种格式里的标题存在性"},
+        "include_footnotes": {"type": "bool", "required": False, "default": True,
+                              "desc": "是否检查 page_footnote 块在三种格式里的存在性"},
+        "include_cover": {"type": "bool", "required": False, "default": True,
+                          "desc": "是否检查三格式封面引用一致性"},
+        "min_block_chars": {"type": "int", "required": False, "default": 10,
+                            "desc": "popo 块归一后短于该长度不参与文本覆盖"},
+        "max_samples": {"type": "int", "required": False, "default": 10,
+                        "desc": "每个 missing 列表最多列多少条（总数另见 *_total）"},
+    },
+    returns={
+        "formats": "dict{epub|md|tex: {source, blocks_checked, missing_blocks_total, "
+                   "missing_blocks:[{id,page,type,snippet}], missing_titles_total, "
+                   "missing_titles:[{page,text}], error}}",
+        "cover": "dict{checked, epub|md|tex: {present, detail}, consistent}",
+        "footnotes": "dict{checked, expected_total, epub|md|tex: {found, missing_total, "
+                     "missing_samples:[{id,page,snippet}]}}",
+        "consistent": "bool：所有被请求格式无 error、无 missing、脚注齐全、封面一致",
+        "note": "str：比较口径说明",
+    },
+    tags=("format", "read"),
+)
+def check_format_consistency(ctx, params):
+    raw_formats = optional_str_list(params, "formats")
+    if raw_formats is None:
+        formats = list(FORMATS)
+    else:
+        formats = []
+        for name in raw_formats:
+            if name not in FORMATS:
+                raise BcaError("formats 含未知格式 {}；可选: {}".format(
+                    name, "/".join(FORMATS)))
+            if name not in formats:
+                formats.append(name)
+        if not formats:
+            raise BcaError("formats 不能是空列表；可选: {}".format("/".join(FORMATS)))
+    include_titles = optional_bool(params, "include_titles", True)
+    include_footnotes = optional_bool(params, "include_footnotes", True)
+    include_cover = optional_bool(params, "include_cover", True)
+    min_block_chars = optional_int(params, "min_block_chars", 10, minimum=1)
+    max_samples = optional_int(params, "max_samples", 10, minimum=1)
+
+    popo_blocks = ctx.popo_blocks
+    blocks = _coverage_blocks(popo_blocks, min_block_chars)
+    title_blocks = []
+    for block in popo_blocks:
+        if not isinstance(block, dict) or block.get("type") != "title":
+            continue
+        if normalize(_LATEX_SUP_RE.sub("", _strip_tags(_block_content(block)))):
+            title_blocks.append(block)
+    footnote_blocks = []
+    for block in popo_blocks:
+        if not isinstance(block, dict) or block.get("type") != "page_footnote":
+            continue
+        content = _block_content(block)
+        if len(normalize(_strip_tags(content))) >= FOOTNOTE_MIN_CHARS:
+            footnote_blocks.append(block)
+
+    loaded = {name: _load_format(ctx, name) for name in formats}
+
+    format_results = {}
+    for name in formats:
+        data = loaded[name]
+        result = {
+            "source": data.get("source"),
+            "blocks_checked": len(blocks),
+            "missing_blocks_total": 0,
+            "missing_blocks": [],
+            "missing_titles_total": 0,
+            "missing_titles": [],
+            "error": data.get("error"),
+        }
+        if result["error"] is None:
+            missing_blocks = _check_text_coverage(blocks, data)
+            result["missing_blocks_total"] = len(missing_blocks)
+            result["missing_blocks"] = missing_blocks[:max_samples]
+            if include_titles:
+                missing_titles = _check_titles(title_blocks, data)
+                result["missing_titles_total"] = len(missing_titles)
+                result["missing_titles"] = missing_titles[:max_samples]
+        format_results[name] = result
+
+    footnotes = {
+        "checked": include_footnotes,
+        "expected_total": len(footnote_blocks) if include_footnotes else 0,
+    }
+    for name in formats:
+        data = loaded[name]
+        summary = {"found": 0, "missing_total": 0, "missing_samples": []}
+        if include_footnotes and data.get("error") is None:
+            body = normalize(data.get("body") or "")
+            haystack = body + normalize(data.get("footnote_text") or "")
+            missing = []
+            for block in footnote_blocks:
+                needle = _footnote_needle(_block_content(block))
+                if needle and needle not in haystack:
+                    missing.append({
+                        "id": block.get("id"),
+                        "page": block.get("page"),
+                        "snippet": _clip(_display_text(_block_content(block))),
+                    })
+            summary["found"] = len(footnote_blocks) - len(missing)
+            summary["missing_total"] = len(missing)
+            summary["missing_samples"] = missing[:max_samples]
+        footnotes[name] = summary
+
+    cover = {"checked": include_cover}
+    if include_cover:
+        for name in formats:
+            data = loaded[name]
+            if data.get("error") is not None:
+                cover[name] = {"present": False,
+                               "detail": "格式不可用: {}".format(data["error"])}
+            else:
+                cover[name] = {"present": bool(data.get("cover_present")),
+                               "detail": data.get("cover_detail") or ""}
+    cover_consistent = False
+    if include_cover:
+        presents = [cover[name]["present"] for name in formats]
+        cover_consistent = len(set(presents)) <= 1
+    cover["consistent"] = cover_consistent
+
+    consistent = bool(formats)
+    for name in formats:
+        result = format_results[name]
+        if result["error"] is not None:
+            consistent = False
+            break
+        if result["missing_blocks_total"]:
+            consistent = False
+            break
+        if include_titles and result["missing_titles_total"]:
+            consistent = False
+            break
+    if consistent and include_footnotes:
+        for name in formats:
+            if footnotes[name]["missing_total"]:
+                consistent = False
+                break
+    if consistent and include_cover:
+        consistent = cover_consistent
+
+    return {
+        "formats": format_results,
+        "cover": cover,
+        "footnotes": footnotes,
+        "consistent": consistent,
+        "note": _NOTE,
+    }
