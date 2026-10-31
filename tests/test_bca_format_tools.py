@@ -761,3 +761,16 @@ class TestTexHspaceUnwrap(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(normalize(_tex_to_text(match.group(1))),
                          normalize("第一章现代思想的成年"))
+class TestFootnoteNeedleArtifacts(unittest.TestCase):
+    """C6 脚注映射：\\* 转义工件与 \\textcircled{N} 圈码要在 needle/TeX 文本里对齐。"""
+
+    def test_backslash_escape_removed_from_needle(self):
+        mod = bca.format_tools
+        needle = mod._footnote_needle("① \\* 这个符号表示不能成立。")
+        self.assertNotIn("\\", needle)
+        self.assertIn("*这个符号表示不能成立", needle)
+
+    def test_textcircled_mapped_in_tex_text(self):
+        mod = bca.format_tools
+        text = mod._tex_to_text("\\textcircled{2} 这里的“他”")
+        self.assertIn("②", text)

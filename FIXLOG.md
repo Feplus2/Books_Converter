@@ -2717,3 +2717,11 @@
 - **决定**：**挂账，不在 C 本轮实施**。PDF 交付物只作验收检查件（正式产品三格式 EPUB/md/TeX 的 nav/目录层级正常）；书签层级问题不影响内容/阅读。若后续要做：在 export_tex 里按全书实际标题层级生成 per-book level 映射 + golden 更新 + 真书回归，作为独立小批。
 - **证据**：_regress/a1-recon/pdfbm/*.tex|pdf 探针、本轮 hanyu/izuno 实测（恢复原实现后 74/34/103 条书签与修复前一致）；实验代码已 revert（stage3_export.py 回到 HEAD）。
 - **状态**：挂账（C4 评估完成，2026-10-31）。
+
+## 病例 098｜check_format 脚注映射 — 反斜杠转义工件与 textcircled 圈码对不上（C6 脚注映射余项，2026-10-31）
+
+- **现象**（B 复核 + 本轮 C6）：hanyu check_format footnotes tex 缺 2 条（id1781 p239、id2626 p320），EPUB/md 齐全；独立复核确认原文在 tex 中存在，属工具口径 FP。
+- **根因**：① popo 脚注内容写作「① + 反斜杠 + * 这个符号…」（反斜杠转义工件），TeX 导出为 textbackslash{}*，_tex_to_text 剥命令后剩 *，而 _footnote_needle 保留反斜杠 → 对不上；② popo 内容「①② 这里的…」，TeX 脚注正文写作 textcircled{2} 这里的…（圈码命令形式），_tex_to_text 剥命令后剩数字 2 而非 ② → 对不上。
+- **修补**（bca/format_tools.py）：_coverage_needle 统一去掉反斜杠转义工件（TeX 侧命令剥离后不留反斜杠）；_tex_to_text 在通用命令剥离前把 textcircled{N} 还原为 ①-⑳ 圈码字符。
+- **回归**：format tests 新增 2 例（needle 无反斜杠、textcircled→②）；format 套件全绿。真实书 check_format footnotes：hanyu 113/113、liuqing 5/5、izuno 0/0，三格式 missing_total 全 0（修复前 hanyu tex 缺 2）。
+- **状态**：C6 脚注映射余项收口（2026-10-31）；剩余 hanyu/liuqing blocks/titles 差异属数学/表格表示（C5 挂账）。

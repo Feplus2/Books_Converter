@@ -164,6 +164,9 @@ def _coverage_needle(content, for_footnote=False):
             r"^\s*(?:[①-⑳]|\[\^?[0-9]{1,3}\]|[0-9]{1,3}[.、．:：)\]])?\s*", "", text)
     text = _MD_FN_REF_RE.sub("", text)
     text = _MD_NUM_REF_RE.sub("", text)
+    # TeX 侧命令剥离后不会留下反斜杠（\textbackslash{} → *），needle 同步去掉
+    # 反斜杠转义工件，否则 popo 的 "\*" 与 TeX 的 "*" 对不上（hanyu id1781 实测）。
+    text = text.replace("\\", "")
     if not for_footnote and "$" in text:
         segments = [seg for seg in _MATH_SEG_RE.split(text) if normalize(seg)]
         if not segments:
@@ -257,6 +260,13 @@ def _tex_to_text(body):
     # C5-G5：标题编号间距 \hspace{0.45em}（T3 修复引入）带参数，generic 命令剥离
     # 会留下 "0.45em" 打断标题匹配 → 先整体去掉（hanyu/liuqing 大量标题误报根因）。
     body = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", body)
+    # \textcircled{N} → 圈码字符（脚注编号在 TeX 脚注正文里是命令形式，
+    # 不还原会被拆成数字而匹配不上 popo 的 ①②，hanyu id2626 实测）。
+    body = re.sub(
+        r"\\textcircled\s*\{([0-9]{1,2})\}",
+        lambda match: (_CIRCLED[int(match.group(1)) - 1]
+                       if 1 <= int(match.group(1)) <= 20 else " "),
+        body)
     body = re.sub(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?", " ", body)
     body = body.replace("{", " ").replace("}", " ").replace("~", " ")
     for sentinel, original in _TEX_SENTINEL_BACK.items():
