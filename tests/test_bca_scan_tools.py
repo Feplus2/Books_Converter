@@ -3,7 +3,7 @@
 """test_bca_scan_tools.py —— BCA 可读性巡检层（scan_tools）回归测试。
 
 第 5 场工具治理后只注册 1 个只读工具 readability_scan(checks=[...])，
-2026-10-31 阶段 A1 扩到 12 项 check；本文件按 check 组织断言（单 check 平铺旧契约，
+2026-10-31 阶段 A1 扩到 12 项、阶段 C1 增至 13 项 check；本文件按 check 组织断言（单 check 平铺旧契约，
 多 check 返回 results 分组）：
   running_head / chapter_boundary / note_block / section_number_body /
   paragraph_continuation / quote_pair / quote / readability_sample
@@ -375,9 +375,9 @@ class TestScanRegistryContract(ScanFixtureBase):
             self.assertGreaterEqual(len(payload["returns"]), 3, name)
 
     def test_all_twelve_checks_dispatch(self):
-        # 注册表/文档同步：12 项 check 都能一次跑通（多 check 返回 results 分组）
+        # 注册表/文档同步：13 项 check 都能一次跑通（多 check 返回 results 分组）
         from bca.scan_tools import _READABILITY_CHECKS
-        self.assertEqual(len(_READABILITY_CHECKS), 12)
+        self.assertEqual(len(_READABILITY_CHECKS), 13)
         result = self.call("readability_scan", {"checks": list(_READABILITY_CHECKS)})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(set(result["results"]), set(_READABILITY_CHECKS))
@@ -835,7 +835,7 @@ class StructuralBodyChecksTest(unittest.TestCase):
             self.assertIn(name, _READABILITY_CHECKS)
             self.assertIn(name, _CHECK_IMPLS)
             self.assertIn(name, _CHECK_PARAMS)
-        self.assertEqual(len(_READABILITY_CHECKS), 12)
+        self.assertEqual(len(_READABILITY_CHECKS), 13)
         # 新 check 的参数按契约注册（其余参数拒绝由 readability_scan 统一处理）
         self.assertEqual(tuple(_CHECK_PARAMS["heading_coverage"]),
                          ("max_candidates", "page_tolerance"))

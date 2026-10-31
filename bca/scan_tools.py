@@ -2,7 +2,7 @@
 
 第四场能力层交付；第 5 场工具治理后 5 个只读工具合并为 1 个
 readability_scan(checks=[...])（单项底层实现函数保留，能力不丢）。
-2026-10-31 阶段 A1（独立巡检工具缺口）新增 4 项，共 12 项 check：
+2026-10-31 阶段 A1（独立巡检工具缺口）新增 4 项，共 12 项 check；阶段 C1 新增 table_structure（共 13 项）：
 
 - running_head：双信号找运行头/页码泄漏——(a) Stage1 header/footer/page_number
   文本 ↔ 同页 Popo 非标题块近似匹配（high）；(b) 多页页顶重复短串（medium）；
@@ -2841,6 +2841,185 @@ def _jp_proofread_impl(ctx, params):
     }
 
 
+_TABLE_STRUCTURE_NOTE = (
+    "表格结构体检（只读、只报候选、失败方向=少报）：解析 popo table 块的 HTML 表结构，"
+    "kinds：table_colspan_over_header（数据行 colspan 跨过表头独立列，表头与数据无法对齐，high）/ "
+    "table_row_column_mismatch（数据行有效列数与表头不一致，medium）/ "
+    "table_empty_column（表头有标题但整列为空，数据可能错位/漏提取，medium）。"
+    "只比结构不判语义；表头自身带 colspan 的合并表头（多级表头）不报；列数<2 或不足 2 行不报；"
+    "只报候选、绝不改盘；表格修复/兜底（原表图或重排数据）属 C1 后续需开发者批准的写操作。"
+)
+
+
+def _table_structure_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 100, minimum=1)
+    try:
+        blocks = ctx.popo_blocks
+    except BcaError as exc:
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"tables_scanned": 0, "pages": 0, "max_candidates": max_candidates},
+            "note": _TABLE_STRUCTURE_NOTE + "popo_blocks 不可读（{}）：跳过（软失败）".format(
+                _clip(str(exc), 120)),
+        }
+    from bs4 import BeautifulSoup
+    candidates = []
+    tables_scanned = 0
+    pages = set()
+    for block in blocks or []:
+        if not isinstance(block, dict) or block.get("type") != "table":
+            continue
+        content = block.get("content")
+        if not isinstance(content, str) or "<table" not in content.lower():
+            continue
+        tables_scanned += 1
+        page = _block_page(block)
+        if page is not None:
+            pages.add(page)
+        try:
+            soup = BeautifulSoup(content, "html.parser")
+        except Exception:  # noqa: BLE001 —— 解析失败按"少报"跳过
+            continue
+        raw_rows = []
+        for tr in soup.find_all("tr"):
+            cells = tr.find_all(["td", "th"], recursive=False)
+            if not cells:
+                cells = tr.find_all(["td", "th"])
+            row = []
+            for cell in cells:
+                def _span(attr, default=1):
+                    try:
+                        value = int(cell.get(attr) or default)
+                    except (TypeError, ValueError):
+                        value = default
+                    return max(1, min(value, 50))
+                row.append({"colspan": _span("colspan"), "rowspan": _span("rowspan"),
+                            "text": _display(cell.get_text(" ", strip=True)),
+                            "start": None})
+            raw_rows.append(row)
+        if len(raw_rows) < 2:
+            continue
+        header = raw_rows[0]
+        if sum(cell["colspan"] for cell in header) < 2:
+            continue
+        header_has_span = any(cell["colspan"] > 1 for cell in header)
+        # rowspan/colspan 展开成网格：grid[r][c] = 文本（rowspan 覆盖格重复文本，
+        # 只用于"该列是否有内容"的判断；不参与逐列语义对齐）。
+        grid = []
+        for ri, row in enumerate(raw_rows):
+            while len(grid) <= ri:
+                grid.append([])
+            ci = 0
+            for cell in row:
+                while ci < len(grid[ri]) and grid[ri][ci] is not None:
+                    ci += 1
+                cell["start"] = ci
+                for dr in range(cell["rowspan"]):
+                    r = ri + dr
+                    while len(grid) <= r:
+                        grid.append([])
+                    for dc in range(cell["colspan"]):
+                        idx = ci + dc
+                        while len(grid[r]) <= idx:
+                            grid[r].append(None)
+                        grid[r][idx] = cell["text"]
+                ci += cell["colspan"]
+        ncols = max((len(row) for row in grid), default=0)
+        if ncols < 2:
+            continue
+        for row in grid:
+            while len(row) < ncols:
+                row.append(None)
+        header_filled = sum(1 for cell in grid[0] if cell is not None)
+        if header_filled < 2:
+            continue
+        row_filled = [sum(1 for cell in row if cell is not None) for row in grid]
+        header_texts = [cell for cell in grid[0] if cell]
+        if len(header_texts) < 2:
+            continue
+        data_rows = raw_rows[1:]
+        data_colspans = [cell["colspan"] for row in data_rows for cell in row]
+        extra = {
+            "page": page,
+            "block_id": block.get("id"),
+            "header_cols": header_filled,
+            "n_rows": len(raw_rows),
+            "row_filled": row_filled[:12],
+            "max_data_colspan": max(data_colspans) if data_colspans else 1,
+            "header": header_texts[:8],
+        }
+        # 规则 1：数据行 colspan 跨过多个表头列（信息无法与表头逐列对齐）→ high。
+        # 不能只看"有效列数"：colspan=3 会保持总列数与表头相同，但把三列语义挤进一格
+        # （hanyu p70 实测）；用 colspan 覆盖的表头列中非空标题个数判定。
+        span_over_labels = 0
+        for row in data_rows:
+            for cell in row:
+                if cell["colspan"] >= 2 and isinstance(cell["start"], int):
+                    labels = [t for t in grid[0][cell["start"]:cell["start"] + cell["colspan"]]
+                              if t]
+                    if len(labels) >= 2:
+                        span_over_labels += 1
+        merged_over_header = (not header_has_span and header_filled >= 3
+                              and span_over_labels > 0)
+        if merged_over_header:
+            extra["span_over_labels"] = span_over_labels
+            candidates.append({
+                "kind": "table_colspan_over_header", "severity": "high",
+                "block_id": block.get("id"), "page": page,
+                "snippet": _clip(" / ".join(header_texts), 160),
+                "detail": "数据行 colspan 跨过多个表头列（表头 {} 列，共 {} 处）："
+                          "表头与数据无法逐列对齐".format(header_filled, span_over_labels),
+                "evidence": extra,
+            })
+            continue  # 同一张表不重复报后续规则（失败方向=少报）
+        # 规则 2：行覆盖列数与表头不一致（rowspan 已展开，避免合并单元格假阳性）→ medium
+        mismatched = [count for count in row_filled[1:] if count != header_filled]
+        if mismatched or any(len(row) > header_filled for row in grid[1:]):
+            candidates.append({
+                "kind": "table_row_column_mismatch", "severity": "medium",
+                "block_id": block.get("id"), "page": page,
+                "snippet": _clip(" / ".join(header_texts), 160),
+                "detail": "表头 {} 列，数据行覆盖列数 {}".format(
+                    header_filled, sorted(set(mismatched))[:6] or "超出表头"),
+                "evidence": extra,
+            })
+            continue
+        # 规则 3：表头非空但整列为空（数据错位/漏提取）→ medium
+        empty_cols = [ci for ci in range(header_filled)
+                      if grid[0][ci] and all(not grid[ri][ci] for ri in range(1, len(grid)))]
+        if empty_cols:
+            candidates.append({
+                "kind": "table_empty_column", "severity": "medium",
+                "block_id": block.get("id"), "page": page,
+                "snippet": _clip(" / ".join(header_texts), 160),
+                "detail": "表头有标题但整列为空（数据可能错位/漏提取）：列 {}".format(
+                    [grid[0][ci] for ci in empty_cols][:6]),
+                "evidence": extra,
+            })
+    severity_rank = {"high": 0, "medium": 1, "low": 2}
+    candidates.sort(key=lambda item: (
+        severity_rank.get(item["severity"], 3),
+        item["page"] or 0,
+        item["block_id"] if isinstance(item["block_id"], int) else -1,
+        item["kind"],
+    ))
+    counts = {}
+    for candidate in candidates:
+        counts[candidate["kind"]] = counts.get(candidate["kind"], 0) + 1
+    note = _TABLE_STRUCTURE_NOTE
+    if tables_scanned == 0:
+        note += "popo 块表里没有 table 块（或不可解析）：跳过（软失败）"
+    return {
+        "candidates": _cap_candidates(candidates, max_candidates),
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {"tables_scanned": tables_scanned, "pages": len(pages),
+                  "max_candidates": max_candidates},
+        "note": note,
+    }
+
+
 #: 规范 check 名与执行顺序（12 项；单 check 平铺旧契约，多 check 返回 results 分组）
 _READABILITY_CHECKS = (
     "running_head",
@@ -2855,6 +3034,7 @@ _READABILITY_CHECKS = (
     "latex_glyph",
     "cover_guard",
     "jp_proofread",
+    "table_structure",
 )
 
 #: 每个 check 接受的参数（其余参数拒绝；max_candidates 是候选列表共享参数）
@@ -2871,6 +3051,7 @@ _CHECK_PARAMS = {
     "latex_glyph": ("max_candidates", "include_text_formats"),
     "cover_guard": ("max_candidates",),
     "jp_proofread": ("max_candidates",),
+    "table_structure": ("max_candidates",),
 }
 
 #: check -> 实现函数（单项返回旧工具的完整契约）
@@ -2887,6 +3068,7 @@ _CHECK_IMPLS = {
     "latex_glyph": _latex_glyph_impl,
     "cover_guard": _cover_guard_impl,
     "jp_proofread": _jp_proofread_impl,
+    "table_structure": _table_structure_impl,
 }
 
 
@@ -2910,26 +3092,26 @@ def _readability_checks(params):
 
 @tool(
     name="readability_scan",
-    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~12 项——"
+    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~13 项——"
             "running_head 运行头/页码泄漏 / chapter_boundary 章节边界吞章 / "
             "note_block 连续注文块（N./[N]/①-⑳/a)）/ "
             "section_number_body 独立编号正文段 / paragraph_continuation 段末延续断段 / "
             "quote_pair 日文引号配对 / quote 引号方向 / "
             "readability_sample 抽读 N 页 digest / heading_coverage 目录↔Stage1↔标题三方覆盖 / "
             "latex_glyph TeX 缺字形与损坏字符 / cover_guard 封面三格式+源图守卫 / "
-            "jp_proofread 日文 OCR 校对（年号/拉丁 O/close-only 引号）；"
+            "jp_proofread 日文 OCR 校对（年号/拉丁 O/close-only 引号）/ table_structure 表格结构（colspan/列数/空列）；"
             "单 check 返回平铺旧契约，多 check 返回 results 分组",
     params={
         "checks": {"type": "list[str]", "required": True,
-                   "desc": "要跑的巡检项（可多选，共 12 项）：running_head / chapter_boundary / "
+                   "desc": "要跑的巡检项（可多选，共 13 项）：running_head / chapter_boundary / "
                            "note_block / section_number_body / paragraph_continuation / "
                            "quote_pair / quote / readability_sample / heading_coverage / "
-                           "latex_glyph / cover_guard / jp_proofread"},
+                           "latex_glyph / cover_guard / jp_proofread / table_structure"},
         "max_candidates": {"type": "int", "required": False,
                            "desc": "候选列表最多返回条数（各 check 缺省：running_head 200 / "
                                    "chapter_boundary 200 / note_block 100 / section_number_body 200 / "
                                    "paragraph_continuation 400 / quote_pair 200 / heading_coverage 200 / "
-                                   "latex_glyph 200 / cover_guard 50 / jp_proofread 200）；cap 只影响返回条数，"
+                                   "latex_glyph 200 / cover_guard 50 / jp_proofread 200 / table_structure 100）；cap 只影响返回条数，"
                                    "total/counts 仍是全量（截断看 truncated；超出 cap 时按全量顺序均匀抽取，"
                                    "back matter 也有代表；jp_proofread 按高严重度在前截断）"},
         "page_tolerance": {"type": "int", "required": False, "default": 2,

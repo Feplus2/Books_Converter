@@ -2655,3 +2655,15 @@
 - **回归**：tests/test_stage3_export.py 新增 4 例（列宽扣 tabcolsep、标题间距、无编号标题不变、md 保持普通空格）；全文件 65 tests 绿。hanyu 重渲染 TeX 两遍 xelatex：435 页、alignment Overfull **0**、Missing character 0；TOC/章首页图目视「第一章 语义研究」「一 语言…」有间隔。liuqing：298 页、alignment 0、Missing 0、TOC 目视通过。izuno 同代码重渲染待 C6 全量回归确认。
 - **挂账**：p75 表结构崩塌（Stage1 colspan 错误）不是本修可解 → C1 表格结构检测/兜底；PDF 文本层无空格属 glue 正常（视觉已修）。
 - **状态**：已修复并验证（2026-10-31，C0；用户反馈 T1/T3）。
+
+## 病例 091｜BCA 检查项新增 table_structure — 表格结构崩塌检查盲区（B1 用户反馈 p75 表，C1.1，2026-10-31）
+
+- **现象**（用户在 hanyu TeX→PDF 复核）：p75 亲属词表 4 列数据被挤进 colspan=3 的单元格，表头「性别/长幼关系」与数据无法逐列对齐；BCA 的 12 项 readability + check_format + audit 均未报出。
+- **根因**：12 项检查没有表格结构项；check_format 只比对“文字是否出现在产物里”，Stage1/MinerU 的 colspan 错误在 popo 数据层就被完整保留，渲染层忠实呈现 → 无缺陷信号。
+- **修补**（bca/scan_tools.py，readability_scan 第 13 项；新增 1 项 check，不改已有 12 项）：
+  - table_structure：解析 popo table 块 HTML，rowspan/colspan 展开成网格（rowspan 覆盖格计入列占用，避免合并单元格假阳性）；
+  - 规则：数据行 colspan 跨过多个表头列（表头与数据无法逐列对齐）→ high；行覆盖列数与表头不一致 → medium；表头有标题但整列为空（数据错位/漏提取）→ medium；表头自身多级 colspan（合并表头）不报、列数<2/不足 2 行不报、只报候选不改盘（失败方向=少报）；
+  - 软失败：无 popo/无 table 块 → ok=true + note。
+- **回归**：tests/test_bca_scan_extra.py 新增 6 例（hanyu 式 colspan 正例 high / 正常表不报 / 行列不齐 medium / 空列 medium / 合并表头不报 / 真实 hanyu p70 必报）；scan_extra 57 tests 绿；test_bca_scan_tools 注册表 12→13 同步。
+  真实数据：hanyu 27 表 → 2 候选（p70 high colspan、p76 medium 空列）；liuqing/izuno 0；baci 8 表 0、defend/born 0（rowspan 展开后合并单元格不误报）。
+- **状态**：C1.1 完成（2026-10-31）；T2 数据修复/原表图兜底、T4 检查项在 C1.2/C1.3 继续（需开发者批准写操作/兜底策略）。

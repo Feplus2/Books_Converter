@@ -612,6 +612,10 @@ ad-hoc 脚本 →（第二次实际使用）→ Python 函数/内部 API →（�
 > 依据：AUDIT 六高严重度（H1-H6）+ M/L；隔离 run _regress/agent-runs/bca-prod-002（v2 基线保留）。
 > 交付报告：docs/BCA-阶段A2-交付-2026-10-31.md；验收包：output/BCA验收-阶段A2-izuno-v3-2026-10-31/。
 
+### 17.5 阶段 C1 增量（2026-10-31）
+- readability_scan 12→13 checks：新增 table_structure（表格结构体检：colspan 跨表头列 high / 行列数不齐 medium / 整列空 medium；失败方向=少报，只报候选）。
+  依据：B1 用户反馈 hanyu p75 表结构崩塌（Stage1 colspan 错误）而 12 项检查均未发现。
+
 ### 18.1 数据侧（BCA 工具，自动 backup/审计）
 - H5/H6/M2/M3：popo_update 29 edits（年譜 19 掉首「一」/2 拉丁 O/1 年号/6 引号 + 12 处额外 OCR；
   ○→〇、化粧/糸/一五/ジュニア）；jp_proofread 67→38（high 0）。

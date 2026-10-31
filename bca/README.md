@@ -39,7 +39,7 @@
 | `epub_read_tools.py` | `epub_inspect(mode=nav|validate|locate)`、`compare_epub_text`（两版正文对比） |
 | `format_tools.py` | `check_format_consistency`（EPUB/md/tex 三格式一致性体检；封面全缺=不一致；keep=false 页不参与比对） |
 | `diagnose_tools.py` | `diagnose`（判卷器体检）/ `verify`（改前改后验收） |
-| `scan_tools.py` | `readability_scan(checks=[...])`（12 项巡检：运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读/标题覆盖/TeX 缺字/封面守卫/日文校对） |
+| `scan_tools.py` | `readability_scan(checks=[...])`（13 项巡检：运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读/标题覆盖/TeX 缺字/封面守卫/日文校对/表格结构） |
 | `audit_tools.py` | `structure_popo_nav_audit`（tree↔popo↔toc↔nav 四方一致性只读审计） |
 
 ## 统一契约
@@ -88,7 +88,7 @@ def pdf_text(ctx, params):
 | 18 | `epub_inspect` | 只读检查/定位 EPUB | mode=nav(pages 无)/validate/locate(pages,block_ids,query,max_hits) → nav/valid+issues/blocks+summary |
 | 19 | `check_format_consistency` | 三格式一致性体检（封面必须三格式全 present；keep=false/noise 页不参与比对） | formats/include_titles/include_footnotes/include_cover/min_block_chars/max_samples → formats/cover/footnotes/excluded/consistent |
 | 20 | `compare_epub_text` | 两版 EPUB 正文对比 | before/after/max_samples → real_loss/boundary/display_changes/content_preserved |
-| 21 | `readability_scan` | 可读性巡检（12 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample·heading_coverage·latex_glyph·cover_guard·jp_proofread]、各 check 参数 → candidates/counts/results |
+| 21 | `readability_scan` | 可读性巡检（13 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample·heading_coverage·latex_glyph·cover_guard·jp_proofread·table_structure]、各 check 参数 → candidates/counts/results |
 | 22 | `render_page` | 真值 PDF 页 → PNG（多模态读版式） | pages、dpi、bbox、mode=page·stitch·contact、cols、binarize、out_dir → images[{path,width,height,page_px}] |
 | 23 | `pdf_read` | 页级文字读取：文字层优先，扫描页可选 VLM OCR 兜底（只读） | pages、vlm、dpi、max_chars_per_page、min_text_chars → pdf/page_count/vlm/dpi/pages[{page,has_text,has_text_layer,chars,text,truncated,source,error?}]/notes |
 | 24 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（层级主源按信息量选 title_level/level；只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts{primary_source,…}/backup/notes |
@@ -136,7 +136,7 @@ def pdf_text(ctx, params):
   nav/validate 拒收 locate 的过滤参数。
 - `render_outputs(formats=[epub|md|tex])`：同一批交付格式、同一份 structure/popo 输入；
   顺序固定"先 EPUB 后 md/tex"，一次调用让三格式同口径（防 md/tex 过期）。旧产物归档、可回滚。
-- `readability_scan(checks=[...])`：十二项只读巡检共用"产物 + 证据定位 + 少报"口径；
+- `readability_scan(checks=[...])`：十三项只读巡检共用"产物 + 证据定位 + 少报"口径；
   **单 check 返回平铺旧契约**（向后兼容），多 check 返回 `results` 按 check 分组。
 - `popo_update(op=update|unescape)`：同一个写通道（popo_blocks.json + evidence + dry_run + 快照 + 审计）；
   op 决定字段改写 or 机械反转义。

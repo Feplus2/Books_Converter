@@ -1074,3 +1074,72 @@ class IzunoCapsAndRealDataTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TableStructureTest(unittest.TestCase):
+    """C1 新增 readability_scan.table_structure：表格结构体检（只报候选）。"""
+
+    def _ctx(self, directory, table_html):
+        structure = {
+            "engine": "hybrid",
+            "metadata": {"title": "表格测试", "language": "zh"},
+            "front_matter": [], "back_matter": [], "noise_ranges": [],
+            "toc_entries": [], "toc_source": None,
+            "popo_blocks_file": "popo_blocks.json", "tree": {"children": []},
+        }
+        popo = [{"id": 1, "page": 10, "type": "table", "content": table_html,
+                 "bbox": [0.1, 0.1, 0.9, 0.5], "level": -1, "title_level": 0}]
+        write_json(directory / "structure.json", structure)
+        write_json(directory / "popo_blocks.json", popo)
+        return BcaContext(directory)
+
+    def test_colspan_over_header_flagged(self):
+        html = ('<table><tr><td>义位</td><td>亲属关系</td><td>性别</td><td>长幼关系</td></tr>'
+                '<tr><td>丈夫</td><td colspan="3">(近亲属)+(男性)</td></tr></table>')
+        with tempfile.TemporaryDirectory() as td:
+            result = call_scan(self._ctx(Path(td), html), "table_structure")
+            self.assertTrue(result["ok"], result)
+            self.assertIn("table_colspan_over_header", result["counts"])
+            self.assertEqual(result["counts"]["table_colspan_over_header"], 1)
+
+    def test_well_formed_table_not_flagged(self):
+        html = ('<table><tr><td>义位</td><td>关系</td><td>性别</td></tr>'
+                '<tr><td>丈夫</td><td>配偶</td><td>男</td></tr>'
+                '<tr><td>妻子</td><td>配偶</td><td>女</td></tr></table>')
+        with tempfile.TemporaryDirectory() as td:
+            result = call_scan(self._ctx(Path(td), html), "table_structure")
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["total"], 0)
+
+    def test_row_column_mismatch_medium(self):
+        html = ('<table><tr><td>a</td><td>b</td><td>c</td><td>d</td></tr>'
+                '<tr><td>1</td><td>2</td><td>3</td></tr></table>')
+        with tempfile.TemporaryDirectory() as td:
+            result = call_scan(self._ctx(Path(td), html), "table_structure")
+            self.assertIn("table_row_column_mismatch", result["counts"])
+            self.assertEqual(result["candidates"][0]["severity"], "medium")
+
+    def test_empty_column_flagged_medium(self):
+        html = ('<table><tr><td>a</td><td>b</td><td>c</td></tr>'
+                '<tr><td>1</td><td>2</td><td></td></tr>'
+                '<tr><td>3</td><td>4</td><td></td></tr></table>')
+        with tempfile.TemporaryDirectory() as td:
+            result = call_scan(self._ctx(Path(td), html), "table_structure")
+            self.assertIn("table_empty_column", result["counts"])
+
+    def test_merged_header_not_flagged(self):
+        html = ('<table><tr><td colspan="2">单数</td><td>复数</td></tr>'
+                '<tr><td>阳性</td><td>中性</td><td>阴性</td></tr></table>')
+        with tempfile.TemporaryDirectory() as td:
+            result = call_scan(self._ctx(Path(td), html), "table_structure")
+            self.assertEqual(result["total"], 0)
+
+    def test_real_hanyu_p70_table_flagged(self):
+        hanyu = REPO_ROOT / "_regress/agent-runs/bca-b-001/hanyu"
+        if not (hanyu / "popo_blocks.json").is_file():
+            self.skipTest("hanyu 工作区不存在")
+        result = call_scan(BcaContext(hanyu), "table_structure", max_candidates=100)
+        self.assertTrue(result["ok"], result)
+        hits = [c for c in result["candidates"] if c.get("page") == 70]
+        self.assertTrue(hits, "p70 亲属词表应被 table_structure 报出")
+        self.assertEqual(hits[0]["severity"], "high")
