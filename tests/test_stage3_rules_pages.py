@@ -94,5 +94,44 @@ class PreferPopoPageContentTest(unittest.TestCase):
         self.assertEqual(pages[330][0]["text"], "新注")     # 只改文本，类型由 _prefer_popo_page_types 管
 
 
+
+class PreferPopoPageTitleTest(unittest.TestCase):
+    """C5-G2：popo 已把前/后页块标为 title 时，Stage1 正文块同步为标题渲染。
+
+    liuqing 前言 3 个小标题在 md/tex 是 H3/subsection，EPUB 曾是 <p> 且不进 nav。
+    """
+
+    _BOOK = {"front_matter": [{"page_start": 1, "page_end": 2}]}
+
+    def test_stage1_text_becomes_title(self):
+        pages = {1: [{"type": "text", "text": "想事儿的人：20世纪西方思想家",
+                      "bbox": [120, 200, 880, 240]}]}
+        popo = [{"page": 1, "type": "title", "level": 2,
+                 "content": "想事儿的人：20世纪西方思想家",
+                 "bbox": [0.12, 0.20, 0.88, 0.24]}]
+        self.assertEqual(
+            _prefer_popo_page_content(pages, popo, self._BOOK), 1)
+        self.assertEqual(pages[1][0]["type"], "title")
+        self.assertEqual(pages[1][0]["text_level"], 2)
+
+    def test_popo_text_does_not_retype(self):
+        pages = {1: [{"type": "text", "text": "正文", "bbox": [100, 100, 300, 300]}]}
+        popo = [{"page": 1, "type": "text", "content": "正文",
+                 "bbox": [0.1, 0.1, 0.3, 0.3]}]
+        self.assertEqual(
+            _prefer_popo_page_content(pages, popo, self._BOOK), 0)
+        self.assertEqual(pages[1][0]["type"], "text")
+
+    def test_existing_title_text_synced_kept_type(self):
+        pages = {1: [{"type": "title", "text": "旧标题", "text_level": 1,
+                      "bbox": [100, 100, 300, 300]}]}
+        popo = [{"page": 1, "type": "title", "level": 2, "content": "新标题",
+                 "bbox": [0.1, 0.1, 0.3, 0.3]}]
+        self.assertEqual(
+            _prefer_popo_page_content(pages, popo, self._BOOK), 1)
+        self.assertEqual(pages[1][0]["type"], "title")
+        self.assertEqual(pages[1][0]["text"], "新标题")
+
+
 if __name__ == "__main__":
     unittest.main()

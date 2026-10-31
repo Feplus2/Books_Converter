@@ -1169,26 +1169,44 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict) -
         key = _bbox_key(block.get("bbox"))
         if key is None:
             continue
-        by_key.setdefault((page, key), []).append(content.strip())
+        by_key.setdefault((page, key), []).append({
+            "content": content.strip(),
+            "type": block.get("type"),
+            "level": block.get("level"),
+        })
 
     changed = 0
-    for (page, key), contents in by_key.items():
-        if len(contents) != 1:
+    retyped = 0
+    for (page, key), items in by_key.items():
+        if len(items) != 1:
             continue  # 同 bbox 多块：不猜
-        content = contents[0]
+        item = items[0]
+        content = item["content"]
         for block in pages.get(page, []):
             if not isinstance(block, dict):
                 continue
-            if block.get("type") not in ("text", "paragraph"):
+            if block.get("type") not in ("text", "paragraph", "title"):
                 continue
             if _bbox_key(block.get("bbox")) != key:
                 continue
             if (block.get("text") or "").strip() != content:
                 block["text"] = content
                 changed += 1
+            # C5-G2：popo 已标 title 而 Stage1 仍是正文块时同步类型/层级，
+            # 让 _render_pages_html 输出 h 标签（md/tex 已按标题渲染，EPUB 曾为 <p>）。
+            level = item.get("level")
+            if (item.get("type") == "title"
+                    and block.get("type") in ("text", "paragraph")
+                    and isinstance(level, int) and not isinstance(level, bool)
+                    and 1 <= level <= 3):
+                block["type"] = "title"
+                block["text_level"] = level
+                retyped += 1
     if changed:
         logger.info(f"  前后页文本同步(popo): {changed} 块采用已修正内容")
-    return changed
+    if retyped:
+        logger.info(f"  前后页标题对齐(popo): {retyped} 块按 title 渲染")
+    return changed + retyped
 
 
 def _render_pages_html(

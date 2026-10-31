@@ -2691,3 +2691,11 @@
 - **修补**（stage3_epub.py）：新增 _PUNCT_PROTECT_RE（http/https/ftp/www 前缀串 + email），先整体打 NUL 占位符，标点转换后原样还原；失败方向=保护失败也不改内容（正则只匹配可确定形态）。
 - **回归**：tests/test_style_channel.py 新增 PunctProtectTest 2 例（URL/邮箱原样、普通标点仍转换）；_content 比对时 URL 归一（旧产物全角属有意修复，不算内容回归）；style_channel 54 tests 绿。
 - **状态**：C5-G8 完成（2026-10-31）。
+
+## 病例 095｜EPUB 前后页 — popo 已判 title 的块仍渲染成段落（C5-G2，2026-10-31）
+
+- **现象**（B 独立复核 medium）：liuqing 前言 3 个小标题在 md 是 H3、TeX 是 subsection，EPUB 却是普通段落且不进 nav（hanyu 同类现象）。
+- **根因**：前/后页走 Stage1 content_list，popo 的 title 类型不会回写；A2 的 _prefer_popo_page_content 只同步文本，不同步类型/层级 → _render_pages_html 只按 Stage1 类型渲染。
+- **修补**（stage3_epub._prefer_popo_page_content）：同页+精确 bbox 匹配时，若 popo 块 title 且 level 1..3，而 Stage1 块为 text/paragraph → 同步类型与 text_level（同一 bbox 多块仍不猜；范围外/非文本不动作）。
+- **回归**：tests/test_stage3_rules_pages.py 新增 3 例（正文块同步为标题、popo 正文不改类型、既有标题仅同步文本）；rules_pages 13 tests 绿。真实书：liuqing EPUB front_03 三个前言小标题已输出 h3 标签；hanyu EPUB 重渲染 validate valid/0 broken；md/tex 未变。
+- **状态**：C5-G2 完成（2026-10-31）。
