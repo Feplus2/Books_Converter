@@ -2644,3 +2644,14 @@
 - **修补**（stage3_export.py，显示层窄修）：render_unit_tex 新增 _referenced_fids（扫描 p/quote/li/epigraph/table 的 FNREF），未被引用的 fndef 与未锚定尾注一并进章末「注释」itemize（失败方向=多列不少列）；_TEX_MATH_UNICODE 补 ⇌→\rightleftharpoons、∵→\because、∴→\therefore（amssymb 已加载）。
 - **回归**：tests/test_stage3_export.py 新增 3 例（未引用 fndef 进注释列表/带引用仍内联/字形映射）；export+footnote+render_consistency 全绿；hanyu 重渲染 TeX 两遍 xelatex 435 页（+2 页注释列表），Missing character 0、PDF U+FFFF 0；TeX 中 hyponym/superordinate/上坐标词/关于语义格 均存在；页图 p142 复核 ⇌ 正常显示；latex_glyph 0。EPUB/md 未变。
 - **状态**：已修复并验证（B1 收尾，2026-10-31；独立复核 delta 见 _regress/agent-runs/bca-b-002-audit/verify/AUDIT-B-delta.md）。
+
+## 病例 090｜TeX 导出 — 三线表右侧出头 + 标题编号与标题文字间距被吞（B1 用户实测，2026-10-31）
+
+- **现象**（用户复核 hanyu/liuqing 成品）：① 汉语语义学 TeX→PDF 三线表全部右侧出头，log 48 条 Overfull \hbox（alignment 类 24/36/48/60/72pt）；② PDF 目录/章题「第一章语义研究」「一语言是人类的基本工具之一」编号与文字之间无空格（md/EPUB 正常）。
+- **根因**：① _col_spec_tex 把各列宽按 \linewidth 比例相加，但 longtable 每列还要加两侧 \tabcolsep（2*ncol*6pt），整表必然右溢出；② xeCJK 默认吞 CJK 字符之间的 ASCII 空格，且 _TEX_TEXT_EXTRA 把 U+3000 归一成 ASCII 空格（字体缺字形兜底），全角空格兜底同样失效。
+- **修补**（stage3_export.py，显示层窄修）：
+  - _col_spec_tex 列宽改 p{\dimexpr(\linewidth-2*ncol*\tabcolsep)*w/total\relax}，内容宽之和精确等于可用行宽；
+  - 新增 _tex_title_escape：标题/节标题/目录行在编号后插 \hspace{0.45em} 显式胶水（编号模式：第X章/一/01 等）；md/EPUB 不受影响。
+- **回归**：tests/test_stage3_export.py 新增 4 例（列宽扣 tabcolsep、标题间距、无编号标题不变、md 保持普通空格）；全文件 65 tests 绿。hanyu 重渲染 TeX 两遍 xelatex：435 页、alignment Overfull **0**、Missing character 0；TOC/章首页图目视「第一章 语义研究」「一 语言…」有间隔。liuqing：298 页、alignment 0、Missing 0、TOC 目视通过。izuno 同代码重渲染待 C6 全量回归确认。
+- **挂账**：p75 表结构崩塌（Stage1 colspan 错误）不是本修可解 → C1 表格结构检测/兜底；PDF 文本层无空格属 glue 正常（视觉已修）。
+- **状态**：已修复并验证（2026-10-31，C0；用户反馈 T1/T3）。

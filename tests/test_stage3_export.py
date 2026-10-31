@@ -57,8 +57,8 @@ class TestMarkdown(unittest.TestCase):
 class TestTex(unittest.TestCase):
     def test_basic_shapes(self):
         tex = render_unit_tex(_unit())
-        self.assertIn("\\chapter*{第一章 测试}", tex)   # 星号命令+手动入 TOC（标题自带书编号）
-        self.assertIn("\\addcontentsline{toc}{chapter}{第一章 测试}", tex)
+        self.assertIn("\\chapter*{第一章\\hspace{0.45em}测试}", tex)   # 星号命令+手动入 TOC（标题自带书编号）
+        self.assertIn("\\addcontentsline{toc}{chapter}{第一章\\hspace{0.45em}测试}", tex)
         self.assertIn("$E=mc^2$", tex)
         self.assertIn("\\[H = \\sum_i p_i \\dot q_i - L \\qquad (3.47)\\]", tex)
         self.assertIn("\\footnote{参见《某书》第 7 页。}", tex)          # 内联脚注
@@ -100,7 +100,7 @@ class TestTex(unittest.TestCase):
             self.assertIn("\\input", txt)
             self.assertIn("完整 TeX 文档", txt)
             # 注释不影响既有内容（正文断言与整文档形态一致）
-            self.assertIn("\\chapter*{第一章 测试}", txt)
+            self.assertIn("\\chapter*{第一章\\hspace{0.45em}测试}", txt)
             self.assertNotIn("\\documentclass", txt)
 
     def test_booktabs_rule_relax(self):
@@ -490,6 +490,41 @@ class TestTexGlyphFallback(unittest.TestCase):
         self.assertNotIn("⇌", out)
         self.assertNotIn("∵", out)
         self.assertNotIn("∴", out)
+
+
+class TestTexUserReportedFixes(unittest.TestCase):
+    """B1 用户实测两处 TeX 显示层问题：
+    ① 三线表右侧出头（列宽没扣 tabcolsep 内边距）；
+    ② 标题编号与标题文字之间空格被 xeCJK 吞掉（PDF 显示「第一章语义研究」）。"""
+
+    def test_col_spec_subtracts_tabcolsep(self):
+        from stage3_export import _col_spec_tex
+        spec = _col_spec_tex([["义位", "亲属关系", "性别", "长幼关系"],
+                              ["丈夫", "(近亲属)", "+", "→"]], 4)
+        self.assertIn("\\dimexpr", spec)
+        self.assertIn("-8\\tabcolsep", spec)          # 2 * ncol
+        self.assertNotIn("0.", spec)                  # 不再用裸比例线宽
+
+    def test_title_numbering_space_preserved_in_tex(self):
+        unit = {"kind": "chapter", "title": "第一章 语义研究", "parts": ["<p>正文。</p>"]}
+        tex = render_unit_tex(unit)
+        self.assertIn(r"\chapter*{第一章\hspace{0.45em}语义研究}", tex)
+        self.assertIn(r"\addcontentsline{toc}{chapter}{第一章\hspace{0.45em}语义研究}", tex)
+        unit2 = {"kind": "chapter", "title": "章", "parts": ["<h3>一 语言是人类的基本工具之一</h3>"]}
+        tex2 = render_unit_tex(unit2)
+        self.assertIn(r"\subsection*{一\hspace{0.45em}语言是人类的基本工具之一}", tex2)
+
+    def test_title_without_numbering_unchanged(self):
+        unit = {"kind": "chapter", "title": "序", "parts": ["<p>正文。</p>"]}
+        tex = render_unit_tex(unit)
+        self.assertIn("\\chapter*{序}", tex)
+        self.assertNotIn("\u3000", tex.split("\\chapter*{")[1].split("}")[0])
+
+    def test_md_keeps_plain_space(self):
+        unit = {"kind": "chapter", "title": "第一章 语义研究", "parts": ["<p>正文。</p>"]}
+        md = render_unit_md(unit)
+        self.assertIn("## 第一章 语义研究", md)
+        self.assertNotIn("\u3000", md)
 
 
 class TestTexQuotes(unittest.TestCase):

@@ -91,8 +91,8 @@ GOLDEN_MD = (
 )
 
 GOLDEN_TEX = (
-    "\\chapter*{第一章 测试}\n\\addcontentsline{toc}{chapter}{第一章 测试}\n"
-    "\\markboth{第一章 测试}{}\n\n正文第一段，带脚注标记\\footnote{注文甲。}。\n\n"
+    "\\chapter*{第一章\\hspace{0.45em}测试}\n\\addcontentsline{toc}{chapter}{第一章\\hspace{0.45em}测试}\n"
+    "\\markboth{第一章\\hspace{0.45em}测试}{}\n\n正文第一段，带脚注标记\\footnote{注文甲。}。\n\n"
     "正文第二段。\n\n跨页续段 the\n\ncontinuation\n"
 )
 

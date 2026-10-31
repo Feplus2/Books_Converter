@@ -419,15 +419,24 @@ def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> st
 
 def _col_spec_tex(rows: list[list[str]], ncol: int) -> str:
     """longtable 列宽按各列最大单元格长度加权（'l' 列不换行，长文本单元格
-    做出 4386pt Overfull 实测）；raggedright 防窄列两端对齐拉花。"""
+    做出 4386pt Overfull 实测）；raggedright 防窄列两端对齐拉花。
+
+    B1 hanyu 用户实测：p{...} 宽度直接按 \\linewidth 比例相加时，每列还要另加
+    两侧 \\tabcolsep 内边距（共 2*ncol*\\tabcolsep = 12~72pt），整表右侧出头
+    （48 条 Overfull \\hbox in alignment）。故各列内容宽之和 = \\linewidth -
+    2*ncol*\\tabcolsep，用 \\dimexpr 精确分配。
+    """
     weights: list[int] = []
     for ci in range(ncol):
         w = max((len(_MARK_RE.sub("", r[ci])) for r in rows if ci < len(r)),
                 default=1)
         weights.append(max(3, min(w, 30)))
     total = sum(weights)
-    return "".join(">{\\raggedright\\arraybackslash}p{%.3f\\linewidth}"
-                   % (w / total) for w in weights)
+    pad = 2 * ncol
+    return "".join(
+        ">{\\raggedright\\arraybackslash}p{\\dimexpr"
+        "(\\linewidth-%d\\tabcolsep)*%d/%d\\relax}"
+        % (pad, w, total) for w in weights)
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +630,25 @@ def _tex_quotes_span(s: str, opening: bool) -> tuple[str, bool]:
     return "".join(out), opening
 
 
+_TEX_TITLE_NUMBER_RE = re.compile(
+    r"^(第?[一二三四五六七八九十百千零〇\d]+[章节编部]?|[一二三四五六七八九十百千零〇]+|\d{1,3})"
+    r"[ \u3000]+")
+
+
+def _tex_title_escape(s: str) -> str:
+    """TeX 标题转义：编号与标题文字之间插入显式 0.45em 间隔（显示层窄修）。
+
+    背景：xeCJK 默认忽略 CJK 字符之间的 ASCII 空格，PDF 里会渲染成
+    「第一章语义研究」；md/EPUB 正常。全角空格 U+3000 会被 _TEX_TEXT_EXTRA
+    归一成 ASCII 空格（字体缺字形兜底），仍会被吞，故用 \hspace 显式胶水；
+    只改 TeX 标题显示，不改内容/锚点/md/EPUB。失败方向：不匹配则普通转义。
+    """
+    m = _TEX_TITLE_NUMBER_RE.match(s)
+    if not m:
+        return _tex_escape(s, quotes=True)
+    return (_tex_escape(m.group(1), quotes=True) + r"\hspace{0.45em}"
+            + _tex_escape(s[m.end():], quotes=True))
+
 def _tex_escape(s: str, *, quotes: bool = False) -> str:
     # quotes=True：单串路径（标题/作者/caption/脚注）整串成对转换；正文由
     # _emit_tokens_tex 跨 math 段统一处理，此处不得二次转换（否则半对引号）
@@ -683,10 +711,10 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     import stage3_epub as _s3
     title_display = unit.get("title_display") or _s3._display_title(unit.get("title", ""))
     if unit.get("kind") == "divider":
-        t = _tex_escape(title_display, quotes=True)
+        t = _tex_title_escape(title_display)
         out.append(f"\\part*{{{t}}}\n\\addcontentsline{{toc}}{{part}}{{{t}}}\n")
     else:
-        t = _tex_escape(title_display, quotes=True)
+        t = _tex_title_escape(title_display)
         out.append(f"\\chapter*{{{t}}}\n\\addcontentsline{{toc}}{{chapter}}{{{t}}}\n"
                    f"\\markboth{{{t}}}{{}}\n")
 
@@ -699,7 +727,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             if re.sub(r"\s+", "", ev[2]) == title_key:
                 continue
             cmd = _TEX_LEVEL.get(min(ev[1], 5), "paragraph")
-            t = _tex_escape(ev[2], quotes=True)
+            t = _tex_title_escape(ev[2])
             line = f"\\{cmd}*{{{t}}}\n"
             if cmd in ("section", "subsection"):
                 line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"
