@@ -3022,3 +3022,4 @@
 - **修复**：文件名唯一后缀（-2/-3…）+ 独占创建（`open(..., "x")`），遇到已存在（含旧遗留）也顺延；归档格式/返回语义/审计/回滚路径不变。
 - **验证**：新增 2 例（同秒两次 remove 两个文件内容完整；预置归档不被覆盖），test_bca_mutate_tools 66 OK、contract 28 OK。
 - **状态**：完成（commit 见 git log），圣殿已补写的 supplement 归档保留、不丢证据。
+- **追记（task-27）**：圣殿 round3 supplement 9 条已由插入前快照 20261101-013210-f047 回填完整 block 字段（与 live 记录同源字段，content/type/page 逐字未改；旧 4 字段版本备份为 .before-backfill），main 2 + supplement 9 = 11 块与 popo 差异核对一致。
