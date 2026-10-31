@@ -1,3 +1,13 @@
+# HANDOFF — 入口（更新于 2026-10-31 阶段 C 收尾中；B/A 见下）
+
+**阶段 C 进度（2026-10-31）**：
+- 已完成并提交：C0 T1/T3（FIXLOG 090, ae184f4）、C1.1 table_structure（03a9fe9）、
+  C5 G2/G5/G8/G9/G12（fa064c6/b21ca37/a97222b/f841a1f）、C6 exam 金标回归（三本 IMPROVED）、
+  C6 readability prop + run_all 集成（3c7c908）、C6 脚注映射 FP 修复（f841a1f）。
+- C4 PDF 书签层级：评估后挂账（FIXLOG 097，实验已 revert）。
+- 验收包：**output/BCA验收-阶段C-2026-10-31/**（三本成品 EPUB/MD/TeX/PDF + C-FINDINGS + 全量回归清单 + evidence）。
+- 待开发者拍板：T2 hanyu p70 表格重排（方案 A/B）、C2 O1 图片能力预算、C3 断引/竖排 VLM ≤80 页、C5-G7 nav 3 层。
+- T2 沙盒预览：output/BCA-C-提案/T2-hanyu-p70-表格重排-预览/（方案 A 已就绪，等批准执行）。
 # HANDOFF — 入口（更新于 2026-10-31 阶段 C 计划建立；B 见下）
 
 **阶段 C 计划已建立**：`docs/BCA-阶段C-计划-2026-10-31.md`（用户反馈 T1-T4 + 挂账排期）。
