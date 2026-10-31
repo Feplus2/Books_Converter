@@ -44,7 +44,7 @@ BLOCK_TYPES = ("text", "title", "page_footnote", "image_caption",
 FOOTNOTE_MIN_CHARS = 10
 NEEDLE_LEN = 40
 FOOTNOTE_NEEDLE_LEN = 30
-TITLE_MIN_FUZZY = 6
+TITLE_MIN_FUZZY = 4
 SAMPLE_SNIPPET_CHARS = 80
 ERROR_MAX_CHARS = 300
 
@@ -79,6 +79,13 @@ _MATH_SYMBOLS = {
     "\\sim": "~", "\\leq": "≤", "\\geq": "≥", "\\to": "→",
     "\\rightarrow": "→", "\\pm": "±", "\\mp": "∓", "\\infty": "∞",
 }
+_ROMAN_MAP = str.maketrans({
+    "Ⅰ": "I", "Ⅱ": "II", "Ⅲ": "III", "Ⅳ": "IV", "Ⅴ": "V", "Ⅵ": "VI",
+    "Ⅶ": "VII", "Ⅷ": "VIII", "Ⅸ": "IX", "Ⅹ": "X", "Ⅺ": "XI", "Ⅻ": "XII",
+    "ⅰ": "i", "ⅱ": "ii", "ⅲ": "iii", "ⅳ": "iv", "ⅴ": "v", "ⅵ": "vi",
+    "ⅶ": "vii", "ⅷ": "viii", "ⅸ": "ix", "ⅹ": "x", "ⅺ": "xi", "ⅻ": "xii",
+})
+
 _CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 _TEX_SENTINELS = {
     "\\$": "\u0001", "\\%": "\u0002", "\\&": "\u0003", "\\_": "\u0004",
@@ -124,7 +131,10 @@ def normalize(text):
     """匹配口径：全角折半角 + 标点归并 + 压白 + ASCII 折叠。"""
     if not isinstance(text, str):
         return ""
-    text = _narrow(text).translate(_PUNCT_MAP)
+    # C5-G5 第二轮：跨格式归一去掉反斜杠转义工件（popo/md/epub 里 \~、\* 等，
+    # TeX 侧命令剥离后本来就不留反斜杠；失败方向=少报，避免转义写法造成假缺失）。
+    text = text.replace(chr(92), "")
+    text = _narrow(text).translate(_PUNCT_MAP).translate(_ROMAN_MAP)
     text = _WS_RE.sub("", text)
     text = re.sub(r"-{2,}", "-", text)
     text = re.sub(r"\.{2,}", ".", text)
@@ -259,6 +269,10 @@ def _tex_to_text(body):
     body = re.sub(r"\\\\", " ", body)
     # C5-G5：标题编号间距 \hspace{0.45em}（T3 修复引入）带参数，generic 命令剥离
     # 会留下 "0.45em" 打断标题匹配 → 先整体去掉（hanyu/liuqing 大量标题误报根因）。
+    # C5-G5：字体命令写法的文本符号先还原（哨兵法避开 TeX 断行 ~ 的替换）。
+    body = body.replace(chr(92) + "textasciitilde", chr(1))
+    body = body.replace(chr(92) + "textasciicircum", chr(2))
+    body = body.replace(chr(92) + "textbackslash", chr(3))
     body = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", body)
     # \textcircled{N} → 圈码字符（脚注编号在 TeX 脚注正文里是命令形式，
     # 不还原会被拆成数字而匹配不上 popo 的 ①②，hanyu id2626 实测）。
@@ -269,6 +283,7 @@ def _tex_to_text(body):
         body)
     body = re.sub(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?", " ", body)
     body = body.replace("{", " ").replace("}", " ").replace("~", " ")
+    body = body.replace(chr(1), "~").replace(chr(2), "^").replace(chr(3), "")
     for sentinel, original in _TEX_SENTINEL_BACK.items():
         body = body.replace(sentinel, original)
     # TeX 成对引号 ligature：第四场 FIXLOG 071 后 tex 导出把 ASCII " 转成
@@ -627,6 +642,12 @@ def _check_titles(blocks, data):
     missing = []
     for block in blocks:
         if block.get("type") != "title":
+            continue
+        # C5-G5 第二轮：产品渲染层按 level 判定标题；level 无效的 title 型块
+        # 各格式都会渲染成正文（hanyu 12 个“title 型非标题”块），不是格式差异。
+        level = block.get("level")
+        if not (isinstance(level, int) and not isinstance(level, bool)
+                and 1 <= level <= 6):
             continue
         content = _block_content(block)
         title = normalize(_LATEX_SUP_RE.sub("", _strip_tags(content)))

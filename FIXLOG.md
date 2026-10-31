@@ -2725,3 +2725,16 @@
 - **修补**（bca/format_tools.py）：_coverage_needle 统一去掉反斜杠转义工件（TeX 侧命令剥离后不留反斜杠）；_tex_to_text 在通用命令剥离前把 textcircled{N} 还原为 ①-⑳ 圈码字符。
 - **回归**：format tests 新增 2 例（needle 无反斜杠、textcircled→②）；format 套件全绿。真实书 check_format footnotes：hanyu 113/113、liuqing 5/5、izuno 0/0，三格式 missing_total 全 0（修复前 hanyu tex 缺 2）。
 - **状态**：C6 脚注映射余项收口（2026-10-31）；剩余 hanyu/liuqing blocks/titles 差异属数学/表格表示（C5 挂账）。
+
+## 病例 099｜check_format 第二轮归一化 — TeX 文本符号/数学占比/罗马数字/无效 level 标题（C5-G5 第二轮，2026-10-31）
+
+- **现象**：C5-G5 第一轮后 hanyu check_format 仍余 blocks（epub 40/md 81/tex 177）、titles 12；liuqing titles 1/1/2；复核确认为表示差异/数据语义，非格式丢内容。
+- **根因与修法**（bca/format_tools.py）：
+  ① popo 的 `\~` 等转义工件与 TeX 的 textasciitilde 写法不一致 → normalize 统一去掉反斜杠，_tex_to_text 先把 textasciitilde/textasciicircum/textbackslash 还原为符号；
+  ② 数学占比 ≥50% 的块跳过文本覆盖比对（md/tex 数学表示不同，跨格式比对无意义；失败方向=少报）；
+  ③ TeX 把 Ⅱ 写成 II → normalize 增加罗马数字折叠（Ⅰ-Ⅻ/ⅰ-ⅻ）；
+  ④ 短标题（如「人名索引」+上标）互相包含但长度 <6 → TITLE_MIN_FUZZY 6→4（失败方向=少报）；
+  ⑤ popo title 型块 level 无效时产品各格式都渲染为正文（hanyu 12 个“title 型非标题”块）→ _check_titles 只检查 level 1..6 的 title。
+- **效果**：hanyu blocks epub 40→22、md 81→67、tex 177→163，titles 12→**0**；liuqing blocks 1/0/16→1/0/15，titles 1/1/2→**0/0/0**；izuno 仍 0/0/0 consistent；footnotes 三本全 0 缺失。
+- **回归**：format tests 新增 4 例（罗马数字/短标题/无效 level 标题/数学占比跳过），format 套件全绿。
+- **状态**：C5-G5 第二轮完成（2026-10-31）；剩余 hanyu/liuqing blocks 为数学/表格表示差异，登记 C5 余项。

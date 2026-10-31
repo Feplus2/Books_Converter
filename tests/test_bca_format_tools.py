@@ -774,3 +774,30 @@ class TestFootnoteNeedleArtifacts(unittest.TestCase):
         mod = bca.format_tools
         text = mod._tex_to_text("\\textcircled{2} 这里的“他”")
         self.assertIn("②", text)
+
+class CrossFormatNormalizationRound2Test(unittest.TestCase):
+    """C5-G5 第二轮：罗马数字/短标题/无效 level/数学占比的归一与少报口径。"""
+
+    def test_roman_numerals_folded(self):
+        mod = bca.format_tools
+        self.assertEqual(mod.normalize("阿伦特Ⅱ"), mod.normalize("阿伦特II"))
+        self.assertEqual(mod.normalize("第Ⅻ章"), mod.normalize("第XII章"))
+
+    def test_short_title_fuzzy_threshold(self):
+        mod = bca.format_tools
+        self.assertTrue(mod._title_hit(mod.normalize("人名索引"),
+                                      [mod.normalize("人名索引①")]))
+
+    def test_invalid_level_title_not_checked(self):
+        mod = bca.format_tools
+        blocks = [{"id": 1, "page": 2, "type": "title", "level": -1,
+                   "content": "语言学教材"}]
+        data = {"body": "", "title_candidates": []}
+        self.assertEqual(mod._check_titles(blocks, data), [])
+
+    def test_math_heavy_block_skipped_in_coverage(self):
+        mod = bca.format_tools
+        content = "$x+y=z$ $a^2+b^2=c^2$ $\\langle xi\\rangle$ $^{\\triangle}$"
+        blocks = [{"id": 1, "page": 1, "type": "text", "content": content}]
+        data = {"body": mod.normalize("无关正文"), "footnote_text": ""}
+        self.assertEqual(mod._check_text_coverage(blocks, data), [])
