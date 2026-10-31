@@ -941,15 +941,22 @@ def _check_nav_extra_entry(bag, nav_entries, references, labels, sources):
         )
 
 
-def _check_nav_duplicate(bag, nav_entries, sources):
+def _check_nav_duplicate(bag, nav_entries, sources, references=None):
     """nav 重复条目：区分"真重复"与"跨层同名合法"。
 
     - 同 norm + 同 level + 同 href → high（真重复条目）；
     - 同 norm + 同 level + 不同 href → medium（同深度同名，疑似重复，需 BCA 判断）；
-    - 同 norm 但 level 不同 → 不报（合法：如「注」章内作品小标题与顶层作品章题同名）。
+    - 同 norm 但 level 不同 → 不报（合法：如「注」章内作品小标题与顶层作品章题同名）；
+    - nav 同名次数 ≤ 主参照（popo title）同名次数 → 合法重复，不报（如 nav
+      展开到第 3 层后每节末「思考题」大量同名）。失败方向=少报。
     """
     if "nav" not in sources or not nav_entries:
         return
+    reference_counts = {}
+    for item in references or []:
+        norm = item.get("norm")
+        if norm:
+            reference_counts[norm] = reference_counts.get(norm, 0) + 1
     buckets = {}
     for entry in nav_entries:
         buckets.setdefault(entry["norm"], []).append(entry)
@@ -960,6 +967,10 @@ def _check_nav_duplicate(bag, nav_entries, sources):
         levels = {entry["level"] for entry in entries}
         if len(levels) > 1:
             continue  # 跨层同名合法（失败方向=少报，不误报 high）
+        # 第 3 层 nav 里每节末「思考题」这类合法同名大量出现；主参照同名
+        # 次数不少于 nav 时视为合法重复（失败方向=少报，绝不误报）。
+        if reference_counts.get(norm, 0) >= len(entries):
+            continue
         hrefs = [entry["href"] for entry in entries]
         same_href = len(set(hrefs)) == 1
         bag.add(
@@ -1177,7 +1188,7 @@ def structure_popo_nav_audit(ctx, params):
     _check_nav_missing_title(bag, nav_entries, nav_reference, sources,
                              skip_pages=front_pages)
     _check_nav_extra_entry(bag, nav_entries, references, labels, sources)
-    _check_nav_duplicate(bag, nav_entries, sources)
+    _check_nav_duplicate(bag, nav_entries, sources, nav_reference)
     _check_nav_level(bag, nav_entries, source_entries, sources)
     order_reference, order_name = nav_reference, nav_reference_name
     if not order_reference:

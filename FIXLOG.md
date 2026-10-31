@@ -2749,3 +2749,20 @@
 - **效果**：hanyu blocks 22/67/163→**20/50/104**（titles 0）；**liuqing 1/0/15→0/0/0，check_format consistent=True**；izuno 仍 0/0/0；footnotes 三本 0 缺失。
 - **回归**：format tests 新增 3 例（md 数学剔除、TeX hspace 先剥离、圈码归一）；format 套件全绿。
 - **状态**：C5-G5 第三轮完成（2026-10-31）；hanyu 剩余 blocks 主要为表格/复杂数学表示差异，收益递减，登记 C5 余项。
+
+## 病例 101｜EPUB nav 深度上限 2 层 → 默认 3 层（C5-G7 用户口径，2026-10-31）
+
+- **口径（用户拍板）**：nav 默认 3 层；原本深度 ≤3 的书不受影响，更深的标题不进目录，但正文中仍是标题（h5/h6，不降级为正文）。
+- **现象**：无「编」层书的 EPUB nav 只有 2 层（章 + 章下 H3），hanyu/liuqing 深层小节不进目录；audit `nav_missing_title` 报 240/121 条（均为深层小节，非内容缺陷）。
+- **根因**：`stage3_epub._render_popo_body` 只把 `level == spine_level+1` 收进 unit.subs；`_emit_popo_body` 只生成「章 → 子标题」两级。
+- **修法**（stage3_epub.py）：
+  - 新增 `NAV_MAX_DEPTH = 3`；无「编」时 `max_sub_rel=2`（章 → 节 h3 → 小节 h4 = 3 层），有「编」时 `max_sub_rel=1`（编 → 章 → 节 = 3 层，不再加深）；
+  - subs 改存相对层 `(rel, title, anchor)`；新增 `_sub_nav_tree` 折叠 nav 树；`_emit_popo_body` 生成 Section(h3) → Link(h4) 第 3 层；
+  - 更深的标题仍按 `h{min(rel+2, 6)}` 渲染——正文标题层级保留。
+- **audit 口径**（bca/audit_tools.py）：`nav_missing_title` 仍以 popo 为主参照（nav 变深后自然下降）；`nav_duplicate` 增加「主参照同名次数 ≥ nav 同名次数 → 合法重复」豁免（否则每节末「思考题」42 次被误报）。
+- **验证**：
+  - liuqing nav 101→**261**（depth 0/1/2 = 16/85/160），validate valid/broken 0，audit medium 135→**13**（nav_missing 121→0）；
+  - hanyu nav 75→**188**（23/52/113），validate valid，audit medium 275→**163**（nav_missing 240→128，余额 H5/H6 超 3 层不显示，属口径）；
+  - baci/defend/born nav 深度分布不变（仅 +1 封面条目，旧产物未重渲染），validate 全 valid。
+- **测试**：新增 tests/test_stage3_nav_depth.py（7 例）；test_bca_audit_tools 39 例（新增合法同名豁免 + 超参照仍报 2 例）；stage3 相关套件全绿。
+- **状态**：完成（2026-10-31），G7 用户口径落地。

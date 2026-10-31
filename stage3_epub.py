@@ -59,6 +59,10 @@ _CHAPTER_HINT = re.compile(
     r'|\d{1,3}[.、．)](?!\d)\s*\S)',
     re.I,
 )
+# C5-G7（2026-10-31 用户口径）：EPUB nav 默认最多 3 层嵌套。
+# 无「编」层：章 → 节(H3) → 小节(H4)；有「编」层：编 → 章 → 节（已是
+# 3 层，不再向下加深）。更深的标题仍渲染为正文标题（h5/h6），只是不进 nav。
+NAV_MAX_DEPTH = 3
 
 
 def _spine_from_toc(toc_entries: list) -> tuple:
@@ -1531,6 +1535,11 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         f"  Popo 层级: partition={partition_level}, spine={spine_level}"
     )
 
+    # nav 深度上限（NAV_MAX_DEPTH=3）：章占 nav 第 1 层；无「编」时还可收
+    # 两级子标题（节=h3、小节=h4），有「编」时编/章已占 2 层、只收 1 级。
+    # 更深标题照常渲染 h5/h6（正文标题层级保留），只是不进 nav。
+    max_sub_rel = NAV_MAX_DEPTH - 1 - (1 if partition_level is not None else 0)
+
     units = []
     cur = None
     open_para = None
@@ -1767,13 +1776,14 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 # （病例 016：旧版 level 直接映射，节与章撞在 h2，层级感丢失）
                 htag = f"h{min(level - spine_level + 2, 6)}"
                 cur["parts"].append(f'<{htag} id="{anchor}">{_mathmlify(convert(display))}</{htag}>')
-                if level == spine_level + 1:
-                    # 跨页近似重复去重：与上一子标题去标点包含即跳过
-                    # （subs 分支此前无判重，病例 Feeling Great 的
-                    # '4 Karen's Story'/'4. Karen's Story' 双目录）
-                    if not cur["subs"] or not _similar(
-                            _normalize(cur["subs"][-1][1]), dkey):
-                        cur["subs"].append((level, display, anchor))
+                rel = level - spine_level
+                if rel <= max_sub_rel:
+                    # 跨页近似重复去重：同一相对层与上一子标题去标点包含即跳过
+                    # （病例 Feeling Great 的 '4 Karen's Story'/'4. Karen's Story' 双目录）
+                    if not cur["subs"] or not (
+                            cur["subs"][-1][0] == rel
+                            and _similar(_normalize(cur["subs"][-1][1]), dkey)):
+                        cur["subs"].append((rel, display, anchor))
             continue
 
         # ── 页脚注：收集待锚定，章末尾注统一渲染 ──
@@ -1855,13 +1865,36 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     return units
 
 
+def _sub_nav_tree(subs: list) -> list:
+    """把 _render_popo_body 的扁平 subs 折叠成 nav 树（纯数据，便于单测）。
+
+    subs 项为 (rel_level, title, anchor)：rel_level=1 是章下第一级（节=h3），
+    2 是第二级（小节=h4）。返回节点列表：
+      {"title": str, "anchor": str, "children": [{"title", "anchor"}, ...]}
+
+    失败方向=不动作：第二级出现在第一级之前（数据异常）时挂到章下，不丢条目。
+    """
+    nodes = []
+    for item in subs or []:
+        try:
+            rel, title, anchor = int(item[0]), item[1], item[2]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if rel <= 1 or not nodes:
+            nodes.append({"title": title, "anchor": anchor, "children": []})
+        else:
+            nodes[-1]["children"].append({"title": title, "anchor": anchor})
+    return nodes
+
+
 def _emit_popo_body(units: list, book, spine: list, css,
                     chapter_idx: int, lang: str) -> tuple:
     """把 _render_popo_body 的单元写入 EPUB，返回 (body_spine_info, chapter_idx)。
 
-    TOC 结构（最多 3 层）：
+    TOC 结构（最多 NAV_MAX_DEPTH=3 层）：
     - 编(divider) → Section 嵌套章链接
-    - 章(chapter) → Link；有子标题的章 → (Section(href), (子标题锚点链接...))
+    - 章(chapter) → Link；有子标题的章 → (Section(href), 子标题导航...)
+    - 无编书：章 → 节 Section → 小节 Link（第 3 层）
     """
     body_spine_info = []
     group_info = {"parent_link": None, "children_links": []}
@@ -1912,13 +1945,30 @@ def _emit_popo_body(units: list, book, spine: list, css,
             book.add_item(chapter)
             spine.append(chapter)
             if unit["subs"]:
-                sub_links = tuple(
-                    epub.Link(f"{file_name}#{anchor}", sub_title,
-                              f"sub_{chapter_idx}_{k}")
-                    for k, (_lv, sub_title, anchor) in enumerate(unit["subs"])
-                )
+                nav_nodes = _sub_nav_tree(unit["subs"])
+                sub_links = []
+                for gi, node in enumerate(nav_nodes):
+                    node_href = f"{file_name}#{node['anchor']}"
+                    kids = node["children"]
+                    if kids:
+                        # 节(Section) → 小节(Links)：nav 第 3 层
+                        sub_links.append((
+                            epub.Section(node["title"], href=node_href),
+                            tuple(
+                                epub.Link(
+                                    f"{file_name}#{kid['anchor']}",
+                                    kid["title"],
+                                    f"sub_{chapter_idx}_{gi}_{gk}")
+                                for gk, kid in enumerate(kids)
+                            ),
+                        ))
+                    else:
+                        sub_links.append(epub.Link(
+                            node_href, node["title"],
+                            f"sub_{chapter_idx}_{gi}"))
                 group_info["children_links"].append(
-                    (epub.Section(title_display, href=file_name), sub_links)
+                    (epub.Section(title_display, href=file_name),
+                     tuple(sub_links))
                 )
             else:
                 group_info["children_links"].append(

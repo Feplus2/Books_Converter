@@ -606,6 +606,37 @@ class TestNavChecks(AuditTestBase):
         self.assertEqual(items[0]["severity"], "high")
         self.assertTrue(items[0]["evidence"]["same_href"])
 
+    def test_nav_duplicate_legitimate_repeat_suppressed(self):
+        """第 3 层 nav 合法同名（每节末「思考题」）：主参照也多次同名 → 不报。
+
+        C5-G7 nav 默认 3 层后，H4「思考题」类合法同名大量进入 nav；只有
+        nav 同名次数超过主参照同名次数时才可能是真重复。
+        """
+        from bca.audit_tools import _FindingBag, _check_nav_duplicate
+        bag = _FindingBag()
+        nav_entries = [
+            {"norm": "思考题", "title": "思考题", "level": 3,
+             "href": "a.xhtml#h1", "nav_index": 0},
+            {"norm": "思考题", "title": "思考题", "level": 3,
+             "href": "a.xhtml#h2", "nav_index": 1},
+        ]
+        references = [{"norm": "思考题"}, {"norm": "思考题"}]
+        _check_nav_duplicate(bag, nav_entries, ["nav"], references)
+        self.assertEqual(bag.sorted_items(), [])
+
+    def test_nav_duplicate_exceeding_reference_still_flagged(self):
+        from bca.audit_tools import _FindingBag, _check_nav_duplicate
+        bag = _FindingBag()
+        nav_entries = [
+            {"norm": "x", "title": "X", "level": 1,
+             "href": "a.xhtml#h%d" % i, "nav_index": i}
+            for i in range(3)
+        ]
+        _check_nav_duplicate(bag, nav_entries, ["nav"], [{"norm": "x"}])
+        items = bag.sorted_items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["kind"], "nav_duplicate")
+
     def test_nav_level_mismatch(self):
         tree = make_tree([tree_node("第一章 起点", 1),
                           tree_node("第二章 终点", 10, level=2)])
