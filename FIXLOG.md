@@ -2738,3 +2738,14 @@
 - **效果**：hanyu blocks epub 40→22、md 81→67、tex 177→163，titles 12→**0**；liuqing blocks 1/0/16→1/0/15，titles 1/1/2→**0/0/0**；izuno 仍 0/0/0 consistent；footnotes 三本全 0 缺失。
 - **回归**：format tests 新增 4 例（罗马数字/短标题/无效 level 标题/数学占比跳过），format 套件全绿。
 - **状态**：C5-G5 第二轮完成（2026-10-31）；剩余 hanyu/liuqing blocks 为数学/表格表示差异，登记 C5 余项。
+
+## 病例 100｜check_format 第三轮 — md/EPUB 数学源码、\hspace 切分顺序、圈码标记（C5-G5 第三轮，2026-10-31）
+
+- **现象**：第二轮后 hanyu 仍余 blocks 22/67/163、liuqing 1/0/15；复核为数学源码/命令顺序/圈码表示差异（非内容丢失）。
+- **根因与修法**（bca/format_tools.py）：
+  ① md 保留 `$...$`/`$$...$$` 数学源码、EPUB 保留 `<math>` 内容，而 popo needle 已剔公式段 → md/EPUB 侧同样剔数学段（`_clean_md` + EPUB `<math>` 去除）；
+  ② TeX 标题的 `\hspace{0.45em}` 若落入数学切分段会被 `_tex_math_text` 剥成数字 0.45em → `_tex_to_text`/`_tex_math_text` 先整段去掉 hspace；
+  ③ 圈码引用标记 ①-⑳/㉑-㉟ 跨格式呈现不同（正文/上标/textcircled）→ normalize 统一剔除。
+- **效果**：hanyu blocks 22/67/163→**20/50/104**（titles 0）；**liuqing 1/0/15→0/0/0，check_format consistent=True**；izuno 仍 0/0/0；footnotes 三本 0 缺失。
+- **回归**：format tests 新增 3 例（md 数学剔除、TeX hspace 先剥离、圈码归一）；format 套件全绿。
+- **状态**：C5-G5 第三轮完成（2026-10-31）；hanyu 剩余 blocks 主要为表格/复杂数学表示差异，收益递减，登记 C5 余项。

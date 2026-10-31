@@ -801,3 +801,22 @@ class CrossFormatNormalizationRound2Test(unittest.TestCase):
         blocks = [{"id": 1, "page": 1, "type": "text", "content": content}]
         data = {"body": mod.normalize("无关正文"), "footnote_text": ""}
         self.assertEqual(mod._check_text_coverage(blocks, data), [])
+
+class CrossFormatMathAndCircledTest(unittest.TestCase):
+    """C5-G5 第三轮：md/EPUB 数学段剔除、hspace 先剥离、圈码统一剔除。"""
+
+    def test_md_math_source_removed(self):
+        mod = bca.format_tools
+        text = mod._clean_md("正文 $x+y$ 与 $$z$$ 结束")
+        self.assertNotIn("$", text)
+        self.assertIn("正文", text)
+
+    def test_tex_hspace_removed_before_math_split(self):
+        mod = bca.format_tools
+        body, _fn = mod._clean_tex(
+            chr(92) + "subsection*{02" + chr(92) + "hspace{0.45em}标题}")
+        self.assertNotIn("0.45em", mod.normalize(body))
+
+    def test_circled_markers_removed_in_normalize(self):
+        mod = bca.format_tools
+        self.assertEqual(mod.normalize("想法①与②"), mod.normalize("想法与"))

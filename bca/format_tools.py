@@ -134,6 +134,8 @@ def normalize(text):
     # C5-G5 第二轮：跨格式归一去掉反斜杠转义工件（popo/md/epub 里 \~、\* 等，
     # TeX 侧命令剥离后本来就不留反斜杠；失败方向=少报，避免转义写法造成假缺失）。
     text = text.replace(chr(92), "")
+    # 圈码引用标记（①-⑳/㉑-㉟）跨格式呈现不同（正文/上标/命令），比对前统一剔除
+    text = re.sub(r"[①-⑳㉑-㉟]", "", text)
     text = _narrow(text).translate(_PUNCT_MAP).translate(_ROMAN_MAP)
     text = _WS_RE.sub("", text)
     text = re.sub(r"-{2,}", "-", text)
@@ -221,6 +223,9 @@ def _clean_md(raw_text):
     text = _MD_HEAD_RE.sub(" ", text)
     text = _MD_QUOTE_RE.sub(" ", text)
     text = _strip_md_table_syntax(text)
+    # C5-G5 第二轮：md 保留的 $...$ 数学源码与 popo needle（已剔公式段）不对齐，
+    # 跨格式比对前先整体剔除公式段（失败方向=少报；数学块 needle 另已跳过）。
+    text = _MATH_SEG_RE.sub(" ", text)
     return text
 
 
@@ -245,6 +250,7 @@ def _tex_extract_brace(text, start):
 
 def _tex_math_text(segment):
     """数学段近似降级：保留数字/常见符号，去掉上下标与未知命令。"""
+    segment = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", segment)
     segment = re.sub(r"\^\s*\{[^{}]*\}", "", segment)
     segment = re.sub(r"_\s*\{[^{}]*\}", "", segment)
     segment = re.sub(
@@ -260,6 +266,8 @@ def _tex_math_text(segment):
 
 
 def _tex_to_text(body):
+    # 标题编号间距命令先整体去掉（即使被数学切分吃掉也不会留下 0.45em 数字）
+    body = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", body)
     # 脚注上标写法：$\textasciicircum{}\{\textcircled{1}\}\$（末尾 $ 已变哨兵）
     body = re.sub(r"\$[^$\u0001]{0,120}\u0001", " ", body)
     body = re.sub(r"(?<!\$)\$\$(?!\$).*?(?<!\$)\$\$(?!\$)",
@@ -355,7 +363,9 @@ def _read_epub_format(path):
         opf_files = [name for name in names if name.endswith(".opf")]
         opf_raw = (archive.read(opf_files[0]).decode("utf-8", errors="replace")
                    if opf_files else "")
-    body_text = " ".join(_strip_tags(raws[name]) for name in body_files)
+    body_text = " ".join(
+        _strip_tags(re.sub(r"<math\b.*?</math>", " ", raws[name], flags=re.S | re.I))
+        for name in body_files)
     nav_titles = []
     for name in nav_files:
         for match in re.finditer(r"<a\b[^>]*>(.*?)</a>", raws[name],
