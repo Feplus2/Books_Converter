@@ -2938,3 +2938,12 @@
 - **边界**：渲染层只消费 type=page_footnote 注文（text 型目标忽略、内容不丢；扩 text 消费挂账）；跨单元同注
   只首单元回链（防跨文件悬空）；认领失败注文兜底到最后一个内容页。
 - **状态**：工具面+渲染层完成（2026-10-31）；真书试点（baci/defend）进行中，结果见追记。
+
+### 病例 111 追记｜真书试点 baci/defend（2026-10-31 晚）
+
+- **绑定**：baci 146 条（candidates high，全部同页 page_footnote）；defend 139 条（endnote_pair high 128 页脚注 + candidates 同页/符号 11；3 条 text 目标按口径排除、挂账）。
+- **效果**：baci EPUB noteref 138→**146**（注文锚点/回链 146/146、dangling 0）、md 145→146；defend noteref 10→**147**（139 binding + 8 旧规则回退）、md 10→147；两书 exam pass、epub validate issues=[]。
+- **页图复核**：18 页图 / 20 样本（含章末注跨页）**20/20 confirmed**（预算 ≤30）。
+- **内容守恒**：EPUB 正文（去 aside）字符多重集改前=改后（baci 214986=214986、defend 553083=553083）；注文覆盖 146/146、139/139；md 仅脚注引用/定义变化；回归 hanyu/liuqing/izuno 无 binding 逐字一致。
+- **残余**：① binding 模式跨单元脚注 id 重复（front/back 各单元从 fn_1 编号，baci/defend 各 7 组），已开 task-15（全局唯一 id + exam 跨文件重复检查）；② 3 条 text 型目标待渲染层扩展；③ baci qc 红黄/tex 6 条缺注为既有问题（另挂账）。
+- **状态**：试点通过（数字见 _regress/agent-runs/bca-fn-001/pilot/REPORT.md）；task-15 修复后复跑收尾。
