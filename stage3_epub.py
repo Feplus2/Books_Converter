@@ -431,6 +431,9 @@ def _prepare_footnote_bindings(bindings, popo_blocks, translations=None,
         "pending": set(notes),
         "note_rec": {},
         "call_seq": 0,
+        # binding 模式全局脚注序号：贯穿 front/body/back 的 _render_popo_body/
+        # _render_pages_html 共享，保证 EPUB 跨文件 id 与 md [^id] 全局唯一。
+        "id_seq": 0,
     }
 
 
@@ -438,6 +441,16 @@ def _bind_next_call(state) -> int:
     """一次渲染调用（一个 EPUB 文件 / 一个 md 单元组）序号。"""
     state["call_seq"] = int(state.get("call_seq", 0)) + 1
     return state["call_seq"]
+
+
+def _next_fn_id(state) -> int:
+    """binding 模式全局脚注 id 序号（贯穿 front/body/back 与 md 全部单元）。
+
+    跨文件唯一的前提：同一产物只用一个 binding_state；legacy（无 binding）
+    state 为 None，不经过这里（旧局部编号逐字节不变）。
+    """
+    state["id_seq"] = int(state.get("id_seq", 0)) + 1
+    return state["id_seq"]
 
 
 def _strip_note_marker_prefix(text: str, marker) -> str:
@@ -1993,7 +2006,6 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
     渲染（内容不丢、不造悬空链接）。旧路径不受影响（逐字节不变）。
     """
     call_id = _bind_next_call(state)
-    counter = [0]
     html_parts = []
     plain_footnotes = []   # 未被 binding 消费的页脚注块（旧口径渲染）
     claimed_notes = []     # 本文件认领的绑定注文（按首次认领顺序）
@@ -2029,17 +2041,15 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
                 note = state["notes"].get(note_id)
                 if not isinstance(note, dict):
                     continue
-                counter[0] += 1
                 fn = {
                     "marker": note.get("marker") or binding["marker_core"],
-                    "text": note["text"], "id": counter[0],
+                    "text": note["text"], "id": _next_fn_id(state),
                     "backlinks": [], "claimed": True, "bound": note_id,
                 }
                 state["note_rec"][note_id] = {"fn": fn, "call_id": call_id}
                 state["pending"].discard(note_id)
                 claimed_notes.append(fn)
-            counter[0] += 1
-            ref_id = counter[0]
+            ref_id = _next_fn_id(state)
             fn["backlinks"].append((f"fnref_{ref_id}", fn["marker"]))
             pos, pattern = hit
             link = (f'<a epub:type="noteref" id="fnref_{ref_id}" '
@@ -2403,8 +2413,16 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     rule_merged = [0]   # 规则回捞合并计数（日志用）
     toc_lookup = _build_toc_lookup(toc_entries)
     prev_unit_key = None  # 上一个编/章单元的归一化标题（查重）
-    fn_counter = [0]      # 脚注序号（全书唯一 id）
+    fn_counter = [0]      # 脚注序号（legacy 无 binding：沿用旧局部编号）
     last_page = 0         # 当前遍历到的页码（未锚定脚注的清扫水位）
+
+    def _alloc_fn_id() -> int:
+        """脚注 id 分配。binding 模式 = 共享全局序号（跨 front/body/back、
+        跨 md 单元唯一）；legacy 模式 = 旧局部序号（输出逐字节不变）。"""
+        if binding_state is not None:
+            return _next_fn_id(binding_state)
+        fn_counter[0] += 1
+        return fn_counter[0]
 
     def _similar(a, b):
         """相邻单元标题判重：去标点/大小写后互为包含视为同一编/章
@@ -2443,8 +2461,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                     break
                 if pos < 0:
                     continue
-                fn_counter[0] += 1
-                n = fn_counter[0]
+                n = _alloc_fn_id()
                 link = (f'<a epub:type="noteref" id="fnref_{n}" '
                         f'href="#fn_{n}">{pat}</a>')
                 seg = seg[:pos] + link + seg[pos + len(pat):]
@@ -2494,11 +2511,10 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 note = binding_state["notes"].get(note_id)
                 if not isinstance(note, dict):
                     continue
-                fn_counter[0] += 1
                 fn = {
                     "marker": (note.get("marker")
                                or binding.get("marker_core") or "※"),
-                    "text": note["text"], "id": fn_counter[0],
+                    "text": note["text"], "id": _alloc_fn_id(),
                     "backlinks": [], "claimed": True,
                     "bound": note_id,
                 }
@@ -2507,8 +2523,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 }
                 binding_state["pending"].discard(note_id)
                 unit.setdefault("fn_list", []).append(fn)
-            fn_counter[0] += 1
-            ref_id = fn_counter[0]
+            ref_id = _alloc_fn_id()
             fn["backlinks"].append((f"fnref_{ref_id}", fn["marker"]))
             pos, pattern = hit
             link = (f'<a epub:type="noteref" id="fnref_{ref_id}" '

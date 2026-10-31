@@ -670,5 +670,176 @@ class TestCrossUnitMultiMarker(unittest.TestCase):
         self.assertNotIn("noteref", "\n".join(unit_b["parts"]))
 
 
+class TestGlobalFootnoteIds(unittest.TestCase):
+    """binding 模式脚注 id 全局唯一（task-15）：front/body/back 共享序号。"""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.wd = Path(self._td.name) / "book"
+        self.wd.mkdir(parents=True)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _structure(self):
+        return {
+            "engine": "popo", "popo_blocks_file": "popo_blocks.json",
+            "metadata": {"title": "测试书", "language": "zh"},
+            "front_matter": [{"label": "前言", "type": "preface",
+                              "page_start": 1, "page_end": 1, "keep": True}],
+            "back_matter": [{"label": "附录", "type": "appendix",
+                             "page_start": 3, "page_end": 3, "keep": True}],
+            "body": [],
+            "toc_entries": [{"text": "第一章", "level": 2, "page": 2}],
+            "noise_ranges": [],
+        }
+
+    def _content_list(self):
+        return [
+            {"type": "text", "text": "前页标记①。", "page_idx": 0,
+             "bbox": [0, 0, 1000, 100]},
+            {"type": "page_footnote", "text": "① 前页注。", "page_idx": 0,
+             "bbox": [0, 900, 1000, 1000]},
+            {"type": "title", "text": "第一章", "page_idx": 1,
+             "bbox": [0, 0, 1000, 100]},
+            {"type": "text", "text": "正文标记②。", "page_idx": 1,
+             "bbox": [0, 200, 1000, 400]},
+            {"type": "page_footnote", "text": "② 正文注。", "page_idx": 1,
+             "bbox": [0, 900, 1000, 1000]},
+            {"type": "text", "text": "后页标记③。", "page_idx": 2,
+             "bbox": [0, 200, 1000, 400]},
+            {"type": "page_footnote", "text": "③ 后页注。", "page_idx": 2,
+             "bbox": [0, 900, 1000, 1000]},
+        ]
+
+    def _build_workdir(self, with_bindings=True):
+        wd = self.wd
+        popo = [
+            {"id": 1, "type": "text", "content": "前页标记①。", "page": 1,
+             "source_id": "t:1", "bbox": [0, 0, 1, 0.1]},
+            {"id": 2, "type": "page_footnote", "content": "① 前页注。",
+             "page": 1, "source_id": "t:2", "bbox": [0, 0.9, 1, 1.0]},
+            {"id": 3, "type": "title", "content": "第一章", "level": 2,
+             "page": 2, "source_id": "t:3", "bbox": [0, 0, 1, 0.1]},
+            {"id": 4, "type": "text", "content": "正文标记②。", "page": 2,
+             "source_id": "t:4", "bbox": [0, 0.2, 1, 0.4]},
+            {"id": 5, "type": "page_footnote", "content": "② 正文注。",
+             "page": 2, "source_id": "t:5", "bbox": [0, 0.9, 1, 1.0]},
+            {"id": 6, "type": "text", "content": "后页标记③。", "page": 3,
+             "source_id": "t:6", "bbox": [0, 0.2, 1, 0.4]},
+            {"id": 7, "type": "page_footnote", "content": "③ 后页注。",
+             "page": 3, "source_id": "t:7", "bbox": [0, 0.9, 1, 1.0]},
+        ]
+        _write(wd / "popo_blocks.json", popo)
+        _write(wd / "structure.json", self._structure())
+        _write(wd / "paddleocr" / "content_list.json", self._content_list())
+        (wd / "paddleocr" / "images").mkdir(parents=True, exist_ok=True)
+        if with_bindings:
+            _bindings_file(wd, [_binding(1, 2, "①"), _binding(4, 5, "②"),
+                                _binding(6, 7, "③")])
+        return popo
+
+    def _render_products(self):
+        structure = self._structure()
+        content_list = self._content_list()
+        epub = s3.generate_epub(
+            "测试书", {"content_list": content_list, "images_dir": ""},
+            structure, str(self.wd), pdf_path="", stem="测试书")
+        ex.export_book(str(self.wd), {"md"}, export_lang="orig",
+                       trans_lang="zh")
+        return epub
+
+    def test_epub_and_md_ids_globally_unique(self):
+        self._build_workdir()
+        epub = self._render_products()
+        all_ids, noteref = [], 0
+        with zipfile.ZipFile(epub) as z:
+            for name in z.namelist():
+                if not name.endswith(".xhtml"):
+                    continue
+                text = z.read(name).decode("utf-8", "replace")
+                ids = re.findall(r'id="([^"]+)"', text)
+                self.assertEqual(len(ids), len(set(ids)),
+                                 f"{name} 文件内重复 id")
+                all_ids.extend(ids)
+                idset = set(ids)
+                for tag in re.findall(r'<a\b[^>]*epub:type="noteref"[^>]*>',
+                                      text):
+                    noteref += 1
+                    m = re.search(r'href="#([^"]+)"', tag)
+                    self.assertTrue(m)
+                    self.assertIn(m.group(1), idset)   # 同文件可解析
+        self.assertEqual(len(all_ids), len(set(all_ids)),
+                         "跨文件重复 id: "
+                         f"{[i for i in all_ids if all_ids.count(i) > 1]}")
+        fn_ids = [i for i in all_ids if i.startswith("fn_")]
+        self.assertEqual(len(fn_ids), 3)
+        # 全局序号贯穿 front→body→back：注文 id 1/3/5，noteref 2/4/6
+        self.assertEqual(sorted(int(i[3:]) for i in fn_ids), [1, 3, 5])
+        self.assertEqual(noteref, 3)
+        # md：3 个引用 + 3 个唯一定义
+        units = ex.build_units(self.wd, use_translations=False)
+        md = "\n".join(ex.render_unit_md(u) for u in units)
+        refs = re.findall(r"\[\^([^\]]+)\](?!:)", md)
+        defs = re.findall(r"^\[\^([^\]]+)\]:", md, re.M)
+        self.assertEqual(len(refs), 3)
+        self.assertEqual(len(defs), len(set(defs)))
+        self.assertEqual(len(defs), 3)
+        for ref in refs:
+            self.assertIn(ref, defs)
+
+    def test_exam_pass_and_no_cross_file_dup(self):
+        from exam.footnote_link_audit import audit_workdir
+        self._build_workdir()
+        self._render_products()
+        report = audit_workdir(self.wd)
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["stats"]["cross_file_duplicate_ids"], 0)
+        self.assertEqual(report["stats"]["md_duplicate_defs"], 0)
+
+    def test_exam_detects_cross_file_duplicate_ids(self):
+        from exam.footnote_link_audit import audit_workdir
+        self._build_workdir()
+        epub = self.wd / "dup.epub"
+        with zipfile.ZipFile(epub, "w") as z:
+            for name in ("EPUB/ch1.xhtml", "EPUB/ch2.xhtml"):
+                z.writestr(name, '<html><body><p class="footnote" '
+                                 'id="fn_9">注</p></body></html>')
+        report = audit_workdir(self.wd, epub_path=str(epub))
+        self.assertEqual(report["verdict"], "fail")
+        self.assertGreater(report["stats"]["cross_file_duplicate_ids"], 0)
+        self.assertTrue(any(f["kind"] == "epub_duplicate_id_cross_file"
+                            and f["severity"] == "fail"
+                            for f in report["findings"]))
+
+    def test_exam_detects_duplicate_md_definitions(self):
+        from exam.footnote_link_audit import audit_workdir
+        self._build_workdir()
+        md = self.wd / "dup.md"
+        md.write_text("# 章\n\n正文[^1]。\n\n[^1]: 甲。\n\n[^1]: 乙。\n",
+                      encoding="utf-8")
+        report = audit_workdir(self.wd, md_path=str(md))
+        self.assertEqual(report["verdict"], "fail")
+        self.assertTrue(any(f["kind"] == "md_duplicate_def"
+                            and f["severity"] == "fail"
+                            for f in report["findings"]))
+
+    def test_exam_legacy_cross_file_dup_only_info(self):
+        """无 binding（legacy）跨文件同号是既有格式：只报 info 不判 fail。"""
+        from exam.footnote_link_audit import audit_workdir
+        self._build_workdir(with_bindings=False)
+        epub = self.wd / "legacy.epub"
+        with zipfile.ZipFile(epub, "w") as z:
+            for name in ("EPUB/ch1.xhtml", "EPUB/ch2.xhtml"):
+                z.writestr(name, '<html><body><p class="footnote" '
+                                 'id="fn_1">注</p></body></html>')
+        report = audit_workdir(self.wd, epub_path=str(epub))
+        self.assertFalse(any(f["severity"] == "fail"
+                             for f in report["findings"]))
+        self.assertTrue(any(f["kind"] == "epub_duplicate_id_cross_file"
+                            and f["severity"] == "info"
+                            for f in report["findings"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

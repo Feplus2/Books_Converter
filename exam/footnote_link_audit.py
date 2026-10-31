@@ -259,10 +259,14 @@ def _epub_files_text(epub: Path):
         return None
 
 
-def _audit_epub(epub: Path | None, findings: list) -> dict:
+def _audit_epub(epub: Path | None, findings: list,
+                strict_ids: bool = False) -> dict:
+    """EPUB 链接图审计。strict_ids=True（binding 模式）时跨文件重复 id 判
+    fail；legacy 无 binding 的跨文件同号是既有格式，只报 info（失败方向=少报）。"""
     stats = {"epub": str(epub) if epub else "", "epub_files": 0,
              "noteref": 0, "note_ids": 0, "backlinks": 0,
-             "dangling_href": 0, "dangling_backlink": 0, "duplicate_ids": 0}
+             "dangling_href": 0, "dangling_backlink": 0, "duplicate_ids": 0,
+             "cross_file_duplicate_ids": 0}
     if epub is None:
         findings.append({"kind": "epub_missing", "severity": "unknown",
                          "reason": "未找到 EPUB 产物，跳过链接图审计",
@@ -275,11 +279,14 @@ def _audit_epub(epub: Path | None, findings: list) -> dict:
                          "evidence": {"path": str(epub)}})
         return stats
     all_text = []
+    id_files = {}       # id -> [文件名]（跨文件重复检查）
     for name, text in files:
         stats["epub_files"] += 1
         all_text.append(text)
         ids = _ID_RE.findall(text)
         id_set = set(ids)
+        for ident in id_set:
+            id_files.setdefault(ident, []).append(name)
         if len(ids) != len(id_set):
             stats["duplicate_ids"] += len(ids) - len(id_set)
             findings.append({"kind": "epub_duplicate_id", "severity": "fail",
@@ -306,11 +313,24 @@ def _audit_epub(epub: Path | None, findings: list) -> dict:
                     "evidence": {"file": name, "href": "#" + target}})
         stats["note_ids"] += len(re.findall(
             r'<p\b[^>]*class="footnote"[^>]*\bid="fn_\d+"', text))
+    cross_dups = {ident: names for ident, names in id_files.items()
+                  if len(names) > 1}
+    stats["cross_file_duplicate_ids"] = len(cross_dups)
+    if cross_dups:
+        sample = dict(sorted(cross_dups.items())[:20])
+        findings.append({
+            "kind": "epub_duplicate_id_cross_file",
+            "severity": "fail" if strict_ids else "info",
+            "reason": (f"{len(cross_dups)} 个 id 在多个 xhtml 文件重复出现"
+                       + ("（跨文件 #id 可能命中错误目标）" if strict_ids
+                          else "（legacy 无 binding 的既有格式，本轮挂账不改）")),
+            "evidence": {"ids": sample}})
     stats["_plain"] = norm("".join(_HTML_TAG_RE.sub(" ", t) for t in all_text))
     return stats
 
 
-def _audit_md(md: Path | None, findings: list) -> dict:
+def _audit_md(md: Path | None, findings: list,
+              strict_ids: bool = False) -> dict:
     stats = {"md": str(md) if md else "", "md_refs": 0, "md_defs": 0,
              "md_dangling": 0, "md_unreferenced_defs": 0,
              "md_duplicate_defs": 0}
@@ -344,10 +364,13 @@ def _audit_md(md: Path | None, findings: list) -> dict:
                                    "（多单元同号/GMF 容错，内容不丢）",
                          "evidence": {"defs": unreferenced[:20]}})
     if dup_defs:
-        findings.append({"kind": "md_duplicate_def", "severity": "info",
-                         "reason": f"{len(dup_defs)} 个 [^id] 定义重复（多单元"
-                                   "脚注序号独立，既有格式）",
-                         "evidence": {"defs": dup_defs[:20]}})
+        findings.append({
+            "kind": "md_duplicate_def",
+            "severity": "fail" if strict_ids else "info",
+            "reason": (f"{len(dup_defs)} 个 [^id] 定义重复"
+                       + ("（binding 模式必须全局唯一）" if strict_ids
+                          else "（legacy 多单元序号独立，既有格式挂账）")),
+            "evidence": {"defs": dup_defs[:20]}})
     stats["_plain"] = norm(_HTML_TAG_RE.sub(" ", text))
     return stats
 
@@ -404,8 +427,11 @@ def audit_workdir(workdir, epub_path=None, md_path=None) -> dict:
     stats.update(_audit_bindings(workdir, blocks, findings))
     epub = _find_product(workdir, epub_path, "epub", ("*.epub",))
     md = _find_product(workdir, md_path, "md", ("*.md",))
-    epub_stats = _audit_epub(epub, findings)
-    md_stats = _audit_md(md, findings)
+    # binding 模式（有 binding 文件且有条目）= 脚注 id 必须全局唯一 →
+    # 跨文件重复 id/重复 [^id] 定义判 fail；legacy 只报 info（失败方向=少报）
+    strict_ids = bool(stats.get("binding_file") and stats.get("bindings_total"))
+    epub_stats = _audit_epub(epub, findings, strict_ids=strict_ids)
+    md_stats = _audit_md(md, findings, strict_ids=strict_ids)
     lost = _audit_content_presence(workdir, blocks, epub_stats, md_stats,
                                    findings)
     for source in (epub_stats, md_stats):
