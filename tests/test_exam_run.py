@@ -226,7 +226,7 @@ def _make_mini_run(tmp, title="第一章 测试", page=1):
 HEADLINE_KEYS = {
     "toc_pass", "toc_fail", "toc_unknown", "toc_error", "toc_pass_rate",
     "nav_rate", "prop_counts", "recall_median", "recall_p10",
-    "pages_recall_lt_0.8", "pages_extra_gt_0.35",
+    "pages_recall_lt_0.8", "pages_extra_gt_0.35", "readability_pass",
 }
 
 

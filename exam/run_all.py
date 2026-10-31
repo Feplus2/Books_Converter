@@ -19,6 +19,7 @@ from pathlib import Path
 from exam.build_questions import build_book_questions
 from exam.common import GOLD_ROOT
 from exam.prop_checks import run_checks
+from exam.readability_prop import run_prop as run_readability_prop
 from exam.text_recall import grade as grade_recall
 from exam.toc_exam import grade as grade_toc
 
@@ -34,7 +35,7 @@ def _pick(part, key):
     return part.get(key)
 
 
-def _build_headline(toc_report, prop_report, recall_report):
+def _build_headline(toc_report, prop_report, recall_report, readability_report=None):
     """从四份报告提取一页纸摘要；对应部分出错则该键为 None。"""
     summary = _pick(toc_report, "summary")
     if not isinstance(summary, dict):
@@ -56,10 +57,11 @@ def _build_headline(toc_report, prop_report, recall_report):
         "recall_p10": _pick(recall_report, "recall_p10"),
         "pages_recall_lt_0.8": _pick(recall_report, "pages_recall_lt_0.8"),
         "pages_extra_gt_0.35": _pick(recall_report, "pages_extra_gt_0.35"),
+        "readability_pass": _pick(readability_report, "pass"),
     }
 
 
-def run_all(book, run_dir, gold_root=GOLD_ROOT):
+def run_all(book, run_dir, gold_root=GOLD_ROOT, readability_prop=None):
     """对一本书 + 一个管线输出目录做全套体检，返回合并报告 dict。"""
     # 1. 出题 + 目录判卷（出题出错时 toc 部分记 error，不拿空卷当 0 分）
     try:
@@ -89,14 +91,24 @@ def run_all(book, run_dir, gold_root=GOLD_ROOT):
     except Exception as exc:
         recall_report = _error_part("text_recall", exc)
 
+    readability_report = None
+    if readability_prop:
+        try:
+            readability_report = run_readability_prop(
+                run_dir, prop=readability_prop)
+        except Exception as exc:
+            readability_report = _error_part("readability_prop", exc)
+
     return {
         "kind": "exam_run",
         "book": book,
         "run": str(run_dir),
-        "headline": _build_headline(toc_report, prop_report, recall_report),
+        "headline": _build_headline(toc_report, prop_report, recall_report,
+                                   readability_report),
         "toc": toc_report,
         "prop": prop_report,
         "recall": recall_report,
+        "readability": readability_report,
     }
 
 
@@ -121,9 +133,12 @@ def main(argv=None):
     parser.add_argument("--out", help="报告输出 JSON 路径；缺省打印到 stdout")
     parser.add_argument("--gold-root", default=str(GOLD_ROOT),
                         help="金标根目录（默认 _regress/gold）")
+    parser.add_argument("--readability-prop", default=None,
+                        help="可读性 prop JSON 路径（可选；如 exam/props/izuno.json）")
     args = parser.parse_args(argv)
 
-    report = run_all(args.book, args.run, gold_root=args.gold_root)
+    report = run_all(args.book, args.run, gold_root=args.gold_root,
+                     readability_prop=args.readability_prop)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
         out_path = Path(args.out)

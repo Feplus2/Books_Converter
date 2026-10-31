@@ -158,3 +158,39 @@ pass→(fail/error/unknown) 都算"变坏"。
 参考：`docs/exam/HANDOFF-DeepSeek.md`（仪器说明书第 4 节；基线第 3.3 节；禁区第 7.4 节）。
 
 另见：`exam/SPEC.md`（实现硬约束与 v0.2 变更记录）、`wiki/03-verification.md`（强制验证链与产物亲读清单）。
+
+## 9. 可读性 prop（`exam.readability_prop`，2026-10-31 / C6）
+
+> 定位：不是整书 gold，而是**一本书一份轻量“候选上限”**——把 BCA `readability_scan`
+> 13 项的已核验候选冻结成 prop；管线输出再跑一遍，超出上限或出现 high 就 fail。
+> 当前只有 `exam/props/izuno.json`（izuno v3 A3 验收时的候选上限，含已知误报 allowlist）。
+
+用法：
+
+```bash
+PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe -m exam.readability_prop \
+    --book izuno --run _regress/agent-runs/bca-b-001/izuno --out /tmp/prop.json
+# 也可集成进 run_all：
+PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe -m exam.run_all --book baci \
+    --run <dir> --readability-prop exam/props/izuno.json --out /tmp/report.json
+```
+
+prop 文件结构（`exam/props/<book>.json`）：
+
+```json
+{
+  "book": "izuno",
+  "checks": {"running_head": {"max_total": 2}, ...},
+  "forbidden_severities": ["high"],
+  "allowed_high": [{"check": "heading_coverage", "kind": "stage1_heading_lost",
+                     "page": 217, "reason": "A3 页图+VLM 证伪"}]
+}
+```
+
+- `max_total`：该 check 候选总数上限；`null` = 只查 high，不判计数（quote/readability_sample）。
+- `forbidden_severities`：出现该严重度候选即 fail；`allowed_high` 可按 check/kind/page
+  显式放行已知误报（必须带 reason，审计可追溯）。
+- 报告：`pass`、逐 check `{total,max_total}`、`findings`（count_regression / forbidden_severity /
+  check_missing）、`allowed_high`。失败方向=不放行（候选变多即回归）。
+- 测试：`tests/test_exam_readability_prop.py`（上限内 pass、超限 fail、high fail、allowlist、
+  坏 prop、只读、真实 izuno prop pass）。

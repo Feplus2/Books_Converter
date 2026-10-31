@@ -1,0 +1,64 @@
+{
+  "book": "izuno",
+  "description": "izuno v3 可读性 prop（轻量非整书 gold）：A3 独立巡检已核验的候选上限；任何 high 或超上限即回归。上限含 A3 挂账项（断引 71 在 quote_pair/续段候选里、jp close-only 38 low、heading_coverage 1 为已知 Stage1 误报）。",
+  "source": "A3 AUDIT-A3.md + v3 复跑读数（2026-10-31）",
+  "checks": {
+    "running_head": {
+      "max_total": 2,
+      "note": "2 条对白页顶重复（A3 判噪声）"
+    },
+    "chapter_boundary": {
+      "max_total": 0
+    },
+    "note_block": {
+      "max_total": 0
+    },
+    "section_number_body": {
+      "max_total": 0
+    },
+    "paragraph_continuation": {
+      "max_total": 376,
+      "note": "A3/v3 基线 356（popo 原始块候选，渲染层已合并）"
+    },
+    "quote_pair": {
+      "max_total": 172,
+      "note": "v3 基线 162；断引类候选（跨段对话合法）"
+    },
+    "quote": {
+      "max_total": null,
+      "note": "info-only：bare_ascii_dquote=1；只查 high"
+    },
+    "readability_sample": {
+      "max_total": null,
+      "note": "抽样 digest，无数值上限"
+    },
+    "heading_coverage": {
+      "max_total": 1,
+      "note": "p217 水国語课程表 Stage1 误标（A3 页图+VLM 证伪报）"
+    },
+    "latex_glyph": {
+      "max_total": 0
+    },
+    "cover_guard": {
+      "max_total": 0
+    },
+    "jp_proofread": {
+      "max_total": 43,
+      "note": "v3 基线 38 全 close-only low；留 5 条余量"
+    },
+    "table_structure": {
+      "max_total": 0
+    }
+  },
+  "forbidden_severities": [
+    "high"
+  ],
+  "allowed_high": [
+    {
+      "check": "heading_coverage",
+      "kind": "stage1_heading_lost",
+      "page": 217,
+      "reason": "A3 页图+VLM 证伪：p217 为時間割表格行，Stage1 text_level 误标；保持正文是正确行为"
+    }
+  ]
+}
