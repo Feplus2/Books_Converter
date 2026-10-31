@@ -1,4 +1,14 @@
-# HANDOFF — 入口（更新于 2026-10-31 阶段 C 收尾中；B/A 见下）
+# HANDOFF — 入口（更新于 2026-10-31 阶段 C 收口检查；B/A 见下）
+
+**阶段 C 收口状态（2026-10-31）**：
+- 已完成可收口：C0 T1/T3、C1.1 table_structure、C5 G2/G5(两轮)/G8/G9/G12、
+  C6 exam 金标回归（三本 IMPROVED）、C6 readability prop + run_all 集成、C6 脚注映射、C 验收包。
+- 提交：ae184f4 → 03a9fe9 → a97222b → fa064c6 → b21ca37 → f841a1f → 3c7c908 → ee24924 → 972c5a6（C 收口前）。
+- 验收包：output/BCA验收-阶段C-2026-10-31/（成品 + C-FINDINGS + C-全量回归清单 + C-收口检查表 + evidence）。
+- 最终：三本 audit high 0、validate 0 broken、footnotes 全 0 缺失；bca 484 tests + AGENTS 链 + exam 5 文件全绿。
+- 待开发者决策：T2 p70 表格重排（A 就绪，建议选 A）、C2 O1 图片能力预算、C3 断引/竖排 VLM ≤80 页、C5-G7 nav 3 层。
+- 挂账残余：C4 PDF 书签（FIXLOG 097）、C5 blocks 数学/表格表示差异、izuno 断引 71（A3）。
+
 
 **阶段 C 进度（2026-10-31）**：
 - 已完成并提交：C0 T1/T3（FIXLOG 090, ae184f4）、C1.1 table_structure（03a9fe9）、
