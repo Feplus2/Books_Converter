@@ -251,10 +251,24 @@ class BcaContext:
             pass
 
     def save_removed_blocks(self, blocks, reason, evidence=None):
-        """被移除的块归档（不丢内容证据）：archive/removed_blocks_<ts>.jsonl。"""
+        """被移除的块归档（不丢内容证据）：archive/removed_blocks_<ts>[-N].jsonl。
+
+        同一秒内多次调用时，文件名加唯一后缀（-2/-3…）且用独占创建（"x"），
+        绝不覆盖已有归档（task-24：圣殿 L1/P4 的同秒两次 remove 曾被覆盖丢 9 条，
+        只能从 dry-run 证据补写）。只改文件名生成，归档内容与返回语义不变。
+        """
         self.archive_dir.mkdir(parents=True, exist_ok=True)
-        path = self.archive_dir / "removed_blocks_{}.jsonl".format(_now_tag())
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
+        tag = _now_tag()
+        path = self.archive_dir / "removed_blocks_{}.jsonl".format(tag)
+        seq = 2
+        while True:
+            try:
+                fh = open(path, "x", encoding="utf-8", newline="\n")
+                break
+            except FileExistsError:
+                path = self.archive_dir / "removed_blocks_{}-{}.jsonl".format(tag, seq)
+                seq += 1
+        with fh:
             for block in blocks:
                 record = {
                     "removed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -262,5 +276,5 @@ class BcaContext:
                     "evidence": evidence,
                     "block": block,
                 }
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         return str(path)

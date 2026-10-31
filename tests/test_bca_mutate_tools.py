@@ -651,6 +651,52 @@ class MutateToolsTest(BcaToolTestCase):
         snapshot_dir = self.backups_dir() / result["backup"]
         self.assertTrue((snapshot_dir / "manifest.json").is_file())
 
+    def test_remove_same_second_archives_are_unique(self):
+        """task-24：同一秒两次 remove 必须两个归档文件、内容都在（绝不覆盖）。"""
+        with mock.patch("bca.context._now_tag", return_value="TESTTAG"):
+            r1 = self.ok("popo_remove", {
+                "ids": [3], "reason": "第一次归档", "evidence": "PDF p2 无此行",
+                "dry_run": False,
+            })
+            r2 = self.ok("popo_remove", {
+                "ids": [2], "reason": "第二次归档", "evidence": "PDF p1 无此行",
+                "dry_run": False,
+            })
+        p1, p2 = Path(r1["archive_path"]), Path(r2["archive_path"])
+        self.assertNotEqual(p1, p2)
+        self.assertEqual(p1.name, "removed_blocks_TESTTAG.jsonl")
+        self.assertEqual(p2.name, "removed_blocks_TESTTAG-2.jsonl")
+        self.assertTrue(p1.is_file())
+        self.assertTrue(p2.is_file())
+        rec1 = [json.loads(ln) for ln in p1.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        rec2 = [json.loads(ln) for ln in p2.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(rec1), 1)
+        self.assertEqual(len(rec2), 1)
+        self.assertEqual(rec1[0]["reason"], "第一次归档")
+        self.assertEqual(rec1[0]["block"]["id"], 3)
+        self.assertEqual(rec2[0]["reason"], "第二次归档")
+        self.assertEqual(rec2[0]["block"]["id"], 2)
+        remaining = [b["id"] for b in self.read_popo()]
+        self.assertNotIn(3, remaining)
+        self.assertNotIn(2, remaining)
+
+    def test_remove_never_overwrites_existing_archive(self):
+        """已存在的同秒归档文件绝不被覆盖：新记录走 -2 后缀。"""
+        archive_dir = self.base / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        preexisting = archive_dir / "removed_blocks_TESTTAG.jsonl"
+        preexisting.write_text("pre-existing-record\n", encoding="utf-8")
+        with mock.patch("bca.context._now_tag", return_value="TESTTAG"):
+            result = self.ok("popo_remove", {
+                "ids": [3], "reason": "新归档", "evidence": "PDF p2 无此行",
+                "dry_run": False,
+            })
+        path = Path(result["archive_path"])
+        self.assertNotEqual(path, preexisting)
+        self.assertEqual(path.name, "removed_blocks_TESTTAG-2.jsonl")
+        self.assertEqual(preexisting.read_text(encoding="utf-8"), "pre-existing-record\n")
+        self.assertTrue(path.is_file())
+
     def test_remove_missing_id_no_side_effects(self):
         before = self.popo_bytes()
         result = self.bad("popo_remove", {
