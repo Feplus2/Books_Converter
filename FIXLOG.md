@@ -2782,3 +2782,26 @@
 - **测试**：tests/test_bca_format_tools.py 新增 TestAngleBracketMathCaliber 4 例（不等式保留、md 数学剔除、
   tex 上下文保留、真标签仍剥）；format 套件 34 例全绿。
 - **状态**：已修复（2026-10-31）；math-stress 用修复后工具重跑三本压测取干净数字。
+
+- **追加（同日）**：nav/\`<title>\` 显示层对数学标题做纯文本降级（\`$\\Gamma$\`→Γ、\`\\mathrm{d}x\`→dx、
+  分式→a/b；失败方向=原串）。math-stress 压测实测 gaoshu/qft/jixie 目录曾裸出 \`$...$\`；
+  修改点 \`_nav_math_plain/_nav_text\` + \`_emit_popo_body\` 三处标题，正文标题仍走 MathML 不受影响。
+  测试：tests/test_stage3_nav_depth.py 新增 NavTextTest 5 例。
+
+## 病例 103｜图片资产能力 + 复杂表格图片兜底（C2-O1 / 用户表格口径，2026-10-31）
+
+- **背景**：izuno p2 整页肖像三格式全丢（Stage1 无 image 块）；用户拍板：可还原表格转可解析表，
+  高度复杂表格（多层表头/合并单元格/格内嵌图）走图片兜底，由 BCA 决策；MD/EPUB 无页概念，跨页表格需拼接。
+- **新增 BCA 工具**（bca/image_asset_tools.py，26→30 工具）：
+  - \`pdf_crop_image\`：页 + 归一化 bbox → PNG 资产（可多页纵向 stitch、dpi 36..400、重名加后缀）；
+  - \`popo_insert_image\`：插入 image 块（asset/page/bbox/caption，dry_run+快照+审计+越界校验）；
+  - \`table_fallback_mark\`：表格块组（可跨页）按块 bbox 裁图并写 \`render_as_image\` 标记；
+  - \`table_complexity_scan\`（只读）：列数/合并/多层表头/表内图/超宽/行列不齐 → fallback|restorable|review。
+- **渲染层**（stage3_epub/stage3_export）：image 块 asset 三格式输出；table 块 render_as_image → EPUB img /
+  md 图片 / TeX includegraphics；前页/后页渲染补入 popo-only 视觉块（按 bbox 定序、防重复）；
+  EPUB 资产注册与 md/tex 资产复制；资产路径守卫（禁绝对路径/.. 逃逸，失败方向=跳过不阻塞）。
+- **能力压测**：jixie（机械设计手册）593 张表扫描 → fallback 93 / restorable 285 / review 21
+  （91 张表内嵌图正是用户描述的"OCR 灾难现场"，由 BCA 决策兜底）。
+- **测试**：tests/test_bca_image_tools.py（20）+ test_bca_table_fallback.py（18）+ test_stage3_image_render.py（9）；
+  全量 48 文件测试链绿。
+- **状态**：能力落地（2026-10-31）；izuno p2/hanyu p116 等数据应用见 C2-C/T2 任务。

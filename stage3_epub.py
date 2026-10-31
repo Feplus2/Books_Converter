@@ -174,6 +174,80 @@ def _display_title(title: str) -> str:
         return title
 
 
+# nav/<title> 显示层数学清洗（C5-G7 后 H4 标题进 nav，math-stress 实测
+# gaoshu/qft 目录里裸出 "三、 $\Gamma$ 函数"）。只做显示、不改正文/锚点键。
+_NAV_TEX_GREEK = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ",
+    "sigma": "σ", "tau": "τ", "upsilon": "υ", "phi": "φ", "chi": "χ",
+    "psi": "ψ", "omega": "ω", "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ",
+    "Lambda": "Λ", "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ",
+    "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+}
+_NAV_TEX_SYMBOL = {
+    "times": "×", "cdot": "·", "pm": "±", "mp": "∓", "le": "≤", "leq": "≤",
+    "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠", "approx": "≈",
+    "equiv": "≡", "infty": "∞", "to": "→", "rightarrow": "→",
+    "leftarrow": "←", "Rightarrow": "⇒", "in": "∈", "notin": "∉",
+    "subset": "⊂", "cup": "∪", "cap": "∩", "sum": "Σ", "prod": "Π",
+    "int": "∫", "partial": "∂", "nabla": "∇", "sqrt": "√", "angle": "∠",
+    "circ": "°", "ldots": "…", "dots": "…", "cdots": "⋯", "propto": "∝",
+    "perp": "⊥", "parallel": "∥", "hbar": "ħ", "ell": "ℓ",
+}
+
+
+def _nav_math_plain(inner: str) -> str:
+    """数学片段（不含 $）→ 纯文本；只求目录可读，失败方向=原样返回。"""
+    text = inner
+    try:
+        text = re.sub(
+            r"\\(?:mathrm|mathbf|mathit|mathsf|mathtt|text|operatorname"
+            r"|textbf|textit|mbox)\s*\{([^{}]*)\}",
+            r"\1", text)
+        text = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}",
+                      r"\1/\2", text)
+        text = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√\1", text)
+        text = re.sub(
+            r"\\(?:left|right|big|Big|bigg|Bigg|displaystyle|textstyle"
+            r"|limits|nolimits)\b", "", text)
+        text = re.sub(r"\\[,;:!]|\\quad\b|\\qquad\b", " ", text)
+        text = re.sub(
+            r"\\([A-Za-z]+)\b",
+            lambda m: _NAV_TEX_GREEK.get(m.group(1))
+            or _NAV_TEX_SYMBOL.get(m.group(1)) or m.group(1),
+            text)
+        text = re.sub(r"[\^_]\s*\{([^{}]*)\}", r"\1", text)
+        text = re.sub(r"[\^_](\w)", r"\1", text)
+        text = text.replace("{", "").replace("}", "")
+        text = re.sub(r"\s+", " ", text).strip()
+        return text
+    except Exception:
+        return inner
+
+
+def _nav_text(title: str) -> str:
+    """nav/<title> 显示用标题：剥 HTML 标签 + 数学段降级为纯文本。
+
+    失败方向=原串（绝不因为清洗失败丢标题）。不含数学符号时行为与旧版一致
+    （仅剥标签/去首尾空白）。
+    """
+    if not isinstance(title, str):
+        return title
+    text = re.sub(r"<[^>]+>", "", title)
+    if "$" not in text and "\\" not in text:
+        return text.strip() or title
+    try:
+        text = re.sub(
+            r"\$\$(.+?)\$\$|\$([^$\n]+?)\$",
+            lambda m: _nav_math_plain(m.group(1) or m.group(2)),
+            text, flags=re.DOTALL)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text or title.strip()
+    except Exception:
+        return text.strip() or title
+
+
 def _split_after_footnote(text: str) -> str:
     """脚注标记（①②③）后紧跟编号列表项（如 '2.'）时，分段显示"""
     return _FOOTNOTE_LIST_SPLIT.sub(r'\1</p>\n<p>\2', text)
@@ -245,6 +319,187 @@ def _img_size_attr(images_dir: str, img_name: str) -> str:
             _IMG_SIZE_CACHE[key] = (0, 0)
     w, h = _IMG_SIZE_CACHE[key]
     return f' width="{w}" height="{h}"' if w and h else ""
+
+# ── 阶段1 图片资产：popo 块 asset 解析与资产收集 ────────────────
+#
+# 背景（2026-10-31 阶段1）：Stage1 会丢整页图/插图（izuno p2 肖像），复杂表格
+# 无法可靠还原时由 bca.table_fallback_mark 裁图兜底。两类资产都在 popo 块上：
+# - image 块：block["asset"]（相对 workdir 的 posix 路径，如 assets/x.png）；
+# - table 块：block["render_as_image"] = {asset, pages, block_ids,
+#   primary_block_id, ...}（见 bca/image_asset_tools.py）。
+# 渲染层做窄守卫：只认 workdir 内相对路径（禁绝对路径/.. 逃逸/非文件），
+# 失败方向=不渲染该资产（绝不把任意文件塞进交付产物），不阻塞整书渲染。
+
+def _is_int_value(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _popo_asset_path(ref, workdir: str) -> str:
+    """popo 块/标记里的 asset -> workdir 内绝对路径；不可用返回空串。"""
+    if not workdir or not isinstance(ref, dict):
+        return ""
+    asset = ref.get("asset")
+    if not isinstance(asset, str) or not asset.strip():
+        return ""
+    raw = asset.strip().replace("\\", "/")
+    if os.path.isabs(raw) or Path(raw).is_absolute():
+        return ""
+    if any(part == ".." for part in Path(raw).parts):
+        return ""
+    try:
+        root = Path(workdir).resolve()
+        path = (root / raw).resolve()
+        path.relative_to(root)
+    except (OSError, ValueError):
+        return ""
+    return str(path) if path.is_file() else ""
+
+
+def _collect_popo_assets(popo_blocks: list, workdir: str) -> list:
+    """收集 popo 块引用的图片资产 -> [(文件名, 绝对路径)]（去重保序）。
+
+    覆盖 image 块的 asset + 表格兜底 render_as_image.asset。EPUB 渲染时与
+    Stage1 的 images 一起注册进 book；md/tex 由 stage3_export._copy_images
+    复制到产物 images/。失败方向=跳过（不阻塞渲染）。
+    """
+    seen = set()
+    out = []
+    for block in popo_blocks or []:
+        if not isinstance(block, dict):
+            continue
+        refs = []
+        if block.get("type") == "image":
+            refs.append(block)
+        mark = block.get("render_as_image")
+        if isinstance(mark, dict):
+            refs.append(mark)
+        for ref in refs:
+            path = _popo_asset_path(ref, workdir)
+            if not path:
+                continue
+            name = Path(path).name
+            if name in seen:
+                continue
+            seen.add(name)
+            out.append((name, path))
+    return out
+
+
+def _visual_bbox_y(block):
+    """块的 bbox y0 -> 0..1000 标尺（兼容 0..1 / 0..1000 两种来源）。"""
+    if not isinstance(block, dict):
+        return None
+    bbox = block.get("bbox")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        nums = [float(value) for value in bbox]
+    except (TypeError, ValueError):
+        return None
+    scale = 1000.0 if all(abs(value) <= 1.001 for value in nums) else 1.0
+    return nums[1] * scale
+
+
+def _insert_visual_block(pages: dict, page: int, new_block: dict) -> None:
+    """把 popo-only 视觉块按 bbox y0 插进该页渲染序列。
+
+    只插入、不重排既有块；同页已有同 _bca_visual 标记 -> 跳过（防重复调用
+    重复插入）。bbox 缺失/非法 -> 追加到页末（不猜位置，失败方向=不动作）。
+    """
+    blocks = pages.setdefault(page, [])
+    marker = new_block.get("_bca_visual")
+    if marker and any(isinstance(block, dict)
+                      and block.get("_bca_visual") == marker
+                      for block in blocks):
+        return
+    new_y = _visual_bbox_y(new_block)
+    if new_y is None:
+        blocks.append(new_block)
+        return
+    for index, block in enumerate(blocks):
+        y = _visual_bbox_y(block)
+        if y is not None and y > new_y:
+            blocks.insert(index, new_block)
+            return
+    blocks.append(new_block)
+
+
+def _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir: str) -> int:
+    """前页/后页渲染补入 popo-only 视觉块（image 块 / 表格图片兜底）。
+
+    前/后页 EPUB 渲染走 Stage1 content_list（pages），而 BCA 阶段1 注入的
+    image 块与表格兜底标记只存在于 popo_blocks（Stage1 里根本没有这些块）。
+    这里按页范围把它们补进 pages 渲染序列：caption 一并带上，bbox 定序。
+    失败方向=不动作：asset 不可用 / bbox 非法 / 页不在范围 -> 跳过该块。
+    """
+    if not workdir or not popo_blocks:
+        return 0
+
+    def _in_ranges(page):
+        return any(start <= page <= end for start, end in ranges)
+
+    captions = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in ("image_caption", "table_caption"):
+            continue
+        target = block.get("image", -1)
+        text = block.get("content")
+        text = text.strip() if isinstance(text, str) else ""
+        if not _is_int_value(target) or not text:
+            continue
+        captions.setdefault(target, []).append(text)
+
+    added = 0
+    for block in popo_blocks:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype not in ("image", "table"):
+            continue
+        page = block.get("page")
+        if not _is_int_value(page) or not _in_ranges(page):
+            continue
+        bbox = block.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            continue
+        block_id = block.get("id")
+        if btype == "image":
+            asset_path = _popo_asset_path(block, workdir)
+            if not asset_path:
+                continue
+            new_block = {
+                "type": "image",
+                "asset": block.get("asset"),
+                "bbox": list(bbox),
+                "page_idx": page - 1,
+                "_idx": "",
+                "source_id": block.get("source_id", ""),
+                "image_caption": list(captions.get(block_id, [])),
+                "_bca_visual": "image:{}".format(block_id),
+            }
+        else:
+            mark = block.get("render_as_image")
+            if not isinstance(mark, dict) or mark.get("source") != "pdf_crop":
+                continue
+            if mark.get("primary_block_id") not in (None, block_id):
+                continue
+            if not _popo_asset_path(mark, workdir):
+                continue
+            new_block = {
+                "type": "table",
+                "render_as_image": mark,
+                "bbox": list(bbox),
+                "page_idx": page - 1,
+                "_idx": "",
+                "source_id": block.get("source_id", ""),
+                "table_caption": list(captions.get(block_id, [])),
+                "_bca_visual": "table:{}".format(block_id),
+            }
+        _insert_visual_block(pages, page, new_block)
+        added += 1
+    return added
 
 
 _LATEX_TYPO_RE = re.compile(r"\\qqud\b")
@@ -765,12 +1020,15 @@ def _translation_of(block: dict, translations: dict | None) -> str | None:
 
 def _render_block_to_html(block: dict, images_dir: str,
                           chinese_punct: bool = False,
-                          translations: dict = None) -> str:
+                          translations: dict = None,
+                          workdir: str = "") -> str:
     """将单个 content block 渲染为 HTML。
 
     核心原则：**永不丢弃内容**。所有 block 都有 HTML 输出。
     标题判断由 `complete_outline` 负责，此处只做忠实渲染。
     translations 提供时优先使用译文（仅文本类 block）。
+    workdir：<workdir> 绝对路径；popo 阶段1 注入的 image 块（block.asset）与
+    表格图片兜底（block.render_as_image）用它定位 workdir 内图片资产。
     """
     btype = block.get("type", "")
     text = block.get("text", "")
@@ -799,15 +1057,20 @@ def _render_block_to_html(block: dict, images_dir: str,
         return f"<p>{text}</p>"
 
     elif btype == "image":
+        # 阶段1：popo 注入的 image 块优先用 block.asset（workdir 内相对路径）；
+        # 旧路径仍走 Stage1 img_path（source_id -> content_list）。
+        asset_path = _popo_asset_path(block, workdir)
         img_path = block.get("img_path", "") or block.get("image_path", "")
         caption = block.get("image_caption", "")
         if isinstance(caption, list):
             caption = " ".join(caption) if caption else ""
-        img_name = Path(img_path).name if img_path else ""
+        img_name = (Path(asset_path).name if asset_path
+                    else Path(img_path).name if img_path else "")
+        size_dir = str(Path(asset_path).parent) if asset_path else images_dir
         html = ""
         if img_name:
             html = (f'<img src="images/{img_name}" alt="{caption}"'
-                    f'{_img_size_attr(images_dir, img_name)}/>')
+                    f'{_img_size_attr(size_dir, img_name)}/>')
         if caption:
             if chinese_punct:
                 caption = _convert_punctuation(caption)
@@ -815,10 +1078,26 @@ def _render_block_to_html(block: dict, images_dir: str,
         return html
 
     elif btype == "table":
-        body = block.get("table_body", "")
         caption = block.get("table_caption", "")
         if isinstance(caption, list):
             caption = " ".join(caption) if caption else ""
+        # 阶段1：表格图片兜底 -> 整表输出为图片（含 caption）；资产不可用时
+        # 回退到下面的 HTML 表渲染（失败方向=内容不丢）。
+        mark = block.get("render_as_image")
+        if isinstance(mark, dict) and mark.get("source") == "pdf_crop":
+            asset_path = _popo_asset_path(mark, workdir)
+            if asset_path:
+                html = ""
+                if caption:
+                    if chinese_punct:
+                        caption = _convert_punctuation(caption)
+                    html += (f'<p class="no_indent"><strong>'
+                             f'{_mathmlify(caption)}</strong></p>')
+                img_name = Path(asset_path).name
+                html += (f'<img src="images/{img_name}" alt="{caption}"'
+                         f'{_img_size_attr(str(Path(asset_path).parent), img_name)}/>')
+                return html
+        body = block.get("table_body", "")
         html = ""
         if caption:
             if chinese_punct:
@@ -1118,14 +1397,19 @@ def _prefer_popo_page_types(pages: dict, popo_blocks: list, structure: dict) -> 
     return n
 
 
-def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict) -> int:
+def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
+                               workdir: str = "") -> int:
     """前页/后页渲染文本优先采用 popo 已修正内容（A2/H6 缺口修复）。
 
     背景：前/后页渲染走 Stage1 content_list（原始 OCR），body 走 popo。BCA 在
     popo 层修复的 OCR 错字/缺字/页码（如年譜 p307-310 掉首「一」、版权页 ○→〇）
     因此不会进入 EPUB 前/后页。这里按"同页 + 归一化 bbox 完全相同"把 popo 文本
     同步到 content_list 渲染块上：popo bbox 与 Stage1 bbox 同源（0..1 vs 0..1000），
-    精确匹配才动作；不新增/删除块、不改类型与图片/表格，失败方向=不动作。
+    精确匹配才动作；不新增/删除文本块、不改类型与图片/表格，失败方向=不动作。
+
+    阶段1 扩展（workdir 非空时）：popo-only 视觉块（image 块 / 表格图片兜底
+    render_as_image）Stage1 content_list 里没有，需补进 pages 才能在前/后页
+    渲染（izuno p2 肖像在扉页区间即属此类）。只新增视觉块，不动既有块。
 
     只在 structure 的 front/back matter 页范围生效（body 已走 popo 路径）。
     """
@@ -1206,11 +1490,14 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict) -
                 block["type"] = "title"
                 block["text_level"] = level
                 retyped += 1
+    added_visual = _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir)
     if changed:
         logger.info(f"  前后页文本同步(popo): {changed} 块采用已修正内容")
     if retyped:
         logger.info(f"  前后页标题对齐(popo): {retyped} 块按 title 渲染")
-    return changed + retyped
+    if added_visual:
+        logger.info(f"  前后页图片/表格兜底补入(popo): {added_visual} 块")
+    return changed + retyped + added_visual
 
 
 def _render_pages_html(
@@ -1222,8 +1509,12 @@ def _render_pages_html(
     chinese_punct: bool = False,
     translations: dict = None,
     merge: bool = True,
+    workdir: str = "",
 ) -> str:
     """渲染指定页码范围的纯内容（无标题覆写，用于前页/后页/分隔页）。
+
+    workdir：<workdir> 绝对路径；用于渲染 popo 注入的 image 块/表格图片兜底
+    资产（前/后页的 popo-only 视觉块由 _prefer_popo_page_content 补入 pages）。
 
     merge=False 用于后页（索引/习题答案/积分表等"无标点短行成排"体裁
     是规则合并的误并重灾区，《必须保卫社会》索引与高等数学答案区实测
@@ -1252,7 +1543,7 @@ def _render_pages_html(
                     html_parts.append(f"<{tag}>{_convert_latex_sup(text)}</{tag}>")
                 continue
             rendered = _render_block_to_html(block, images_dir, chinese_punct,
-                                             translations)
+                                             translations, workdir)
             if rendered:
                 html_parts.append(rendered)
     if not merge:
@@ -1435,7 +1726,8 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                       chinese_punct: bool, default_title: str,
                       toc_entries: list = None,
                       translations: dict = None,
-                      images_dir: str = "") -> list:
+                      images_dir: str = "",
+                      workdir: str = "") -> list:
     """线性遍历 Popo 标注 blocks，按层级切成 编(divider)/章(chapter) 单元。
 
     返回 units 列表：
@@ -1447,6 +1739,9 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     - contd → 跨页段落拼接（目标块并入上一段，不断开）
     - table_merge → 跨页表格已合并（merge_cross_page_tables）
     - image 关联 → caption/footnote 挂到所属图表下
+    - 阶段1：image 块 asset（workdir 内相对路径）→ images/<文件名>；
+      table 块 render_as_image → 整表输出图片（primary_block_id 处只渲染一次，
+      同组其余块跳过；caption/footnote 按 block_ids 收齐，不丢内容）
     """
     from popo.table_merge_utils import merge_cross_page_tables
     from popo.styles import (block_style, block_style_group,
@@ -1802,13 +2097,19 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         elif btype == "image":
             flush_para()
             ensure_unit()
-            img_name = img_lookup.get(b["id"], "")
+            # 阶段1：popo 注入的图片块优先用 asset（workdir 内相对路径）；
+            # 旧路径仍用 source_id -> content_list 的 img_path。
+            asset_path = _popo_asset_path(b, workdir)
+            img_name = (Path(asset_path).name if asset_path
+                        else img_lookup.get(b["id"], ""))
+            size_dir = (str(Path(asset_path).parent) if asset_path
+                        else images_dir)
             html = ""
             if img_name:
                 caps = caption_map.get(b["id"], [])
                 alt = caps[0] if caps else ""
                 html += (f'<img src="images/{img_name}" alt="{convert(alt)}"'
-                         f'{_img_size_attr(images_dir, img_name)}/>')
+                         f'{_img_size_attr(size_dir, img_name)}/>')
             for cap in caption_map.get(b["id"], []):
                 html += f'<p class="no_indent"><small>{_mathmlify(convert(cap))}</small></p>'
             for fn in footnote_map.get(b["id"], []):
@@ -1817,10 +2118,44 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 cur["parts"].append(html)
             continue
 
-        # ── 表格（跨页合并后的 html） ──
+        # ── 表格（跨页合并后的 html / 阶段1 图片兜底） ──
         elif btype == "table":
             flush_para()
             ensure_unit()
+            mark = b.get("render_as_image")
+            if isinstance(mark, dict) and mark.get("source") == "pdf_crop":
+                primary = mark.get("primary_block_id")
+                if primary is not None and b.get("id") != primary:
+                    # 同组跨页/多块只渲染一次（primary 处），其余块跳过
+                    continue
+                asset_path = _popo_asset_path(mark, workdir)
+                if asset_path:
+                    # 同组 caption/footnote 可能挂在任一 block_ids 上，全部收齐
+                    target_ids = mark.get("block_ids") or [b.get("id")]
+                    if not isinstance(target_ids, (list, tuple)):
+                        target_ids = [b.get("id")]
+                    html = ""
+                    for target_id in target_ids:
+                        for cap in caption_map.get(target_id, []):
+                            html += (f'<p class="no_indent"><strong>'
+                                     f'{_mathmlify(convert(cap))}</strong></p>')
+                    img_name = Path(asset_path).name
+                    alt = ""
+                    for target_id in target_ids:
+                        caps = caption_map.get(target_id, [])
+                        if caps:
+                            alt = caps[0]
+                            break
+                    html += (f'<img src="images/{img_name}" alt="{convert(alt)}"'
+                             f'{_img_size_attr(str(Path(asset_path).parent), img_name)}/>')
+                    for target_id in target_ids:
+                        for fn in footnote_map.get(target_id, []):
+                            html += (f'<p class="no_indent"><small>'
+                                     f'{_mathmlify(convert(fn))}</small></p>')
+                    if html.strip():
+                        cur["parts"].append(html)
+                    continue
+                # 资产不可用 -> 回退 HTML 表（失败方向=内容不丢）
             html = ""
             for cap in caption_map.get(b["id"], []):
                 html += f'<p class="no_indent"><strong>{_mathmlify(convert(cap))}</strong></p>'
@@ -1906,7 +2241,10 @@ def _emit_popo_body(units: list, book, spine: list, css,
         group_info = {"parent_link": None, "children_links": []}
 
     for unit in units:
-        title_display = unit.get("title_display") or _display_title(unit["title"])
+        # nav 显示层：数学段降级纯文本（C5-G7 后 H4 进 nav，gaoshu/qft 曾裸出
+        # "三、 $\Gamma$ 函数"）；正文标题仍走 _mathmlify，不受影响。
+        title_display = _nav_text(
+            unit.get("title_display") or _display_title(unit["title"]))
         if unit["kind"] == "divider":
             close_group()
             parts = [
@@ -1953,18 +2291,19 @@ def _emit_popo_body(units: list, book, spine: list, css,
                     if kids:
                         # 节(Section) → 小节(Links)：nav 第 3 层
                         sub_links.append((
-                            epub.Section(node["title"], href=node_href),
+                            epub.Section(_nav_text(node["title"]),
+                                         href=node_href),
                             tuple(
                                 epub.Link(
                                     f"{file_name}#{kid['anchor']}",
-                                    kid["title"],
+                                    _nav_text(kid["title"]),
                                     f"sub_{chapter_idx}_{gi}_{gk}")
                                 for gk, kid in enumerate(kids)
                             ),
                         ))
                     else:
                         sub_links.append(epub.Link(
-                            node_href, node["title"],
+                            node_href, _nav_text(node["title"]),
                             f"sub_{chapter_idx}_{gi}"))
                 group_info["children_links"].append(
                     (epub.Section(title_display, href=file_name),
@@ -2134,7 +2473,9 @@ def generate_epub(
             logger.error("  Popo 引擎但找不到标注 blocks 文件，正文将为空")
     if popo_blocks:
         # R5：前后页渲染优先 popo 类型（Stage2 R3 已把章末注标为 page_footnote）
-        _prefer_popo_page_content(pages, popo_blocks, structure)
+        # 阶段1：同时把 popo-only 视觉块（image 块/表格图片兜底）补进前后页渲染。
+        _prefer_popo_page_content(pages, popo_blocks, structure,
+                                  workdir=str(output_dir))
         _prefer_popo_page_types(pages, popo_blocks, structure)
 
     # 确定 spine 层级和分组（旧引擎；Popo 引擎 body 为空，以下分组自然跳过）
@@ -2185,8 +2526,18 @@ def generate_epub(
     )
     book.add_item(css)
 
-    # 图片
+    # 图片（Stage1 images + 阶段1 popo 资产：image 块 asset / 表格图片兜底）
     loaded_images = _collect_images(content_list, images_dir)
+    popo_asset_images = _collect_popo_assets(popo_blocks or [],
+                                             str(output_dir))
+    if popo_asset_images:
+        seen_image_names = {name for name, _path in loaded_images}
+        for asset_name, asset_path in popo_asset_images:
+            if asset_name in seen_image_names:
+                continue
+            seen_image_names.add(asset_name)
+            loaded_images.append((asset_name, asset_path))
+        logger.info(f"  popo 图片资产: {len(popo_asset_images)} 张")
     for img_name, img_path in loaded_images:
         try:
             with open(img_path, "rb") as f:
@@ -2220,6 +2571,7 @@ def generate_epub(
             fm.get("page_start", 0),
             fm.get("page_end", 0),
             pages, images_dir, noise_pages, chinese_punct, translations,
+            workdir=str(output_dir),
         )
         if not fm_html.strip():
             continue
@@ -2246,6 +2598,7 @@ def generate_epub(
                 toc_entries=structure.get("toc_entries"),
                 translations=translations,
                 images_dir=images_dir,
+                workdir=str(output_dir),
             )
             logger.info(
                 f"  Popo 渲染: {len(units)} 个单元 "
@@ -2276,6 +2629,7 @@ def generate_epub(
                     intro_html = _render_pages_html(
                         parent["page_start"], intro_end,
                         pages, images_dir, noise_pages, chinese_punct, translations,
+                        workdir=str(output_dir),
                     )
                     if intro_html.strip():
                         divider_parts.append(intro_html)
@@ -2327,6 +2681,7 @@ def generate_epub(
             bm.get("page_end", 0),
             pages, images_dir, noise_pages, chinese_punct, translations,
             merge=False,
+            workdir=str(output_dir),
         )
         if not bm_html.strip():
             continue

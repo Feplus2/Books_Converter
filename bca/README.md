@@ -13,8 +13,9 @@
 4. **每个工具必须有**：一句话语义、参数/返回契约、失败方向（不动作）、dry_run/备份/
    审计（写工具）、测试、README 条目；
 5. **模型面工具预算 ≈20 是参考线（防无限扩张），不是硬性 DoD**：质量（语义清晰、参数契约
-   自然、安全护栏、可测试、可发现）优先于数字。当前 **26 个**（阶段 A1 新增 4 个：
-   `pdf_read` / `structure_rebuild` / `popo_insert_text` / `structure_popo_nav_audit`）——其中 `diagnose`/`verify`、
+   自然、安全护栏、可测试、可发现）优先于数字。当前 **30 个**（阶段 A1 新增 4 个：
+   `pdf_read` / `structure_rebuild` / `popo_insert_text` / `structure_popo_nav_audit`；阶段1 新增 4 个图片资产/
+   表格兜底：`pdf_crop_image` / `popo_insert_image` / `table_fallback_mark` / `table_complexity_scan`）——其中 `diagnose`/`verify`、
    `check_format_consistency`/`compare_epub_text` 因语义/输入/返回不同而**保持独立**：
    硬塞 union 参数只会让契约变糊（详见 `_regress/agent-runs/bca-live-005/toolsmith/REPORT.md`）；
 6. **每场收尾审计**：`python -m bca list` 一遍，新增/合并/降级/删除都登记；工具目录牌
@@ -35,6 +36,7 @@
 | `safety_tools.py` | `backup` + `snapshot(action=diff|rollback|list)`（写前快照、可回滚、可审计） |
 | `mutate_tools.py` | `popo_update(op=update|unescape)`（含 style 白名单）/ `popo_remove` / `popo_insert` / `popo_insert_text`（合成块） |
 | `render_tools.py` | `render_outputs(formats=[epub|md|tex])`、`render_page`（页图）；nav/validate 实现 |
+| `image_asset_tools.py` | `pdf_crop_image`（页+bbox → assets/*.png，可多页 stitch）/ `popo_insert_image`（插 image 块）/ `table_fallback_mark`（表格图片兜底标记）/ `table_complexity_scan`（只读复杂度评估） |
 | `export_tools.py` | md/tex 导出内部实现（由 `render_outputs` 调用） |
 | `epub_read_tools.py` | `epub_inspect(mode=nav|validate|locate)`、`compare_epub_text`（两版正文对比） |
 | `format_tools.py` | `check_format_consistency`（EPUB/md/tex 三格式一致性体检；封面全缺=不一致；keep=false 页不参与比对） |
@@ -64,7 +66,7 @@ def pdf_text(ctx, params):
 - 所有输出必须 JSON-able、小、带证据定位（page / block_id / file / snippet）。
 - **失败方向 = 不动作**：拿不准就 ok=false / needs_human=true，绝不乱写、绝不丢内容。
 
-## 工具清单（26 个；预算 ≈20 参考线，质量优先）
+## 工具清单（30 个；预算 ≈20 参考线，质量优先）
 
 | # | 工具 | 作用 | 关键参数 → 返回 |
 |---|---|---|---|
@@ -94,6 +96,10 @@ def pdf_text(ctx, params):
 | 24 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（层级主源按信息量选 title_level/level；只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts{primary_source,…}/backup/notes |
 | 25 | `popo_insert_text` | 插入 Stage1 不存在的合成块（如「一」「三」区切标题） | items[{page,content,type,level,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
 | 26 | `structure_popo_nav_audit` | 四方一致性只读审计（tree↔popo↔toc↔nav） | sources、epub_path、max_findings → sources/findings/counts/truncated/note |
+| 27 | `pdf_crop_image` | 真值 PDF 页+页内归一化 bbox → `assets/*.png` 资产（可多页纵向 stitch） | page 或 pages、bbox、dpi、out_name、gap、dry_run → asset/asset_path/width/height/page_px |
+| 28 | `popo_insert_image` | 插入 image 块（可选 caption 生成 image_caption 块） | items[{page,asset,bbox,caption,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
+| 29 | `table_fallback_mark` | table 块裁图 + 写 render_as_image 标记（可跨页 stitch） | ids、evidence、reason、out_name、dpi、gap、padding、dry_run → asset/render_as_image/marked/backup |
+| 30 | `table_complexity_scan` | 只读表格复杂度评估（兜底候选） | ids、max_candidates → fallback_candidates/counts/verdict_counts/scope/note |
 
 ## 旧工具 → 新工具迁移映射（第 5 场 32→22）
 
@@ -225,13 +231,45 @@ max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matte
 设计纪律（docs/BCA-工具台-v0.md §9.2）：只读、只报候选、失败方向=少报；
 修复仍由 dry_run 写工具完成（structure_set / popo_remove / popo_update / structure_rebuild / popo_insert_text 等）。
 
+## 阶段1 新增工具（2026-10-31，图片资产 + 表格图片兜底）
+
+> 背景：Stage1 会丢整页图/插图（izuno p2 川端康成肖像），复杂表格在 EPUB/md/TeX 三格式里
+> 无法可靠还原。新口径：可还原的复杂表格 → 重排为可解析 HTML（数据侧修）；高度复杂、OCR 已
+> 灾难的表格 → 从原 PDF 裁图做图片资产，三格式都显示该图。阶段1 只提供能力与标记，渲染层
+> （stage3_epub/stage3_export）在阶段2 接入。
+
+- **pdf_crop_image**：`page` 或 `pages`（1-based，最多 32 页）+ `bbox`（页内归一化
+  `[x0,y0,x1,y1]`，越界 clamp 到 0..1）+ `dpi`（36..400，默认 200）→ PNG 存
+  `<workdir>/assets/`（自动建目录）。多页按给定顺序**纵向 stitch**（`gap` 页间白缝 0..64px）；
+  只允许同宽拼接（宽不同 -> BcaError 不动作，符合"失败方向=不动作"）。重名自动加 `-2/-3`
+  后缀，**绝不覆盖**既有资产；新增资产无需 backup，但逐条写审计。`dry_run` 默认 true。
+- **popo_insert_image**：插入 `type=image` 块：`asset`（workdir 内相对 posix 路径，禁绝对
+  路径/禁 `..` 逃逸，必须存在且可解码）+ `page`（1..全书页范围）+ `bbox`（归一化，0..1）；
+  可选 `caption` 会紧跟插入一个 `type=image_caption` 块（`image=新图片块 id`，与 Stage1 转换口径
+  一致）；`before_id/after_id`（必须同页）或 `position=start|end` 定位。新块 id = 现有最大 id+1、
+  `source_label=bca_insert_image`；同页同 asset 同 bbox 去重 skip；全量校验 all-or-nothing；
+  dry_run 默认 true、真写前快照、逐条审计。
+- **table_fallback_mark**：对 1..20 个 table 块（按阅读顺序，页码不递减；可跨页续表）用**块
+  bbox**（可 `padding` 外扩 0..0.1、clamp 0..1）裁图；多块跨页/同页纵向 stitch 成一张资产
+  （同宽校验，宽不同 -> 不动作），写块字段
+  `render_as_image={asset,pages,source:"pdf_crop",block_ids,primary_block_id,dpi,bboxes,width,height,created,reason,evidence}`。
+  渲染层按 `primary_block_id` 只渲染一次资产，同组其余块跳过。dry_run 默认 true、真写前快照、
+  审计含 evidence/reason；写 popo 失败会回收本轮新生成资产。
+- **table_complexity_scan**（只读）：解析 table HTML，统计列数/行数/最大 colspan/rowspan/
+  表头行数/多层表头/表内 `<img>`/框线字符/单元格文字长度/行列不齐/空列/跨页续表，输出
+  `fallback_candidates`，`verdict=fallback|restorable|review`：
+  强信号（格内嵌图、复杂框线、多层表头且行列错乱、大量合并且行列错乱）才建议 `fallback`；
+  colspan 跨表头/行列不齐/空列/数据行合并 -> `restorable`（先尝试重排 HTML/重载数据）；
+  超宽（≥12 列）/超长（≥30 行）/单元格文字粘连/多层表头/跨页 -> `review`。
+  **失败方向=少报**：没有信号的干净表不报；只读不写盘。
+
 ## 安全纪律
 
 1. 写工具一律支持 `dry_run`（默认 true），返回 diff；`render_outputs`/`render_page` 同样安全默认；
 2. 真写前自动 `backup` 快照，`snapshot(action="rollback")` 可恢复；
 3. 移除块必须先归档（`archive/removed_blocks_*.jsonl`），并写 reason + evidence；
 4. 只读工具不改盘；写工具只碰 `structure.json` / `popo_blocks.json` / `epub/` / `md/` / `tex/`
-   （`render_page` 只写预览图）；
+   （`render_page` 只写预览图；`pdf_crop_image`/`table_fallback_mark` 只写 `<workdir>/assets/`，重名自动加后缀不覆盖）；
 5. 失败方向 = 不动作。
 
 ## 会话配置
@@ -247,7 +285,7 @@ max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matte
 ## CLI 示例
 
 ```bash
-.venv/Scripts/python.exe -m bca list                 # 26 个工具（count=26）
+.venv/Scripts/python.exe -m bca list                 # 30 个工具（count=30）
 .venv/Scripts/python.exe -m bca describe popo_update
 .venv/Scripts/python.exe -m bca call pdf_text \
     --workdir _regress/agent-runs/bca-live-001/baci \

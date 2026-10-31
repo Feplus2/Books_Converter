@@ -62,9 +62,10 @@ def _make_book(root, name="book"):
     return work
 
 
-#: 第 5 场治理后 22 个 + 阶段 A1 新增 4 个 = 26（预算≈20 是参考线，质量优先于数字）
+#: 第 5 场治理后 22 个 + 阶段 A1 新增 4 个 = 26；阶段1（图片资产/表格兜底）再新增 4 个 = 30
 #: A1 新增：pdf_read（VLM OCR 兜底）/ structure_rebuild（整树重建）/
 #:           popo_insert_text（插 Stage1 不存在的合成块）/ structure_popo_nav_audit（四方一致性审计）
+#: 阶段1 新增：pdf_crop_image / popo_insert_image / table_fallback_mark / table_complexity_scan
 EXPECTED_TOOL_NAMES = (
     "backup",
     "check_format_consistency",
@@ -73,10 +74,12 @@ EXPECTED_TOOL_NAMES = (
     "epub_inspect",
     "extract_facts",
     "page_dossier",
+    "pdf_crop_image",
     "pdf_read",
     "pdf_text",
     "popo_diff_stage1",
     "popo_insert",
+    "popo_insert_image",
     "popo_insert_text",
     "popo_list",
     "popo_remove",
@@ -91,6 +94,8 @@ EXPECTED_TOOL_NAMES = (
     "structure_popo_nav_audit",
     "structure_rebuild",
     "structure_set",
+    "table_complexity_scan",
+    "table_fallback_mark",
     "verify",
 )
 
@@ -196,7 +201,7 @@ class ToolSurfaceContractTest(unittest.TestCase):
     def test_tool_surface_matches_budgeted_list(self):
         names = sorted(spec.name for spec in list_tools())
         self.assertEqual(tuple(names), EXPECTED_TOOL_NAMES)
-        self.assertEqual(len(TOOLS), 26)
+        self.assertEqual(len(TOOLS), 30)
         self.assertEqual([spec.name for spec in list_tools()],
                          list(EXPECTED_TOOL_NAMES))
 
@@ -252,6 +257,7 @@ class ToolSurfaceContractTest(unittest.TestCase):
             "backup", "snapshot", "popo_update", "popo_insert", "popo_remove",
             "structure_set", "render_outputs",
             "structure_rebuild", "popo_insert_text",
+            "pdf_crop_image", "popo_insert_image", "table_fallback_mark",
         })
         for spec in list_tools():
             if "read" in spec.tags and "write" in spec.tags:
@@ -433,7 +439,7 @@ class CliTest(unittest.TestCase):
         code, payload = _cli_json(["list"])
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["count"], 26)
+        self.assertEqual(payload["count"], 30)
         names = [item["name"] for item in payload["tools"]]
         self.assertEqual(tuple(sorted(names)), EXPECTED_TOOL_NAMES)
         for name in LEGACY_TOOL_NAMES:
@@ -471,7 +477,7 @@ class CliTest(unittest.TestCase):
             sys.stdout = old_stdout
         self.assertEqual(code, 0)
         payload = json.loads(raw.getvalue().decode("utf-8"))
-        self.assertEqual(payload["count"], 26)
+        self.assertEqual(payload["count"], 30)
         text = json.dumps(payload, ensure_ascii=False)
         # 证明本用例真的覆盖旧 bug：输出里含 GBK 不能编码的字符（⑳）
         with self.assertRaises(UnicodeEncodeError):

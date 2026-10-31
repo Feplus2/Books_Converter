@@ -145,6 +145,27 @@ def _render(blocks, *a, **kw):
     return s3._render_popo_body(blocks, [], 1, 1, *a, **kw)
 
 
+def _subs_relative(units):
+    """旧源码 subs=[(绝对level,...)] → [(章下相对层,...)]，仅用于基线对照。
+
+    C5-G7 后新源码 subs 首元素已是相对层（1=节/2=小节）；旧副本仍是绝对
+    level，按 unit["level"] 换算后即可逐字节对照（其余字段一律原样）。
+    """
+    out = []
+    for unit in units:
+        unit = dict(unit)
+        level = unit.get("level")
+        subs = []
+        for item in unit.get("subs") or []:
+            item = list(item)
+            if isinstance(level, int) and isinstance(item[0], int):
+                item[0] = item[0] - level
+            subs.append(item)
+        unit["subs"] = subs
+        out.append(unit)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # ① 无字段旧行为（golden） + baseline_src 动态对照
 # ---------------------------------------------------------------------------
@@ -215,8 +236,12 @@ class BaselineSourceEquivalenceTest(unittest.TestCase):
         ]
         old_units = self.old_s3._render_popo_body(blocks, [], 1, 2, False, "fb")
         new_units = s3._render_popo_body(blocks, [], 1, 2, False, "fb")
-        self.assertEqual(json.dumps(old_units, ensure_ascii=False),
-                         json.dumps(new_units, ensure_ascii=False))
+        # C5-G7（2b10a7c）：subs 首元素语义由「绝对 level」改为「章下相对层」。
+        # 该测试只守风格通道无回归，不守 nav 结构口径；把旧源码的绝对值换算成
+        # 相对层后比较（其它字段不放宽）。
+        self.assertEqual(
+            json.dumps(_subs_relative(old_units), ensure_ascii=False),
+            json.dumps(new_units, ensure_ascii=False))
         self.assertTrue(any("跨页" in p for u in new_units for p in u["parts"]))
 
 

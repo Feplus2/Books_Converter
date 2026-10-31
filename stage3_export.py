@@ -96,7 +96,8 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
             us = s3._render_popo_body(
                 popo_blocks, content_list,
                 int(it.get("page_start", 0)), int(it.get("page_end", 0)),
-                zh, label, toc_entries=None, translations=translations)
+                zh, label, toc_entries=None, translations=translations,
+                workdir=str(work_dir))
             if not us:
                 continue
             u = us[0]
@@ -115,6 +116,7 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
         meta.get("title") or work_dir.name,
         toc_entries=structure.get("toc_entries"),
         translations=translations,
+        workdir=str(work_dir),
     )
     units += _extra_units(structure.get("back_matter", []), "后页", "back")
     for u in units:
@@ -837,15 +839,28 @@ def _safe_stem(name: str) -> str:
     return s or "book"
 
 
-def _copy_images(images_dir: str, out_dir: Path) -> str:
+def _copy_images(images_dir: str, out_dir: Path,
+                extra_dirs: tuple = ()) -> str:
     """把图片复制到 out_dir/images/，返回相对链接前缀 'images/'。无图则空目录。
+
+    extra_dirs：阶段1 popo 图片资产目录（<workdir>/assets/）等额外来源；
+    同名文件先到先得（Stage1 images 优先），绝不覆盖已复制文件。
     顺手带封面：工作目录根的 cover.jpg（stage3 封面提取产物）一并复制。"""
     dst = out_dir / "images"
     dst.mkdir(exist_ok=True)
-    if images_dir and Path(images_dir).is_dir():
-        for f in Path(images_dir).iterdir():
-            if f.is_file():
-                shutil.copy2(f, dst / f.name)
+    copied = set()
+    source_dirs = []
+    if images_dir:
+        source_dirs.append(images_dir)
+    source_dirs.extend(path for path in extra_dirs if path)
+    for source_dir in source_dirs:
+        if not Path(source_dir).is_dir():
+            continue
+        for f in Path(source_dir).iterdir():
+            if not f.is_file() or f.name in copied:
+                continue
+            copied.add(f.name)
+            shutil.copy2(f, dst / f.name)
     for cand in (out_dir / "cover.jpg", out_dir.parent / "cover.jpg"):
         if cand.is_file():
             shutil.copy2(cand, dst / "cover.jpg")
@@ -855,7 +870,8 @@ def _copy_images(images_dir: str, out_dir: Path) -> str:
 
 def export_markdown(units: list, out_dir: Path, book_name: str, title: str,
                     images_dir: str, *, split: bool = False,
-                    dialect: str = "gfm", lang: str = "zh") -> list[Path]:
+                    dialect: str = "gfm", lang: str = "zh",
+                    assets_dir: str = "") -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     front = (f"---\ntitle: {title}\n---\n" if dialect == "pandoc"
              else f"# {title}\n")
@@ -863,7 +879,7 @@ def export_markdown(units: list, out_dir: Path, book_name: str, title: str,
         # 分章形态自含交付：<书名>_md/ 内含 index.md + chapters/ + images/
         bundle = out_dir / f"{_safe_stem(book_name)}_md"
         bundle.mkdir(parents=True, exist_ok=True)
-        _copy_images(images_dir, bundle)
+        _copy_images(images_dir, bundle, (assets_dir,))
         chapters_dir = bundle / "chapters"
         # 整目录清写：章题在两次导出间可能变化（译文/结构重判），残留旧章
         # 文件会与新疆文件混排（061 实测：trans 目录里英文章名与中文章名
@@ -887,7 +903,7 @@ def export_markdown(units: list, out_dir: Path, book_name: str, title: str,
             index_lines.insert(1, "\n![封面](images/cover.jpg)\n")
         idx_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
         return [bundle]
-    _copy_images(images_dir, out_dir)
+    _copy_images(images_dir, out_dir, (assets_dir,))
     if (out_dir / "images" / "cover.jpg").is_file():
         front += "\n![封面](images/cover.jpg)\n"
     parts = []
@@ -989,9 +1005,9 @@ _TEX_FRAGMENT_NOTICE = r"""% ===================================================
 
 def export_tex(units: list, out_dir: Path, book_name: str, title: str,
                images_dir: str, *, full: bool = True, lang: str = "zh",
-               author: str = "") -> list[Path]:
+               author: str = "", assets_dir: str = "") -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    _copy_images(images_dir, out_dir)
+    _copy_images(images_dir, out_dir, (assets_dir,))
     body = "\n".join(render_unit_tex(u, lang) for u in units)
     if full:
         pre = {"zh": _TEX_PREAMBLE_ZH, "ja": _TEX_PREAMBLE_JA}.get(
@@ -1054,15 +1070,21 @@ def export_book(work_dir: str | Path, formats: set[str], *,
             if eng and (work_dir / eng).is_dir():
                 images_dir = str(work_dir / eng / "images")
                 break
+        # 阶段1 popo 图片资产（image 块 block.asset / 表格图片兜底）：
+        # 交付产物 images/ 需要这些文件，md/tex 的链接才不悬空。
+        assets_dir = work_dir / "assets"
+        assets_dir = str(assets_dir) if assets_dir.is_dir() else ""
         if "md" in formats:
             _report(f"导出 Markdown（{lang}）…", None)
             produced.setdefault("md", []).extend(export_markdown(
                 units, work_dir, name, disp, images_dir,
-                split=md_split, dialect=md_dialect, lang=unit_lang))
+                split=md_split, dialect=md_dialect, lang=unit_lang,
+                assets_dir=assets_dir))
         if "tex" in formats:
             _report(f"导出 TeX（{lang}）…", None)
             produced.setdefault("tex", []).extend(export_tex(
                 units, work_dir, name, disp, images_dir,
-                full=tex_full, lang=unit_lang, author=author))
+                full=tex_full, lang=unit_lang, author=author,
+                assets_dir=assets_dir))
     logger.info(f"  导出完成: {{{', '.join(f'{k}: {len(v)}' for k, v in produced.items())}}}")
     return produced

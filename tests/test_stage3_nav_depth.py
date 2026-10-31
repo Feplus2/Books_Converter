@@ -99,6 +99,30 @@ class NavMaxDepthTest(unittest.TestCase):
         self.assertIn("最深深层", html)
 
 
+class NavTextTest(unittest.TestCase):
+    """nav 显示层数学降级：H4 进 nav 后不得裸出 $...$（math-stress 实测）。"""
+
+    def test_greek_command(self):
+        self.assertEqual(s3._nav_text(r"三、 $\Gamma$ 函数"), "三、 Γ 函数")
+
+    def test_frac_and_mathrm(self):
+        self.assertEqual(s3._nav_text(r"$\frac{a}{b}$ 比"), "a/b 比")
+        self.assertEqual(s3._nav_text(r"$\mathrm{d}x$"), "dx")
+
+    def test_scripts_and_text(self):
+        self.assertEqual(s3._nav_text(r"$x_1^2$"), "x12")
+        self.assertEqual(s3._nav_text(r"$\text{年}$ 表"), "年 表")
+
+    def test_plain_title_untouched(self):
+        self.assertEqual(s3._nav_text("普通标题"), "普通标题")
+        self.assertEqual(s3._nav_text("标题<sub>：</sub>后"), "标题：后")
+
+    def test_failure_direction_keeps_title(self):
+        self.assertEqual(s3._nav_text(r"$\quad$"), r"$\quad$")
+        self.assertIsNone(s3._nav_text(None))
+        self.assertEqual(s3._nav_text(""), "")
+
+
 class SubNavTreeTest(unittest.TestCase):
     def test_nests_second_level_under_first(self):
         tree = s3._sub_nav_tree([
