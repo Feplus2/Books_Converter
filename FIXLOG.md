@@ -2947,3 +2947,15 @@
 - **内容守恒**：EPUB 正文（去 aside）字符多重集改前=改后（baci 214986=214986、defend 553083=553083）；注文覆盖 146/146、139/139；md 仅脚注引用/定义变化；回归 hanyu/liuqing/izuno 无 binding 逐字一致。
 - **残余**：① binding 模式跨单元脚注 id 重复（front/back 各单元从 fn_1 编号，baci/defend 各 7 组），已开 task-15（全局唯一 id + exam 跨文件重复检查）；② 3 条 text 型目标待渲染层扩展；③ baci qc 红黄/tex 6 条缺注为既有问题（另挂账）。
 - **状态**：试点通过（数字见 _regress/agent-runs/bca-fn-001/pilot/REPORT.md）；task-15 修复后复跑收尾。
+
+### 病例 111 追记（2）｜task-15 修复后试点复跑最终数字（2026-10-31 深夜）
+
+- **baci**（146 binding）：EPUB noteref/锚点/回链 146/146/146、dangling 0、backlink mismatch 0；
+  **跨文件重复 fn id 0（修复前 7 组）**、文件内重复 0；md 146/146、重复定义 0（修复前 7）；
+  exam pass（bindings_valid=146、cross_file/duplicate/lost 全 0）；validate issues=[]；内容多重集与改前逐字一致。
+- **defend**（139 binding）：EPUB 147/147/147（含 8 条旧规则回退）、dangling 0、backlink mismatch 0（修复前 1）；
+  跨文件重复 id 0（修复前 7 组）；md 147/147、重复定义 0；exam pass；正文逐字一致、注文仅 7 个“※”前缀差异。
+- **遗留回归**：hanyu/liuqing/izuno 无 binding 重渲染 EPUB 全文本逐字一致、md 字节级一致（839660/617130/475200 B）。
+- **剩余挂账**：3 条 text 型注文目标（渲染层扩展 text 消费后补绑）；baci qc 既有 1 红/44 黄、baci tex 6 条既有缺注。
+- **报告**：_regress/agent-runs/bca-fn-001/pilot/REPORT.md §12；结论：脚注映射“工具+渲染+审计+真书闭环”完成，
+  互指/可点击性唯一残余（跨单元 id 重复）已关闭。
