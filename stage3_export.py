@@ -495,10 +495,11 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
             backlink = p.find("a")
             if backlink:
                 backlink.extract()      # 剥回链（①），只留注文
+            text = _footnote_text(p)
             if fid:
-                events.append(("fndef", fid, _text_of(p).strip()))
+                events.append(("fndef", fid, text))
             else:
-                events.append(("orphanfn", _text_of(p).strip()))
+                events.append(("orphanfn", text))
     elif name == "math":
         latex = _clean_latex(node.get("alttext", ""))
         display = node.get("display") == "block"
@@ -563,18 +564,71 @@ _MARK_RE = re.compile(r"\x00(MATHI|MATHB|FNREF)\x00(.*?)\x00", re.S)
 # （旧行为），代码块内容必须逐行原样，故先占位、拼接折叠后再还原。
 _MD_CODE_NL = "\x00CODE_NL\x00"
 
+#: task-11 B：Stage1 markdown 列表转义残留。Stage1 文本块以 "\- " 起头
+#: （Markdown 转义连字符），被当普通文本输出后 md 裸出反斜杠、TeX 经
+#: textbackslash 后在 PDF 可见（qft 109 处）。只认「行首/段首 + 反斜杠 +
+#: 连字符 + 空白」的确定形态，其余位置/其余反斜杠一律不动（失败方向=不动）。
+_LIST_ESCAPE_RE = re.compile(r"(?m)^([ \t]*)\\(?=-[ \t])")
 
-def _emit_tokens_md(txt: str) -> str:
+
+def _normalize_text_artifacts(s: str) -> str:
+    """正文/注文纯文本段的窄归一（task-11 B，失败方向=不动）。"""
+    if "\\-" not in s:
+        return s
+    return _LIST_ESCAPE_RE.sub(r"\1", s)
+
+
+def _footnote_text(p) -> str:
+    """注文 p → 文本；含 MathML 时走内联占位通道（task-11 A）。
+
+    旧实现 _text_of(p)（BeautifulSoup get_text）会把 MathML 可见文字与
+    annotation encoding=application/x-tex 的源码同时取出，md/tex 注文
+    出现 "f(x)f(x)"、"x0x_0" 这类重复（EPUB 无此问题）。含 math 时改用
+    _inline_html_to_text 生成 MATHI 占位，由 md/tex 发射器渲染；纯文本注文
+    仍走旧口径，输出逐字节不变。
+    """
+    if p.find("math") is None:
+        return _text_of(p).strip()
+    return _inline_html_to_text("".join(str(child) for child in p.children)).strip()
+
+
+def _emit_note_md(text: str) -> str:
+    """md 注文发射：有内联占位走 token 通道（A）；纯文本走 B 归一。"""
+    if _MARK_RE.search(text):
+        return _emit_tokens_md(text, inline_only=True)
+    return _normalize_text_artifacts(text)
+
+
+def _emit_note_tex(text: str, fns: dict[str, str]) -> str:
+    """TeX 注文发射：有占位走 token 通道（A，注文内数学降级行内）；
+    纯文本走 B 归一后转义。"""
+    if _MARK_RE.search(text):
+        return _emit_tokens_tex(text, fns, in_cell=True)
+    return _tex_escape(_normalize_text_artifacts(text), quotes=True)
+
+
+def _emit_tokens_md(txt: str, inline_only: bool = False) -> str:
+    """占位符 → md。inline_only=True：注文单行定义内 MATHB 也降级行内
+    （"[^id]:" 行容不下块级公式换行，task-11 A）。纯文本段顺带做 B 归一。"""
     def rep(m):
         kind, body = m.group(1), _html.unescape(m.group(2))
         if kind == "MATHI":
             return f"${body}$"
         if kind == "MATHB":
+            if inline_only:
+                return f"${body}$"
             # 空行环绕成独立段落——否则 Typora/GFM 把行内 $$ 退化为源码/行内
             # （实测：记作 $$…$$ 其中 被渲染成左对齐小字甚至源码块）
             return f"\n\n$${body}$$\n\n"
         return f"[^{body}]"
-    return _MARK_RE.sub(rep, txt)
+    out = []
+    last = 0
+    for m in _MARK_RE.finditer(txt):
+        out.append(_normalize_text_artifacts(txt[last:m.start()]))
+        out.append(rep(m))
+        last = m.end()
+    out.append(_normalize_text_artifacts(txt[last:]))
+    return "".join(out)
 
 
 def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> str:
@@ -588,6 +642,8 @@ def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> st
 
     def _escape_text(seg: str) -> str:
         nonlocal quote_open
+        # task-11 B：正文纯文本段的段首 "\- " 工件归一（数学占位段不走这里）
+        seg = _normalize_text_artifacts(seg)
         if convert_quotes:
             seg, quote_open = _tex_quotes_span(seg, quote_open)
         return _tex_escape(seg)
@@ -609,7 +665,9 @@ def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> st
                 else:
                     out.append(f"\n\\[{_tex_math_sanitize(body)}\\]\n")
             else:
-                out.append(f"\\footnote{{{_tex_escape(fns.get(body, ''), quotes=True)}}}")
+                # task-11 A：注文含 MathML 占位时走 token 通道（否则 x-tex 源码
+                # 与 MathML 文本双重输出）；纯文本逐字节沿用旧口径（含 B 归一）。
+                out.append(f"\\footnote{{{_emit_note_tex(fns.get(body, ''), fns)}}}")
             i += 3
         else:
             out.append(_escape_text(parts[i]))
@@ -753,13 +811,14 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
     if fndefs:
         out.append("\n---\n")
         for fid, text in fndefs:
-            out.append(f"[^{fid}]: {text}")
+            # task-11 A/B：含数学占位走 token 通道，纯文本做段首工件归一
+            out.append(f"[^{fid}]: {_emit_note_md(text)}")
     if orphans:
         # 未锚定尾注：GFM 不渲染无引用的 [^] 定义 → 退化为显式注释列表
         # （GFM/Pandoc 均安全；失败方向=不动作，内容不丢）
         out.append(f"\n**{_notes_label(lang)}**\n")
         for t in orphans:
-            out.append(f"- {t}")
+            out.append(f"- {_emit_note_md(t)}")
     rendered = "\n".join(out).replace("\n\n\n", "\n\n").strip()
     return rendered.replace(_MD_CODE_NL, "\n") + "\n"
 
@@ -1032,7 +1091,8 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     if notes:
         out.append(f"\n\\paragraph{{{_notes_label(lang)}}}\n\\begin{{itemize}}")
         for t in notes:
-            out.append("\\item " + _tex_escape(t, quotes=True))
+            # task-11 A/B：含数学占位走 token 通道；纯文本做段首工件归一
+            out.append("\\item " + _emit_note_tex(t, fns))
         out.append("\\end{itemize}\n")
     return "\n".join(out).replace("\n\n\n", "\n\n")
 

@@ -2882,3 +2882,30 @@
 - **证据**：_regress/agent-runs/bca-prod-002/run/evidence_task7/（REPORT.md、页图、资产、三格式 diff、
   validate、popo before/after、审计日志）；回滚 snapshot 20261031-192631-8b3b。
 - **状态**：完成（2026-10-31）。
+
+## 病例 109｜md/TeX 注释区数学重复：MathML 文本与 LaTeX annotation 被同时取出（task-11，2026-10-31）
+
+- **现象（Lead 亲读 gaoshu/qft 产物发现）**：md/TeX 的注释区出现重复内容——"f(x)f(x)"、"x0x_0"、
+  "y=3x+2y = \sqrt{3x + 2}"；EPUB 无此问题。PDF 侧表现为公式重复显示。
+- **根因**：stage3_export.\_walk 的 aside.footnotes 分支用 \_text_of(p)（BeautifulSoup get_text）取注文，
+  把 MathML 可见文字（f(x)）与 <annotation encoding="application/x-tex">（f(x)）同时取出。
+- **修法**：新增 \_footnote_text(p)——注文无 math 时仍走旧 \_text_of（纯文本逐字节不变）；含 math 时走
+  \_inline_html_to_text 生成 MATHI 占位。md 的 [^id]: 定义、TeX 的 footnote 与章末注释列表全部改走
+  token 通道（\_emit_note_md/\_emit_note_tex；注文内块级公式降级行内）。
+- **验证**：gaoshu 注文“数学区外裸 LaTeX” 12→0、qft 1→0，相邻重复 token 均→0；纯文本注文逐字节核对
+  gaoshu 6 条 / qft 8 条 0 差异；hanyu 92 条注文重渲 0 裸 LaTeX；TeX 错误不增（gaoshu 0、qft 12）。
+- **测试**：tests/test_stage3_note_math_channel.py 13 例；stage3_export/footnote/render_consistency/anotation/
+  merge/promote 与 stage2_toc 64/64、structure_rescue 65 全绿。
+- **状态**：完成（2026-10-31）。
+
+## 病例 110｜正文段首反斜杠连字符工件（Stage1 markdown 转义残留，task-11，2026-10-31）
+
+- **现象**：QFT 产物 PDF/md 段首可见 "\- Expanding…"（109 处）；来源 Stage1 文本块以 "\- " 起头
+  （Markdown 转义连字符）被当普通文本输出，md 裸出反斜杠、TeX 经 textbackslash 后在 PDF 可见。
+- **修法**：新增 \_normalize_text_artifacts——只认「行首/段首 + 反斜杠 + 连字符 + 空白」的确定形态，
+  去掉反斜杠保留 "- "；接入 md token 发射、TeX 纯文本转义、注文发射。其它位置/其它反斜杠一律不动
+  （失败方向=不动，避免误伤正文合法反斜杠）。
+- **验证**：qft md 段首工件 109→0，编译 PDF 文本层 109→9（-91.7%；余 9 处为段落合并后落在中位，
+  超出行首边界，挂账）；gaoshu/hanyu 无足迹；TeX 错误数不变（qft 12、gaoshu 0），Missing char 0。
+- **测试**：同 109（test_stage3_note_math_channel.py 13 例含 B 项正反例）。
+- **状态**：完成（2026-10-31）；中位残留 9 处挂账（低优先，需更复杂的上下文判定）。
