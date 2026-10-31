@@ -218,7 +218,7 @@
    现有 type_changes 抓不到，只能靠 `page_dossier` 手工看 level。
 4. **`render_epub` 配套刷新 md/tex**：本场只重渲染 EPUB，md/tex 仍是改前版本；产品交付必须三格式一致。
 5. **`page_offset_calc` / `render_page` / `stitch_pages`**：本靶子用文字层即可确证，未用到；复杂案例需要。
-6. **`source_text_policy` 真正生效**：`diagnose` 已留参数（默认 conservative），首场只记录设置。
+6. **`source_text_policy` 真正生效**：✅ 2026-10-31 接口层已落地——`bca/policy.py` resolver（参数 > env BCA_SOURCE_TEXT_POLICY > 会话 > 默认 conservative）+ `diagnose` 返回 policy_source/policy_note + `popo_update(source_text_correction=true)` 写闸门（非 aggressive 拒绝；aggressive 需逐条页图/冗余材料 evidence）。真实源字错识别与保守标注清单、GUI 高级设置按约定后置。
 
 ### 6.5 对 v0 工具清单的修正记录
 

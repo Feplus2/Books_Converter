@@ -26,6 +26,7 @@
 | 文件 | 作用 |
 |---|---|
 | `context.py` | BcaContext：workdir / run_dir / 真值 PDF / Stage1 缓存定位、原子读写、审计日志 |
+| `policy.py` | source_text_policy 三档解析（param > env > session > 默认 conservative）+ 三档说明；diagnose / popo_update 共用 |
 | `registry.py` | @tool 注册器 + JSON 契约 + 参数校验（必填/未知参数）+ 统一错误包装 |
 | `cli.py` / `__main__.py` | `python -m bca list|describe|call`（stdout 统一 UTF-8） |
 | `pdf_tools.py` | 真值层：`pdf_text(mode=page|search)`、`pdf_read`（页级文字 + 可选 VLM OCR）+ 跨模块共享的压白/折叠/校验助手 |
@@ -75,7 +76,7 @@ def pdf_text(ctx, params):
 | 2 | `snapshot` | 快照三用：diff 对比 / rollback 恢复 / list 列出 | action=diff·rollback·list、snapshot、dry_run → changes/restored/snapshots |
 | 3 | `popo_list` | 列 Stage2 块（至少给一个过滤条件） | pages/ids/query/types → blocks |
 | 4 | `popo_diff_stage1` | 同页对照 Stage1 vs Stage2 | pages、include_level → pages[stage1_only/popo_only/type_changes/level_changes] |
-| 5 | `popo_update` | 受控改块 or 机械反转义 | op=update(edits)/unescape(ids/fields)、reason、evidence、dry_run → changes/skipped |
+| 5 | `popo_update` | 受控改块 or 机械反转义 or 源字更正（闸门） | op=update(edits)/unescape(ids/fields)、reason、evidence、dry_run；源字更正另需 source_text_correction=true、source_text_policy、edits 逐条 evidence → changes/skipped/policy_source |
 | 6 | `popo_insert` | 从 Stage1 原样插回被丢块 | items[{stage1_idx,position,set}]、reason、evidence → inserted |
 | 7 | `popo_remove` | 归档后移除幻影块 | ids、reason、evidence → removed/archive_path |
 | 8 | `structure_get` | 读 structure.json | keys/toc_range → 结构键 |
@@ -85,7 +86,7 @@ def pdf_text(ctx, params):
 | 12 | `page_dossier` | 一页全景（PDF+Stage1+Stage2+目录） | page → pdf/stage1_blocks/popo_blocks/toc_entries |
 | 13 | `extract_facts` | 指定页的"书内事实"候选 | pages → pdf_lines/candidate_headings/part_titles/printed_page_numbers |
 | 14 | `search_everywhere` | 四层跨层检索 | query、layers、limit → hits[{layer,ref}] |
-| 15 | `diagnose` | 判卷器体检（产物 findings+全局摘要） | source_text_policy、include_global → findings/counts/global |
+| 15 | `diagnose` | 判卷器体检（产物 findings+全局摘要） | source_text_policy、include_global → findings/counts/global/source_text_policy/policy_source/policy_note |
 | 16 | `verify` | 改前/改后两份 exam 报告验收 | before/after/require_fixed → accepted/verdict/*_fixed |
 | 17 | `render_outputs` | 一次产出交付格式（先 EPUB 后 md/tex） | formats=[epub|md|tex]、dry_run、stem/md_*/tex_*/export_lang → epub/exports/produced |
 | 18 | `epub_inspect` | 只读检查/定位 EPUB | mode=nav(pages 无)/validate/locate(pages,block_ids,query,max_hits) → nav/valid+issues/blocks+summary |
@@ -207,6 +208,44 @@ def pdf_text(ctx, params):
   - 仍走 `dry_run`（默认 true）→ 真写前自动快照 → 审计日志，与其它写工具一致；
 - 模型侧判断依据/词汇表见 `docs/BCA-风格词汇.md`；拿不准不要标（失败方向=不动作）。
 
+## 源字错更正力度（source_text_policy，2026-10-31 接口落地）
+
+用户 2026-10-30 拍板：源字错的更正力度是**用户设置**，不是 BCA 替他决定
+（背景与责任矩阵见 `docs/BCA-修复边界与责任分层.md` §6）。本轮只落**工具接口**，
+GUI「高级设置 → 文字更正力度」后置到产品化。
+
+| 档位 | 行为 |
+|---|---|
+| `silent`（静默） | 源字错不标注、不修改，当没这回事 |
+| `conservative`（**默认**） | 不改；只在明显可疑处（人名/数字/标题/页眉、或与页面图像明显不符）标注 |
+| `aggressive`（积极纠正） | 仅对影响大且能由页面图像确证的源字错做**原样恢复**；逐条留证据与 diff |
+
+**硬约束（任何档位不变）**：① 只作用于源字错（笔误/OCR 偶发错字），加工损伤/结构错误/
+生成失败**照修、不受开关影响**；② aggressive 也禁止生成式猜补，只能从页面图像/冗余材料
+原样取回，证据不清降回保守；③ 禁止删减；每次修改留 diff + 备份 + 回滚。
+
+实现（唯一权威在 `bca/policy.py`）：
+
+- `resolve_source_text_policy(ctx, params) -> (policy, source)`：严格校验三档；
+  优先级 工具参数 > 环境变量 `BCA_SOURCE_TEXT_POLICY` > 会话文件
+  `<run_dir>/bca_session.json` 的 `source_text_policy` > 默认 `conservative`；
+  `source ∈ {param, env, session, default}`；非法值 `BcaError`；
+- `diagnose`：返回生效档位 `source_text_policy` + 来源 `policy_source` + 对应档位
+  说明 `policy_note`；findings 的分类/动作口径不变（本轮 findings 仍只含加工损伤/结构类，
+  源字错识别留待后续场次）；
+- `popo_update` 源字更正**硬闸门**（关键防乱动作）：
+  - 传 `source_text_correction=true` 才表示"本次改的是源字错"；闸门先解析策略，
+    不是 `aggressive` 直接 `BcaError(needs_human=True)`（silent/conservative 只标注/保留，不改字）；
+  - `aggressive` 下 `edits` **每条**必须带非空 `evidence`（说明从页面图像/冗余材料哪一处
+    原样取回），缺证据拒绝；通过后仍走 dry_run（默认 true）+ 快照 + 审计
+    （审计含策略/来源/逐条证据；返回 changes 每条带 evidence）；
+  - `source_text_policy` 只与 `source_text_correction=true` 同用；不传该参数时
+    旧行为**完全不变**（edits 仍只允许 id/set，加工损伤/结构修复照旧）；
+  - `popo_insert_text`（插 Stage1 缺失的合成块）属结构/生成失败类，**不受此开关影响**；
+- 测试：`tests/test_bca_policy.py`（35 例：三档解析/优先级/非法值/diagnose 回显/
+  非源字错 findings 不变/写闸门各分支）；真实书只读 smoke 见
+  `_regress/agent-runs/bca-fn-001/source-policy-smoke/REPORT.md`。
+
 ## 可读性巡检（readability_scan，12 项 check）
 
 判卷器（exam）覆盖"目录题/召回/残留"，但覆盖不了"读起来是否像一本正常的书"。
@@ -314,10 +353,15 @@ dry_run + 旧文件快照 + 审计，任一条非法整批不写。
 `<run_dir>/bca_session.json` 示例：
 
 ```json
-{"book": "baci", "pdf": "_regress/gold/baci/source.pdf"}
+{"book": "baci", "pdf": "_regress/gold/baci/source.pdf", "source_text_policy": "conservative"}
 ```
 
-相对路径按 run_dir 解析；也可用 `--pdf` 或环境变量 `BCA_PDF` 覆盖。
+相对路径按 run_dir 解析；也可用 `--pdf` 或环境变量 `BCA_PDF` 覆盖
+（BOM 容忍，见 FIXLOG/image-cap 病例）。
+
+`source_text_policy` 是可选字段（缺省 `conservative`），解析优先级：
+**工具参数 > 环境变量 `BCA_SOURCE_TEXT_POLICY` > 会话文件该字段 > 默认 `conservative`**；
+非法值报 `BcaError`（不静默降级）。详见下节「源字错更正力度」。
 
 ## CLI 示例
 

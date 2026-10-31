@@ -84,13 +84,37 @@
 2. 即使 `aggressive` 也**禁止生成式猜补**：只能"从页面图像/冗余材料原样取回"；证据不清就降回保守。
 3. 任何删减禁止；每次修改留 diff + 备份 + 可回滚；交付报告列出"被改动/被标注的源字错"清单。
 
-### 6.3 实现方式
+### 6.3 实现方式（2026-10-31 接口层已落地）
 
-- 工具参数：`diagnose(source_text_policy=...)` / 修复计划按策略生成；
-- 产品设置：GUI"高级设置 → 文字更正力度：保守（默认）/ 积极 / 静默"，可全局设、单本覆盖；
-- 首场任务**不需要实现这个开关**，只要在工具接口里**留出 policy 参数**、默认 `conservative`。
+**已实现接口**（唯一权威解析器 `bca/policy.py`，GUI 高级设置后置）：
+
+- `resolve_source_text_policy(ctx=None, params=None) -> (policy, source)`：严格校验三档，
+  非法值 `BcaError`（失败方向=不动作，不静默降级）；优先级
+  **工具参数 > 环境变量 `BCA_SOURCE_TEXT_POLICY` > 会话文件 `<run_dir>/bca_session.json`
+  的 `source_text_policy` 字段 > 默认 `conservative`**；`source ∈ {param, env, session, default}`；
+  `POLICY_CHOICES` / `POLICY_NOTES` 只在此处定义，diagnose 与写工具共用（防两处漂移）。
+- `diagnose(source_text_policy=...)`：额外返回 `policy_source` 与对应档位的 `policy_note`
+  （silent/conservative/aggressive 三种说明）；findings 的分类/动作口径不变
+  （本轮 findings 仍只含加工损伤/结构类，源字错识别留待后续场次）。
+- `popo_update` 源字更正**闸门**（关键防乱动作）：新增 `source_text_correction: bool`（默认
+  false）与 `source_text_policy`（仅与前者同用）——
+  ① 传 `source_text_correction=true` 才表示本次改源字错，先解析策略，**不是 aggressive 即
+  拒绝**（`BcaError(needs_human=True)`："源字更正需要 aggressive，当前 conservative/silent"）；
+  ② aggressive 下 `edits` **每条**必须带非空 `evidence`（说明从页面图像/冗余材料哪一处
+  原样取回），缺证据拒绝；③ 通过后仍走 `dry_run`（默认 true）+ 快照 + 审计（记录策略/来源/
+  逐条证据，返回 changes 每条带 evidence）；④ 不传该参数时行为与旧版**完全一致**。
+- `popo_insert_text`（插入 Stage1 缺失的合成块）属**结构/生成失败**类，不受本开关影响。
+
+**产品设置（后置）**：GUI"高级设置 → 文字更正力度：保守（默认）/ 积极 / 静默"，
+可全局设、单本覆盖；本轮只落工具接口，不实现 GUI。
+
+**测试**：`tests/test_bca_policy.py`（三档解析/优先级/非法值/diagnose 回显/非源字错 findings
+不变/写闸门各分支）+ 真实书只读 smoke
+`_regress/agent-runs/bca-fn-001/source-policy-smoke/REPORT.md`。
 
 ## 7. 状态
 
 - 四句总原则与责任矩阵：**已定稿（2026-10-30 用户认可）**。
-- `source_text_policy`：已定为用户可控设置，默认 `conservative`；实现放到工具阶段。
+- `source_text_policy`：已定为用户可控设置，默认 `conservative`；**2026-10-31 接口层落地**
+  （`bca/policy.py` + `diagnose` 的 policy/policy_source/policy_note +
+  `popo_update` 的 source_text_correction 闸门）；GUI 高级设置开关后置到产品化。

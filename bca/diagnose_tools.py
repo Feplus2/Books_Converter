@@ -8,7 +8,10 @@
 
 diagnose：复用 exam.prop_checks 的"无金标体检"（标记泄漏/跨页重复/页眉泄漏/EPUB 残留），
 并补一份全局健康摘要（页覆盖、块型分布、低文本页、目录条目数、PDF 页数），帮 BCA 判断
-"草稿可不可修"。source_text_policy 首场只记录设置（源字错识别/更正未实现）。
+"草稿可不可修"。source_text_policy 由 bca/policy.py 统一解析（工具参数 > 环境变量
+BCA_SOURCE_TEXT_POLICY > 会话文件 <run_dir>/bca_session.json > 默认 conservative），
+返回 policy/policy_source/policy_note；本轮 findings 仍只含加工损伤/结构类，源字错识别
+留待后续场次（写闸门见 mutate_tools.popo_update 的 source_text_correction）。
 
 verify：复用 exam.compare 的严格裁决（不许变坏/不许新增嫌疑/召回不许退），
 把"改前 vs 改后"两份 exam 报告变成 ACCEPT/REJECT。
@@ -21,9 +24,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from .context import BcaError, read_json
+from .policy import POLICY_CHOICES, POLICY_NOTES, resolve_source_text_policy
 from .registry import tool
-
-POLICY_CHOICES = ("silent", "conservative", "aggressive")
 
 _CATEGORY_BY_CHECK = {
     "marker_leak": "加工损伤",
@@ -149,10 +151,8 @@ def _global_summary(ctx, blocks, structure):
 
 
 def _diagnose(ctx, params):
-    policy = params.get("source_text_policy") or "conservative"
-    if policy not in POLICY_CHOICES:
-        raise BcaError("source_text_policy 必须是 {}，收到 {}".format(
-            "/".join(POLICY_CHOICES), policy))
+    # 三档解析统一走 bca/policy.py（非法值 BcaError；不静默降级）
+    policy, policy_source = resolve_source_text_policy(ctx, params)
     include_global = params.get("include_global", True)
     if not isinstance(include_global, bool):
         raise BcaError("include_global 必须是 bool（true/false），收到 {!r}".format(
@@ -188,8 +188,8 @@ def _diagnose(ctx, params):
 
     payload = {
         "source_text_policy": policy,
-        "policy_note": "conservative=保守保留（默认）：源字错不改、可在明显可疑处标注；"
-                       "本场只记录设置，源字错识别/更正尚未实现",
+        "policy_source": policy_source,
+        "policy_note": POLICY_NOTES[policy],
         "counts": counts,
         "total": len(findings),
         "findings": findings,
@@ -259,7 +259,9 @@ def _verify(ctx, params):
             "type": "str",
             "default": "conservative",
             "enum": list(POLICY_CHOICES),
-            "desc": "源字错更正力度（silent/conservative/aggressive）；首场只记录，不实现",
+            "desc": "源字错更正力度（silent/conservative/aggressive）；优先级 参数 > "
+                    "环境变量 BCA_SOURCE_TEXT_POLICY > 会话 bca_session.json > 默认 "
+                    "conservative；非法值拒绝（GUI 开关后置）",
         },
         "include_global": {
             "type": "bool",
@@ -268,8 +270,9 @@ def _verify(ctx, params):
         },
     },
     returns={
-        "source_text_policy": "str",
-        "policy_note": "str：保守保留口径说明",
+        "source_text_policy": "str：本次生效档位（silent/conservative/aggressive）",
+        "policy_source": "str：档位来源 param/env/session/default",
+        "policy_note": "str：该档位的行为口径说明（三档各一条）",
         "findings": "list[{check, category, severity, action, page, block_id, snippet, reason}]",
         "counts": "dict[check -> int]",
         "total": "int：findings 总数",

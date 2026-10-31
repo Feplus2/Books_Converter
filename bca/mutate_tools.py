@@ -11,6 +11,11 @@ popo_insert / popo_insert_text。
     模糊则跳过（吸收旧 popo_unescape 工具，能力不丢）；
   - style 写入前过 popo.styles 白名单（is_allowed_style）；未知 style 非空 -> BcaError
     不写盘；空串/null = 清除字段；style_group 走 normalize_style_group 且超 64 字拒绝；
+  - 源字更正闸门（source_text_correction，默认 false）：传 true 才允许改"源字错"，
+    先经 bca/policy.py 解析策略（参数 > 环境变量 BCA_SOURCE_TEXT_POLICY > 会话
+    bca_session.json > 默认 conservative），不是 aggressive 即拒绝（needs_human）；
+    aggressive 下 edits 每条必须带非空 evidence（从页面图像/冗余材料原样取回），
+    缺证据拒绝；通过后仍走 dry_run/快照/审计。不传该参数 = 旧行为完全不变；
 - popo_remove 先归档被移除块（archive/removed_blocks_*.jsonl，内容可找回）
   再快照、再移除；所有 id 必须存在，全量校验后 all-or-nothing；
 - popo_insert 把 Stage1 里完好、被 Stage2 丢掉的块原样插回（content 只从
@@ -28,6 +33,7 @@ import copy
 
 from .context import BcaError, write_json_atomic
 from .pdf_tools import squash_fold
+from .policy import POLICY_CHOICES, resolve_source_text_policy
 from .registry import tool
 from .safety_tools import create_snapshot
 
@@ -201,17 +207,48 @@ def _popo_update(ctx, params):
     evidence = evidence.strip() if isinstance(evidence, str) else ""
     dry_run = _get_bool(params, "dry_run", True)
 
+    # 源字更正闸门：只有显式声明 + aggressive + 逐条证据才允许改源字错。
+    # 不传该参数（默认 false）= 旧行为完全不变（加工损伤/结构修复照旧可写）。
+    source_text_correction = _get_bool(
+        params, "source_text_correction", False)
+    policy = None
+    policy_source = None
+    if not source_text_correction and "source_text_policy" in params:
+        raise BcaError(
+            "source_text_policy 只与 source_text_correction=true 同用；"
+            "普通改块不需要源字更正闸门（未做任何改动）")
+    if source_text_correction:
+        policy, policy_source = resolve_source_text_policy(ctx, params)
+        if policy != "aggressive":
+            raise BcaError(
+                "源字更正需要 aggressive，当前 {}（来源 {}）：silent/conservative 档"
+                "保留源字、不改字；确需更正请切换策略并逐条给页面图像/冗余材料证据"
+                .format(policy, policy_source),
+                needs_human=True)
+    allowed_edit_keys = (
+        ("id", "set", "evidence") if source_text_correction else ("id", "set"))
+
     # 全量校验（字段白名单/style 白名单/块存在性/证据），任何一条非法都不动作
     normalized = []
     for i, edit in enumerate(edits):
         if not isinstance(edit, dict):
             raise BcaError("edits[{}] 必须是对象 {{id, set}}".format(i))
-        unknown = [k for k in edit if k not in ("id", "set")]
+        unknown = [k for k in edit if k not in allowed_edit_keys]
         if unknown:
             raise BcaError(
-                "edits[{}] 含未知字段 {}；只允许 id/set".format(i, ", ".join(unknown)))
+                "edits[{}] 含未知字段 {}；只允许 {}".format(
+                    i, ", ".join(unknown), "/".join(allowed_edit_keys)))
         if "id" not in edit or "set" not in edit:
             raise BcaError("edits[{}] 必须同时有 id 和 set".format(i))
+        edit_evidence = ""
+        if source_text_correction:
+            raw_evidence = edit.get("evidence")
+            if not isinstance(raw_evidence, str) or not raw_evidence.strip():
+                raise BcaError(
+                    "source_text_correction=true 时 edits[{}] 必须带非空 evidence："
+                    "说明从页面图像/冗余材料哪一处原样取回（禁止生成式猜补）"
+                    .format(i))
+            edit_evidence = raw_evidence.strip()
         block_id = edit["id"]
         if not _is_int(block_id):
             raise BcaError("edits[{}].id 必须是整数".format(i))
@@ -233,11 +270,11 @@ def _popo_update(ctx, params):
                 cleaned[field] = _checked_style_group(raw_value)
             else:
                 cleaned[field] = raw_value
-        normalized.append((block_id, cleaned))
+        normalized.append((block_id, cleaned, edit_evidence))
 
     by_id = _index_blocks(ctx.popo_blocks)
-    missing = sorted({block_id for block_id, _fields in normalized
-                      if block_id not in by_id})
+    missing = sorted({entry[0] for entry in normalized
+                      if entry[0] not in by_id})
     if missing:
         raise BcaError("块不存在: {}（未做任何改动）".format(
             ", ".join(str(i) for i in missing)))
@@ -246,36 +283,59 @@ def _popo_update(ctx, params):
     work = copy.deepcopy(ctx.popo_blocks)
     work_by_id = _index_blocks(work)
     changes = []
-    for block_id, fields in normalized:
+    for block_id, fields, edit_evidence in normalized:
         block = work_by_id[block_id]
         for field, value in fields.items():
             if value is _CLEAR_FIELD:
-                changes.append({"id": block_id, "field": field,
-                                "before": copy.deepcopy(block.get(field)),
-                                "after": None})
+                change = {"id": block_id, "field": field,
+                          "before": copy.deepcopy(block.get(field)),
+                          "after": None}
                 block.pop(field, None)
             else:
-                changes.append({"id": block_id, "field": field,
-                                "before": copy.deepcopy(block.get(field)),
-                                "after": copy.deepcopy(value)})
+                change = {"id": block_id, "field": field,
+                          "before": copy.deepcopy(block.get(field)),
+                          "after": copy.deepcopy(value)}
                 block[field] = copy.deepcopy(value)
+            if edit_evidence:
+                change["evidence"] = edit_evidence
+            changes.append(change)
 
+    payload = {"dry_run": True, "changes": changes, "backup": None,
+               "written": False}
+    if source_text_correction:
+        payload.update({"source_text_correction": True,
+                        "source_text_policy": policy,
+                        "policy_source": policy_source})
     if dry_run:
-        return {"dry_run": True, "changes": changes, "backup": None,
-                "written": False}
+        return payload
 
+    audit_params = {
+        "op": "update", "reason": reason, "evidence": evidence,
+        "ids": sorted({entry[0] for entry in normalized}),
+    }
+    if source_text_correction:
+        audit_params.update({
+            "source_text_correction": True,
+            "source_text_policy": policy,
+            "policy_source": policy_source,
+            "item_evidence": [{"id": entry[0], "evidence": entry[2]}
+                              for entry in normalized],
+        })
     snapshot = create_snapshot(ctx, label="popo_update", files=[_POPO_NAME])
     write_json_atomic(ctx.popo_blocks_path, work)
     ctx.invalidate()
+    summary = "改 popo 块 {} 处（{}）".format(len(changes), reason)
+    if source_text_correction:
+        summary += "［源字更正：{}/{}］".format(policy, policy_source)
     ctx.record_action(
-        "popo_update",
-        {"op": "update", "reason": reason, "evidence": evidence,
-         "ids": sorted({block_id for block_id, _f in normalized})},
-        "改 popo 块 {} 处（{}）".format(len(changes), reason),
+        "popo_update", audit_params, summary,
         extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
-    return {"dry_run": False, "changes": changes,
-            "backup": snapshot["snapshot"], "written": True,
-            "backup_dir": snapshot["dir"]}
+    payload.update({
+        "dry_run": False, "changes": changes,
+        "backup": snapshot["snapshot"], "written": True,
+        "backup_dir": snapshot["dir"],
+    })
+    return payload
 
 
 # ── popo_update：op=unescape（吸收旧 popo_unescape）───────────
@@ -395,7 +455,8 @@ def _popo_unescape(ctx, params):
 
 # ── popo_update：一个工具两用（op=update|unescape）─────────────
 
-_POPO_UPDATE_ONLY_PARAMS = ("edits",)
+_POPO_UPDATE_ONLY_PARAMS = (
+    "edits", "source_text_correction", "source_text_policy")
 _POPO_UNESCAPE_ONLY_PARAMS = ("ids", "fields")
 
 
@@ -413,14 +474,16 @@ def _update_op(params):
 @tool(
     name="popo_update",
     summary="受控改 popo：op=update 改块字段（type/level/content/bbox/style/style_group 等，"
-            "改 content 要 evidence，style 过白名单）/ op=unescape 保守机械反转义 MinerU 工件",
+            "改 content 要 evidence，style 过白名单；改源字错需 source_text_correction=true + "
+            "aggressive 策略 + 逐条证据）/ op=unescape 保守机械反转义 MinerU 工件",
     params={
         "op": {"type": "str", "required": False, "default": "update",
                "enum": ["update", "unescape"],
                "desc": "update=改块字段（默认）；unescape=保守机械反转义（'\\$'→'$'、'\\_'→'_'）"},
-        "edits": {"type": "list[{id, set}]", "required": False,
+        "edits": {"type": "list[{id, set, evidence?}]", "required": False,
                   "desc": "仅 op=update：要改的块与字段，例：[{id: 123, set: {level: 2}}]；"
-                          "style/style_group 传 null 或空串=清除字段"},
+                          "style/style_group 传 null 或空串=清除字段；"
+                          "source_text_correction=true 时每条必须带 evidence"},
         "ids": {"type": "list[int]", "required": False,
                 "desc": "仅 op=unescape：只处理这些块 id（缺省扫描全部块）"},
         "fields": {"type": "list[str]", "required": False, "default": ["content"],
@@ -428,13 +491,26 @@ def _update_op(params):
         "reason": {"type": "str", "required": True, "desc": "为什么改（写审计日志）"},
         "evidence": {"type": "str", "required": False,
                      "desc": "证据定位；op=update 改 content 时必填，op=unescape 时必填"},
+        "source_text_correction": {
+            "type": "bool", "required": False,
+            "desc": "仅 op=update：true=本次改的是**源字错**（笔误/OCR 偶发错字），"
+                    "需策略为 aggressive 且 edits 每条带 evidence；默认 false=旧行为不变。"
+                    "加工损伤/结构修复不要传（不受源字开关影响）"},
+        "source_text_policy": {
+            "type": "str", "required": False, "enum": list(POLICY_CHOICES),
+            "desc": "仅与 source_text_correction=true 同用：本次源字更正的力度"
+                    "（silent/conservative/aggressive；缺省按 环境变量>会话>默认 conservative）"},
         "dry_run": {"type": "bool", "required": False,
                     "desc": "true 只预览 diff 不写盘（默认 true）"},
     },
     returns={
         "op": "str：update|unescape（回显本次操作）",
         "dry_run": "bool",
-        "changes": "list[{id, field, before, after}]；清除字段时 after=null",
+        "changes": "list[{id, field, before, after, evidence?}]；清除字段时 after=null；"
+                   "source_text_correction=true 时每条带该 edit 的 evidence",
+        "source_text_correction": "bool（仅传了该参数时回显 true）",
+        "source_text_policy": "str（源字更正时回显生效档位）",
+        "policy_source": "str：param/env/session/default（源字更正时回显）",
         "backup": "str|null 快照名",
         "written": "bool",
         "backup_dir": "str（真写时的快照目录）",

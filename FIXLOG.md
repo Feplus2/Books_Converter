@@ -2959,3 +2959,23 @@
 - **剩余挂账**：3 条 text 型注文目标（渲染层扩展 text 消费后补绑）；baci qc 既有 1 红/44 黄、baci tex 6 条既有缺注。
 - **报告**：_regress/agent-runs/bca-fn-001/pilot/REPORT.md §12；结论：脚注映射“工具+渲染+审计+真书闭环”完成，
   互指/可点击性唯一残余（跨单元 id 重复）已关闭。
+
+## 病例 112｜source_text_policy 三档接口落地 + 源字更正写闸门（2026-10-31）
+
+- **背景**：docs/BCA-修复边界与责任分层.md §6（2026-10-30 用户拍板）：源字错更正力度是用户设置
+  （silent / conservative 默认 / aggressive），不是我们替他决定；硬约束：只作用于源字错、aggressive 也只能
+  “从页图/冗余材料原样取回”、禁止生成式猜补、每次修改留 diff+备份+回滚。此前 diagnose 只有参数、仅记录。
+- **实现**：
+  1. bca/policy.py：resolve_source_text_policy(ctx, params) 唯一权威 resolver；优先级
+     工具参数 > 环境变量 BCA_SOURCE_TEXT_POLICY > 会话 bca_session.json > 默认 conservative；严格三档校验
+     （非法值 BcaError，不静默降级）；POLICY_CHOICES/NOTES 单点定义。
+  2. diagnose：改用 resolver，返回 policy_source 与分档 policy_note；findings/分类/action 口径不变。
+  3. 写闸门：popo_update 新增 source_text_correction（默认 false）——true 时策略非 aggressive→
+     BcaError(needs_human)；aggressive 下每条 edit 必须带非空 evidence（页图/冗余材料）；通过后仍 dry_run
+     （默认 true）+ 快照 + 审计（含策略/来源/逐条证据）；不传 flag 时旧行为逐字节一致。
+     popo_insert_text 不加闸门（结构/生成失败类，按硬约束不受源字开关影响）。
+- **验证**：tests/test_bca_policy.py 35 例（解析/优先级/非法值/diagnose/闸门各分支）全绿；diagnose 11、
+  mutate 64、contract 28、agent 11、pop_insert_text 17、context_bom 3 全绿；真实书只读 smoke
+  （hanyu 447 页 / defend 333 页）：四级优先级与 policy_note 切换符合预期，三档 findings 完全一致
+  （hanyu 185 条全为加工损伤→fix；defend 0）证明“只作用于源字错”；闸门 5 场景符合预期；副本 sha 不变、无备份/审计。
+- **状态**：接口层完成（2026-10-31）；真实源字错识别/保守标注清单与 GUI 高级设置按约定后置（产品化 D）。
