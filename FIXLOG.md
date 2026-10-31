@@ -3001,3 +3001,16 @@
 - **残余（挂账）**：后记 nav level（显示层）、tree 幻影 11+low、title_page_mismatch 1、tex missing 5（口径假象）、
   QC 黄（归档 5 块）、源文本 OCR/LaTeX 残迹 43（旧 EPUB 亦有 49）。
 - **状态**：E1 压轴案例完成（2026-10-31）。
+
+## 病例 114｜E3 窄修：R3 章末注守卫 + 导出层两处边界（2026-10-31）
+
+- **背景**：E2 批量抽检发现 gaoshu page_footnote 98→1055（约 957 个 text 块被 R3 改判）；QFT 旧 tex 0 errors→新 12；condensed 新增 missing char 2。证据：_regress/agent-runs/bca-e2-001/evidence/（e3-r3-evidence.json、e3-r3-runs.json、e3-guard-eval*.json）。
+- **A 根因**：R3（36bc8db 第 4-6 场）章末注判定只要求“连续 1..k 编号 text 块 + 后随任意 level>0 标题”。gaoshu 习题/答案/使用说明编号列表天然满足，且后随小节标题（level2 为主）→ 67 runs / 762 块误转；QFT 参考文献列表、condensed 习题列举同型。
+- **A 修法**（stage2_common.py，规则层，本轮预算 1 条）：新增 _note_run_has_page_note_evidence 守卫：run 需满足 (A) bbox 页底（y0>=0.78）块占比 >=80%，或 (B) run 起点前 250 块内上标引用（仅“整段就是 ^数字/^圈号”的数学段 + Unicode 上标）覆盖 1..k >=60%（k<=3 全中）；两者皆无 → 不动作。另收紧 _note_marker 多字符 Unicode 数字（izuno 缓存实测 TypeError）。
+- **三问记录**（docs/BCA-方向-2026-10-30.md §13.1）：① 可判定=编号列表无页底/引用证据，任何书同判；② 有产物层已验证修法=BCA 已在 defend/izuno/gaoshu 手工回退同类误转；③ 修完 BCA 少一步=不再逐条回退 page_footnote。失败方向=不转换。
+- **A 离线/真书 before-after**：gaoshu 1055→108（stage1 98 + 10 条页底习题列表边角；672 条误转被挡）；qft 31→14；condensed 15→1；born 1→1；defend 196/196 保留（硬要求）；baci 29/29 保留（圈号上标引用路径）；hanyu 116→116（89 条例示列表不转）；liuqing 5→5（51 条书单/参考文献不转）；izuno 0→0（10 条 p296 語注候选无证据不转，数量不变）。
+- **B 洞察**：旧 v2-review tex 0 errors 不是代码回归——旧导出把公式结构降级（旧 tex tag=0/array=50/left=511，新 tex tag=1356/array=184/left=623；旧产物丢公式不报错）。QFT 12/condensed 38 属 Stage1 输入缺陷（与 FIXLOG 109 同源：cdot 粘连/left 缺分隔/Double superscript/macro parameter），逐类挂账。
+- **导出层窄修**（stage3_export.py，+10 行；不占规则层预算）：(1) dot+大写字母粘连补空格 → QFT 12→10 errors、pages 451 不变、Missing 0；(2) 数学段 AA→text{AA}（Å 文本壳）→ condensed Missing char 2→0、pages 343 不变、errors 38 不变。
+- **验证**：单测 12 文件全绿（note-boundary 28、stage3_export_fixes 12、stage3_tex_math_sanitize 20、structure_rescue 65 等）；7 本真书重跑数据 evidence/e3-before.json / e3-after.json / e3-summary.json；报告 _regress/agent-runs/bca-e2-001/E3-ROOTCAUSE.md。
+- **残余/挂账**：gaoshu 108 中 10 条为页底习题列表（pos 路径放行的边角误报，建议下轮“引用证据必需”再收紧）；hanyu/liuqing/defend 全量重跑 audit 漂移属 tree/title 类（old-R3 模拟 high 28/40 同值，证非守卫；真注数量不变/可解释）；condensed/QFT TeX 残余 38/10 errors 为 Stage1 输入缺陷挂账。
+- **状态**：完成（2026-10-31），规则层预算 1 条用尽；代码改动留工作树未 commit。

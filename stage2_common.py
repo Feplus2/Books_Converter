@@ -1691,9 +1691,14 @@ def _note_marker(text: str):
     m = _NOTE_PAREN_RE.match(s)
     if m:
         g = m.group(1)
-        if g.isascii() and g.isdigit():
+        # Unicode 十进制数字（含全角/其他文种）统一走 int；圈号单字符再转序号。
+        # 原实现 ord(g) 对多字符 Unicode 数字（如 '１２'）会抛 TypeError（E3 实测
+        # izuno 缓存块），此处收紧为 len==1 才走圈号分支，失败方向=不动作。
+        if g.isdigit():
             return int(g)
-        return ord(g) - 0x2460 + 1
+        if len(g) == 1:
+            return ord(g) - 0x2460 + 1
+        return None
     m = _NOTE_CIRCLED_RE.match(s)
     if m:
         return ord(m.group(1)) - 0x2460 + 1
@@ -1704,6 +1709,22 @@ def _note_marker(text: str):
 _NOTE_BLOCK_MAX_LEN = 1200
 #: 注文连跑最短长度（<3 不动作，失败方向=不动作）
 _NOTE_RUN_MIN = 3
+#: R3 页底位置守卫（E3 窄修）：run 内 bbox y0 达到 _NOTE_BBOX_Y0_MIN 的块占比
+#: 需 >= _NOTE_BBOX_FRAC 才视为页脚注区。gaoshu 习题/答案编号列表多在版面中部
+#: （y0 中位 0.52），旧守卫只靠“后随标题”会把整节习题误转 page_footnote。
+_NOTE_BBOX_Y0_MIN = 0.78
+_NOTE_BBOX_FRAC = 0.8
+#: R3 正文引用守卫（E3 窄修）：run 起点前 _NOTE_REF_WINDOW 块内找上标引用，
+#: 覆盖 1..k 的比例需 >= _NOTE_REF_COVER_RATIO（k<=3 需全中）。引用只认
+#: “整段就是上标编号”的数学段（$^{2}$/$^{①}$）与 Unicode 上标，避免把公式
+#: 内部的上标（x^{2}）误当引用。
+_NOTE_REF_WINDOW = 250
+_NOTE_REF_COVER_RATIO = 0.6
+_NOTE_REF_NUM_RE = re.compile(r"^\s*\^\s*\{?\s*(\d{1,3})\s*\}?\s*$")
+_NOTE_REF_CIRCLED_RE = re.compile(r"^\s*\^\s*\{?\s*([\u2460-\u2473])\s*\}?\s*$")
+_NOTE_REF_MATH_SPAN_RE = re.compile(r"\$\$?([^$]{1,400}?)\$\$?")
+_NOTE_REF_UNICODE_SUP = {"¹": 1, "²": 2, "³": 3, "⁴": 4,
+                          "⁵": 5, "⁶": 6, "⁷": 7, "⁸": 8, "⁹": 9}
 
 
 def _text_note_candidate(b) -> bool:
@@ -1718,6 +1739,55 @@ def _text_note_candidate(b) -> bool:
     # 注文块本身不设长度上限（defend 有 >1200 字的长注）；长度阈值只用于
     # tail 扫描判定"非编号长正文 = 已离开注区"。
     return bool(text)
+
+
+def _note_refs_before(blocks: list, idx: int) -> set:
+    """run 起点前 window 块内的上标引用编号集合（数字/圈号/Unicode 上标）。"""
+    refs = set()
+    for b in blocks[max(0, idx - _NOTE_REF_WINDOW):idx]:
+        text = b.get("content") or ""
+        for m in _NOTE_REF_MATH_SPAN_RE.finditer(text):
+            inner = m.group(1)
+            mm = _NOTE_REF_NUM_RE.match(inner)
+            if mm:
+                refs.add(int(mm.group(1)))
+                continue
+            cm = _NOTE_REF_CIRCLED_RE.match(inner)
+            if cm:
+                refs.add(ord(cm.group(1)) - 0x2460 + 1)
+                continue
+        for ch in text:
+            num = _NOTE_REF_UNICODE_SUP.get(ch)
+            if num is not None:
+                refs.add(num)
+    return refs
+
+
+def _note_run_has_page_note_evidence(blocks: list, start_idx: int, run: list) -> bool:
+    """R3 窄守卫（E3）：run 必须有页底位置或正文上标引用证据才允许转 page_footnote。
+
+    证据二选一（任一满足即通过；都缺失 => 不动作）：
+    A. 页底位置：run 内带 bbox 的块中，y0 >= _NOTE_BBOX_Y0_MIN 的占比
+       >= _NOTE_BBOX_FRAC（page_footnote 的机械位置特征）；
+    B. 正文引用：run 起点前 _NOTE_REF_WINDOW 块内，出现 1..k 的连续上标引用，
+       覆盖数 >= 60%（k<=3 需全中）。章末注在正文必有 marker 回指；习题/答案
+       编号列表没有。
+    失败方向=不动作：无 bbox 又无引用证据的书（旧缓存/纯文本）宁可保持 text。
+    """
+    if not run:
+        return False
+    y0s = [b.get("bbox")[1] for b in run
+           if isinstance(b.get("bbox"), list) and len(b.get("bbox")) >= 4
+           and isinstance(b.get("bbox")[1], (int, float))]
+    if y0s:
+        bottom = sum(1 for y in y0s if y >= _NOTE_BBOX_Y0_MIN)
+        if bottom / len(y0s) >= _NOTE_BBOX_FRAC:
+            return True
+    k = len(run)
+    refs = _note_refs_before(blocks, start_idx)
+    cover = sum(1 for m in range(1, k + 1) if m in refs)
+    need = k if k <= 3 else max(1, int(_NOTE_REF_COVER_RATIO * k))
+    return cover >= need
 
 
 def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
@@ -1826,6 +1896,12 @@ def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
                 continue
             break
         if not tail_ok or len(run) < _NOTE_RUN_MIN:
+            i += 1
+            continue
+        # E3 窄守卫：几何/引用证据不足 => 视为正文编号列表，不动作
+        # （gaoshu 习题编号列表、qft 参考文献列表、condensed 习题列举等实测）；
+        # 真章末注（defend 196 块/12 段、baci ① 注 29 块）由页底或上标引用路径保留。
+        if not _note_run_has_page_note_evidence(blocks, i, run):
             i += 1
             continue
         i = scan

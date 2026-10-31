@@ -18,8 +18,11 @@ from stage2_common import (
 )
 
 
-def blk(page, kind, text, level=-1, **kw):
+def blk(page, kind, text, level=-1, bbox=(0.12, 0.82, 0.88, 0.86), **kw):
+    # 默认页底 bbox（E3 守卫要求证据之一）；需要版面中部/无 bbox 的用例显式传。
     b = {"page": page, "type": kind, "content": text, "level": level}
+    if bbox is not None:
+        b["bbox"] = list(bbox)
     b.update(kw)
     return b
 
@@ -167,6 +170,79 @@ class TextNoteRunsTest(unittest.TestCase):
         blocks = [blk(4, "text", "1. a"), blk(4, "text", "2. b"),
                   blk(4, "text", "3. c"), blk(5, "title", "第一章", 1)]
         self.assertEqual(self._run(blocks, toc_pages={4}), 0)
+
+    # ---- E3 窄守卫（页底位置 / 正文上标引用）正反例 ----
+
+    def test_midpage_numbered_list_no_action(self):
+        """gaoshu 实态：版面中部的习题编号列表（无页底/引用证据）不得转注文。"""
+        mid = (0.10, 0.30, 0.90, 0.34)
+        blocks = [
+            blk(31, "text", "1. 求下列函数的定义域：", bbox=mid),
+            blk(31, "text", "2. 设 $f(x)$ 为奇函数，证明……", bbox=mid),
+            blk(31, "text", "3. 下列函数中哪些是偶函数？", bbox=mid),
+            blk(31, "title", "第二节 数列的极限", 2, bbox=(0.2, 0.1, 0.8, 0.14)),
+        ]
+        self.assertEqual(self._run(blocks), 0)
+
+    def test_chapter_end_notes_with_sup_refs_classified(self):
+        """defend 实态：章末注版面中部，但正文有 1..3 上标引用 → 仍应转注文。"""
+        blocks = [
+            blk(20, "text", "正文引用 $^{1}$ 与 $^{2}$、$^{3}$ 的注文。",
+                bbox=(0.1, 0.2, 0.9, 0.24)),
+            blk(21, "text", "1. Claude Lévi-Strauss, Paroles données, p. 9.",
+                bbox=(0.1, 0.35, 0.9, 0.39)),
+            blk(21, "text", "2. Ibid., p. 12.", bbox=(0.1, 0.40, 0.9, 0.44)),
+            blk(21, "text", "3. See also the editor's note.", bbox=(0.1, 0.45, 0.9, 0.49)),
+            blk(22, "title", "two 14 JANUARY 1976", 1, bbox=(0.2, 0.1, 0.8, 0.14)),
+        ]
+        self.assertEqual(self._run(blocks), 3)
+
+    def test_circled_sup_refs_classified(self):
+        """baci 实态：① 注文（版面中部），正文 $^{①}$… 上标引用覆盖 1..3 → 转注文。"""
+        blocks = [
+            blk(80, "text", "政策扩张 $^{①}$，数据 $^{②}$，来源 $^{③}$。",
+                bbox=(0.1, 0.2, 0.9, 0.24)),
+            blk(81, "text", "① 胡鞍钢：《中国政治经济史论》，第247页。",
+                bbox=(0.1, 0.30, 0.9, 0.34)),
+            blk(81, "text", "② 根据统计数据库计算。", bbox=(0.1, 0.35, 0.9, 0.39)),
+            blk(81, "text", "③ 见《改革内参》1996年第21期。", bbox=(0.1, 0.40, 0.9, 0.44)),
+            blk(81, "title", "四、危机的应对", 4, bbox=(0.2, 0.1, 0.8, 0.14)),
+        ]
+        self.assertEqual(self._run(blocks), 3)
+
+    def test_ref_coverage_insufficient_no_action(self):
+        """只有 1 条引用覆盖不了 3 条注文 → 证据不足，不动作。"""
+        blocks = [
+            blk(80, "text", "正文只有一条引用 $^{①}$。", bbox=(0.1, 0.2, 0.9, 0.24)),
+            blk(81, "text", "① 甲。", bbox=(0.1, 0.30, 0.9, 0.34)),
+            blk(81, "text", "② 乙。", bbox=(0.1, 0.35, 0.9, 0.39)),
+            blk(81, "text", "③ 丙。", bbox=(0.1, 0.40, 0.9, 0.44)),
+            blk(81, "title", "四、危机的应对", 4, bbox=(0.2, 0.1, 0.8, 0.14)),
+        ]
+        self.assertEqual(self._run(blocks), 0)
+
+    def test_bibliography_list_no_action(self):
+        """liuqing 实态：章末“参考文献/阅读书单”条目（中部、无引用）不得转注文。"""
+        blocks = [
+            blk(363, "title", "参考文献", 2, bbox=(0.2, 0.1, 0.8, 0.14)),
+            blk(363, "text", "1. 以赛亚·伯林：《观念的力量》，译林出版社，2019年。",
+                bbox=(0.1, 0.30, 0.9, 0.34)),
+            blk(363, "text", "2. 马歇尔·伯曼：《一切坚固的东西都烟消云散了》，商务印书馆，2013年。",
+                bbox=(0.1, 0.35, 0.9, 0.39)),
+            blk(363, "text", "3. 哈贝马斯：《现代性的哲学话语》，译林出版社，2011年。",
+                bbox=(0.1, 0.40, 0.9, 0.44)),
+            blk(364, "title", "补充讲解", 1, bbox=(0.2, 0.1, 0.8, 0.14)),
+        ]
+        self.assertEqual(self._run(blocks), 0)
+
+    def test_no_bbox_and_no_refs_no_action(self):
+        """旧缓存无 bbox 且无引用证据 → 失败方向=不动作。"""
+        blocks = [
+            blk(10, "text", "1. a", bbox=None), blk(10, "text", "2. b", bbox=None),
+            blk(10, "text", "3. c", bbox=None),
+            blk(11, "title", "第一章", 1, bbox=None),
+        ]
+        self.assertEqual(self._run(blocks), 0)
 
 
 class MatterBoundaryTest(unittest.TestCase):

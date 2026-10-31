@@ -301,6 +301,14 @@ _GREEK_GLUE_RE = re.compile(
     r"(?=[a-zA-Z])")
 
 
+#: E3 窄修：Stage1 把 \cdot 与后续大写字母粘连（\cdotE）→ 未定义命令。
+#: 只认 \cdot + 大写字母（\cdot 无参数，粘连必是漏空格；不碰其他命令防误伤）。
+_CDOT_CAP_GLUE_RE = re.compile(r"\\cdot(?=[A-Z])")
+#: E3 窄修：数学段内 \AA 走 cmmi12（无 Å 字形，condensed Missing char 2）；
+#: 换成文本壳 \text{\AA}（Times/SimSun 有 Å），只动显示层。
+_AA_MATH_RE = re.compile(r"(?<!\\text\{)\\AA")
+
+
 _SUB_ACCENT_RE = re.compile(
     r"_(\\(?:bar|hat|tilde|vec|dot|ddot|breve|check|acute|grave))\s*"
     r"(\\[a-zA-Z]+|[a-zA-Z])")
@@ -409,6 +417,8 @@ def _tex_math_sanitize(s: str) -> str:
     \\text{}。"""
     s = _sanitize_math_tags(s)
     s = _GREEK_GLUE_RE.sub(r"\\\1 ", s)
+    s = _CDOT_CAP_GLUE_RE.sub(r"\\cdot ", s)
+    s = _AA_MATH_RE.sub(r"\\text{\\AA}", s)
     s = _SUB_ACCENT_RE.sub(r"_{\1{\2}}", s)
     s = _TEXT_MATH_SHELL_RE.sub(
         lambda m: m.group(1) if all(ord(c) < 128 for c in m.group(1))

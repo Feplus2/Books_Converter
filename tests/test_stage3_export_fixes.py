@@ -103,5 +103,45 @@ class TestTexSymbolFallback(unittest.TestCase):
         self.assertIn("普通正文", tex)
 
 
+class TestTexMathE3NarrowFixes(unittest.TestCase):
+    """E3 窄修：\\cdot 粘连大写 + 数学段 \\AA 缺字形（Å）。"""
+
+    def test_cdot_uppercase_glue_adds_space(self):
+        from stage3_export import _tex_math_sanitize
+        out = _tex_math_sanitize(r"\nabla\cdotE=0")
+        self.assertIn(r"\cdot E", out)
+        self.assertNotIn(r"\cdotE", out)
+
+    def test_cdot_normal_and_cdots_untouched(self):
+        from stage3_export import _tex_math_sanitize
+        self.assertEqual(_tex_math_sanitize(r"a \cdot b"), r"a \cdot b")
+        self.assertIn(r"\cdots", _tex_math_sanitize(r"a\cdots b"))
+
+    def test_math_aa_becomes_text_shell(self):
+        """condensed 实态：数学段内 \\AA 走 cmmi12 缺 Å → 换文本壳（Times 有字形）。"""
+        from stage3_export import _tex_math_sanitize
+        out = _tex_math_sanitize(r"|\vec{a}_1| = 6.73\AA")
+        self.assertIn(r"\text{\AA}", out)
+        self.assertNotIn(r"\AA", out.replace(r"\text{\AA}", ""))
+
+    def test_math_aa_already_in_text_untouched(self):
+        from stage3_export import _tex_math_sanitize
+        out = _tex_math_sanitize(r"unit is \text{\AA} here")
+        self.assertEqual(out, r"unit is \text{\AA} here")
+
+    def test_math_angstrom_literal_wrapped_by_nonascii_rule(self):
+        """math 内的字面 Å（非 \\AA）仍走 non-ASCII 文本壳，不进数学字体。"""
+        from stage3_export import _tex_math_sanitize
+        out = _tex_math_sanitize("4.65 Å")
+        self.assertIn("Å", out)
+
+    def test_text_angstrom_outside_math_untouched(self):
+        """math 外的 Å 属正文，不进数学清洗（text 字体有字形）。"""
+        unit = {"kind": "chapter", "title": "测试",
+                "parts": ["<p>晶格常数 4.65 Å。</p>"], "subs": []}
+        tex = render_unit_tex(unit)
+        self.assertIn("Å", tex)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
