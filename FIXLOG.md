@@ -2699,3 +2699,12 @@
 - **修补**（stage3_epub._prefer_popo_page_content）：同页+精确 bbox 匹配时，若 popo 块 title 且 level 1..3，而 Stage1 块为 text/paragraph → 同步类型与 text_level（同一 bbox 多块仍不猜；范围外/非文本不动作）。
 - **回归**：tests/test_stage3_rules_pages.py 新增 3 例（正文块同步为标题、popo 正文不改类型、既有标题仅同步文本）；rules_pages 13 tests 绿。真实书：liuqing EPUB front_03 三个前言小标题已输出 h3 标签；hanyu EPUB 重渲染 validate valid/0 broken；md/tex 未变。
 - **状态**：C5-G2 完成（2026-10-31）。
+
+## 病例 096｜check_format 归一化 — 数学密集书成批误报 + TeX 标题候选漏嵌套花括号（C5-G5，2026-10-31）
+
+- **现象**（B 独立复核）：hanyu check_format missing 虚高（epub 158 / md 75 / tex 276）、liuqing tex 标题 missing 46；独立复核抽查无真实丢失，多为数学/上标/表格表示差异。
+- **根因一**：_coverage_needle 取块前 40 字时把 `$...$` LaTeX 源码计入 needle，md/tex 渲染成不同数学表示 → 数学密集块成批误报。
+- **根因二**：T3 修复在 TeX 标题加入 `\hspace{0.45em}` 后，_TEX_TITLE_RE 的 `[^{}]*` 遇到 hspace 的嵌套花括号直接不匹配 → 该标题在 TeX 侧没有候选（hanyu 186/liuqing 46 条标题误报）；即使匹配，_tex_to_text 也会残留 `hspace 0.45em` 文本。
+- **修补**（bca/format_tools.py）：_coverage_needle 对含公式块只取公式之间最长纯文本段（纯公式块返回空 needle，不参与比对，失败方向=少报）；_tex_to_text 先整段去掉 `\hspace{...}` 参数；_TEX_TITLE_RE 支持一层嵌套花括号。
+- **回归**：tests/test_bca_format_tools.py 新增 TestMathNeedle 3 例 + TestTexHspaceUnwrap 2 例；format tests 34 绿。真实书：hanyu missing epub 158→22、md 75→67、tex 276→188；标题 tex 186→12；liuqing 标题 tex 46→2、blocks tex 34→16；izuno 仍 0/0/0 consistent。剩余计数为数学/表格表示差异（后续 C5 可继续归一化，失败方向=少报）。
+- **状态**：C5-G5 完成（2026-10-31，第一轮；剩余 math/table 表示差异挂账）。

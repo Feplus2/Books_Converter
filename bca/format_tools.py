@@ -88,7 +88,7 @@ _TEX_SENTINEL_BACK = {value: key[1:] for key, value in _TEX_SENTINELS.items()}
 _TEX_FOOTNOTE_RE = re.compile(r"\\(?:footnote|footnotetext)\*?(?:\[[^\]]*\])?\{", re.S)
 _TEX_TITLE_RE = re.compile(
     r"\\(?:part|chapter|section|subsection|subsubsection|paragraph|subparagraph)"
-    r"\*?(?:\[[^\]]*\])?\s*\{([^{}]*)\}")
+    r"\*?(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}")
 
 
 # ---------------------------------------------------------------------------
@@ -145,8 +145,18 @@ def _display_text(fragment):
     return _WS_RE.sub(" ", _strip_tags(fragment)).strip()
 
 
+#: 块内公式段（行间 $$..$$ / 行内 $..$）——needle 只取公式之间的纯文本段
+_MATH_SEG_RE = re.compile(r"\$\$.*?\$\$|\$[^$\n]*\$", re.S)
+
+
 def _coverage_needle(content, for_footnote=False):
-    """popo 块 -> 文本覆盖 needle：去标签/LaTeX 上标/脚注引用后归一取前 40 字。"""
+    """popo 块 -> 文本覆盖 needle：去标签/LaTeX 上标/脚注引用后归一取前 40 字。
+
+    C5-G5：块内含公式时，needle 不能直接把 LaTeX 源码计入（md/tex 会渲染成
+    不同数学表示，数学密集书因此系统性误报；hanyu 509 条 missing 实证）。
+    失败方向=少报：needle 只取公式之间的最长纯文本段（该段三格式都会保留）；
+    纯公式块返回空 needle（不参与比对），绝不猜。
+    """
     text = _strip_tags(content)
     text = _LATEX_SUP_RE.sub("", text)
     if for_footnote:
@@ -154,6 +164,11 @@ def _coverage_needle(content, for_footnote=False):
             r"^\s*(?:[①-⑳]|\[\^?[0-9]{1,3}\]|[0-9]{1,3}[.、．:：)\]])?\s*", "", text)
     text = _MD_FN_REF_RE.sub("", text)
     text = _MD_NUM_REF_RE.sub("", text)
+    if not for_footnote and "$" in text:
+        segments = [seg for seg in _MATH_SEG_RE.split(text) if normalize(seg)]
+        if not segments:
+            return ""
+        text = max(segments, key=lambda seg: len(normalize(seg)))
     return normalize(text)[:NEEDLE_LEN]
 
 
@@ -239,6 +254,9 @@ def _tex_to_text(body):
     body = re.sub(r"\$([^$]*)\$",
                   lambda match: _tex_math_text(match.group(1)), body)
     body = re.sub(r"\\\\", " ", body)
+    # C5-G5：标题编号间距 \hspace{0.45em}（T3 修复引入）带参数，generic 命令剥离
+    # 会留下 "0.45em" 打断标题匹配 → 先整体去掉（hanyu/liuqing 大量标题误报根因）。
+    body = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", body)
     body = re.sub(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?", " ", body)
     body = body.replace("{", " ").replace("}", " ").replace("~", " ")
     for sentinel, original in _TEX_SENTINEL_BACK.items():

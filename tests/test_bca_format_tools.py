@@ -718,5 +718,46 @@ class TestRealIzunoNormalization(unittest.TestCase):
         self.assertEqual(result["cover"]["present_count"], 3)
 
 
+
+class TestMathNeedle(unittest.TestCase):
+    """C5-G5：数学密集块的 needle 只取公式之间的纯文本段（hanyu 509 条误报根因）。"""
+
+    def test_needle_uses_plain_segment_between_math(self):
+        mod = bca.format_tools
+        content = "公式 $x+y$ 之间的纯文本是核心内容，三格式都应保留。"
+        needle = mod._coverage_needle(content)
+        self.assertTrue(needle)
+        self.assertNotIn("$", needle)
+        self.assertIn(needle, mod.normalize("公式 之间的纯文本是核心内容，三格式都应保留。"))
+
+    def test_pure_math_block_has_empty_needle(self):
+        mod = bca.format_tools
+        self.assertEqual(mod._coverage_needle("$a^2+b^2=c^2$"), "")
+        self.assertEqual(mod._coverage_needle("$$\\sum_i p_i$$"), "")
+
+    def test_plain_block_needle_unchanged(self):
+        mod = bca.format_tools
+        self.assertEqual(mod._coverage_needle("这是普通正文一段。"),
+                         mod.normalize("这是普通正文一段。")[:mod.NEEDLE_LEN])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestTexHspaceUnwrap(unittest.TestCase):
+    """C5-G5：T3 标题间距 \\hspace{…} 在 TeX 文本抽取里必须整段去掉，
+    否则标题候选多出 "0.45em" 导致成批 missing_titles。"""
+
+    def test_hspace_argument_removed(self):
+        mod = bca.format_tools
+        text = mod._tex_to_text("第一章\\\\hspace{0.45em}语义研究")
+        self.assertEqual(mod.normalize(text), mod.normalize("第一章语义研究"))
+
+    def test_title_regex_allows_hspace_group(self):
+        from bca.format_tools import _TEX_TITLE_RE, _tex_to_text
+        raw = "本章" + chr(92) + "chapter*{第一章" + chr(92) + "hspace{0.45em}现代思想的成年}"
+        match = _TEX_TITLE_RE.search(raw)
+        self.assertIsNotNone(match)
+        self.assertEqual(normalize(_tex_to_text(match.group(1))),
+                         normalize("第一章现代思想的成年"))
