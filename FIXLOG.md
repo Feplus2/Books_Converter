@@ -2766,3 +2766,19 @@
   - baci/defend/born nav 深度分布不变（仅 +1 封面条目，旧产物未重渲染），validate 全 valid。
 - **测试**：新增 tests/test_stage3_nav_depth.py（7 例）；test_bca_audit_tools 39 例（新增合法同名豁免 + 超参照仍报 2 例）；stage3 相关套件全绿。
 - **状态**：完成（2026-10-31），G7 用户口径落地。
+
+## 病例 102｜check_format 数学密集书批量误报：'<' '>' 被当 HTML 标签吞掉（2026-10-31）
+
+- **现象（math-stress 压测发现）**：gaoshu（高等数学）check_format missing 953/3051/2262（epub/md/tex）；
+  逐段核对发现 md 清洗后正文 614K→361K 字符，单处吞 551 字符（含目标句），是系统性误报而非内容丢失。
+- **根因**：`bca/format_tools._strip_tags` 的 `_TAG_RE = r"<[^>]+>"` 把数学不等式（`a < b 且 c > d`）
+  连同中间文本当 HTML 标签整体剥掉；md/tex 清洗顺序又是"先剥标签再剥数学段"。
+- **修法**（bca/format_tools.py）：
+  1. `_TAG_RE` 收紧为只认"像标签"的片段（'<' 后必须紧跟字母/斜杠字母、内部不含 '<'）；
+  2. `_clean_md` 先剔 `$...$`/`$$...$$` 数学段再剥标签；
+  3. `_tex_math_text` 把数学段里的 '<' '>' 先换成全角（normalize 的 _narrow 会折回半角，匹配口径不变）。
+- **效果**：gaoshu 修复后 missing blocks **epub 947 / md 946 / tex 960**（原 953/3051/2262）；
+  剩余为数学脚注/数学标题的表示差异（titles 6/47/48），非内容丢失。
+- **测试**：tests/test_bca_format_tools.py 新增 TestAngleBracketMathCaliber 4 例（不等式保留、md 数学剔除、
+  tex 上下文保留、真标签仍剥）；format 套件 34 例全绿。
+- **状态**：已修复（2026-10-31）；math-stress 用修复后工具重跑三本压测取干净数字。

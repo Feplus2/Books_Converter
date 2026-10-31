@@ -802,6 +802,40 @@ class CrossFormatNormalizationRound2Test(unittest.TestCase):
         data = {"body": mod.normalize("无关正文"), "footnote_text": ""}
         self.assertEqual(mod._check_text_coverage(blocks, data), [])
 
+class TestAngleBracketMathCaliber(unittest.TestCase):
+    """2026-10-31：数学不等式里的 '<' '>' 不得被 _strip_tags 当 HTML 标签吞掉。
+
+    math-stress 实测：gaoshu md 614K→361K 字符，一处吞 551 字符（含目标句），
+    导致数学密集书 check_format 系统性误报。修法：_TAG_RE 只认"像标签"的片段
+    + md 先剔数学段 + TeX 数学段角度符全角化（normalize 再折回半角）。
+    """
+
+    def setUp(self):
+        import bca.format_tools as fmt
+        self.fmt = fmt
+
+    def test_strip_tags_keeps_plain_inequality(self):
+        text = "当 a < b 且 c > d 时有结论"
+        self.assertEqual(self.fmt._strip_tags(text), text)
+
+    def test_clean_md_removes_math_keeps_text(self):
+        out = self.fmt._clean_md("前文 $a<b>c$ 后文结论")
+        self.assertIn("前文", out)
+        self.assertIn("后文结论", out)
+        self.assertNotIn("$", out)
+
+    def test_clean_tex_keeps_text_around_inequality(self):
+        body, _fn = self.fmt._clean_tex("前文 $a<b>c$ 后文结论。")
+        self.assertIn("前文", body)
+        self.assertIn("后文结论", body)
+
+    def test_html_tags_still_stripped(self):
+        out = self.fmt._strip_tags("<p>正文<sub>注</sub></p>")
+        self.assertNotIn("<p>", out)
+        self.assertNotIn("<sub>", out)
+        self.assertIn("正文", out)
+
+
 class CrossFormatMathAndCircledTest(unittest.TestCase):
     """C5-G5 第三轮：md/EPUB 数学段剔除、hspace 先剥离、圈码统一剔除。"""
 

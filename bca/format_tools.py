@@ -49,7 +49,10 @@ SAMPLE_SNIPPET_CHARS = 80
 ERROR_MAX_CHARS = 300
 
 _WS_RE = re.compile(r"\s+")
-_TAG_RE = re.compile(r"<[^>]+>")
+# 只剥"像标签"的片段：'<' 后必须紧跟字母（或 /字母）且不含 '<'。
+# 旧口径 r"<[^>]+>" 会把数学不等式（'a < b 且 c > d'）当标签整段吞掉
+# （math-stress 实测 gaoshu md 614K→361K，一处吞 551 字符含目标句）。
+_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s[^<>]*?)?/?>")
 _SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1\s*>", re.S | re.I)
 _LATEX_SUP_RE = re.compile(r"\$\^\{[^}]*\}\$|\^\{[^}]*\}")
 _MD_FN_REF_RE = re.compile(r"\[\^[^\]]*\]")
@@ -215,6 +218,9 @@ def _strip_md_table_syntax(text):
 
 def _clean_md(raw_text):
     text = _SCRIPT_RE.sub(" ", raw_text)
+    # 数学段先整体剔除再剥标签：md 保留的 $a<b$ 里的 '<' 会被旧 _TAG_RE 当标签
+    # 吞掉（math 密集书 check_format 系统性误报，2026-10-31 修复）。
+    text = _MATH_SEG_RE.sub(" ", text)
     text = _strip_tags(text)
     text = _MD_IMG_RE.sub(" ", text)
     text = _MD_LINK_RE.sub(lambda match: match.group(1), text)
@@ -262,6 +268,9 @@ def _tex_math_text(segment):
         segment = segment.replace(command, symbol)
     segment = re.sub(r"\\[a-zA-Z@]+\*?", " ", segment)
     segment = segment.replace("{", " ").replace("}", " ")
+    # 数学里的 '<' '>' 先换成全角再交给 _strip_tags：否则 a<b>c 会被当 HTML
+    # 标签吃掉（normalize 的 _narrow 会把全角折回半角，匹配口径不变）。
+    segment = segment.replace("<", "＜").replace(">", "＞")
     return " " + segment + " "
 
 
