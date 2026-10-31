@@ -713,11 +713,45 @@ def _add_page_mismatch(bag, title_norm, display, source_a, page_a,
     )
 
 
+def _infer_page_offset(entries_a, entries_b, buckets_a, buckets_b):
+    """推断两来源的整书页码偏移（印刷页 vs 扫描页；如 defend +23）。
+
+    只在两方都有唯一精确匹配标题、页码为整数时统计差值；样本 >=3 且众数占比
+    >=80% 才算一致偏移。返回 (offset, consistent, samples)：
+    - 一致偏移：比对时用 page_b - offset；
+    - 样本充足但偏移不一致：consistent=False（调用方跳过页码比对，失败方向=少报）；
+    - 样本不足：offset=0/consistent=True（保持既有逐条比对，避免小书漏报）。
+    """
+    from collections import Counter
+    deltas = []
+    for norm in buckets_a.keys() & buckets_b.keys():
+        matched_a = buckets_a[norm]
+        matched_b = buckets_b[norm]
+        if len(matched_a) != 1 or len(matched_b) != 1:
+            continue
+        page_a = matched_a[0].get("page")
+        page_b = matched_b[0].get("page")
+        if not (isinstance(page_a, int) and not isinstance(page_a, bool)):
+            continue
+        if not (isinstance(page_b, int) and not isinstance(page_b, bool)):
+            continue
+        deltas.append(page_b - page_a)
+    if len(deltas) < 3:
+        return 0, True, len(deltas)
+    mode, count = Counter(deltas).most_common(1)[0]
+    if count / len(deltas) >= 0.8:
+        return mode, True, len(deltas)
+    return 0, False, len(deltas)
+
+
 def _check_page_mismatch(bag, tree_headings, popo_titles, toc_entries, sources):
     """tree/popo/toc 页码矛盾。只在各方该标题**唯一**且 page 都有值时比对（少报）。
 
     另做拼接块补充比对：一方单块、另一方同页拆分块拼接后命中且页码矛盾时，
     报一条并在 evidence 标 joined（拆字/竖排拆分块的页码矛盾不丢证据）。
+
+    页码偏移（印刷目录页 vs 扫描页）先按唯一精确匹配推断整书偏移；偏移一致时
+    按偏移折算后比对，偏移不一致时跳过该对页码比对（失败方向=少报）。
     """
     source_entries = {"tree": tree_headings, "popo": popo_titles,
                       "toc": toc_entries}
@@ -735,6 +769,10 @@ def _check_page_mismatch(bag, tree_headings, popo_titles, toc_entries, sources):
         entries_b = source_entries[source_b]
         buckets_a = buckets[source_a]
         buckets_b = buckets[source_b]
+        offset, consistent, samples = _infer_page_offset(
+            entries_a, entries_b, buckets_a, buckets_b)
+        if not consistent:
+            continue  # 偏移不一致：页码比对不可判 -> 少报
         for norm in sorted(buckets_a.keys() & buckets_b.keys()):
             matched_a = buckets_a[norm]
             matched_b = buckets_b[norm]
@@ -742,9 +780,12 @@ def _check_page_mismatch(bag, tree_headings, popo_titles, toc_entries, sources):
                 continue
             page_a = matched_a[0]["page"]
             page_b = matched_b[0]["page"]
-            if page_a is None or page_b is None or page_a == page_b:
+            if page_a is None or page_b is None or page_a == page_b - offset:
                 continue
             extra = {}
+            if offset:
+                extra["page_offset"] = offset
+                extra["page_%s_raw" % source_b] = page_b
             if source_a == "tree" and "popo" in sources:
                 popo_exact = buckets["popo"].get(norm, [])
                 if len(popo_exact) == 1 and popo_exact[0]["page"] is not None:
@@ -763,7 +804,8 @@ def _check_page_mismatch(bag, tree_headings, popo_titles, toc_entries, sources):
                             if part["page"] is not None]
             if entry["page"] is None or not joined_pages:
                 continue
-            if entry["page"] in joined_pages:
+            joined_adjusted = [page - offset for page in joined_pages]
+            if entry["page"] in joined_adjusted:
                 continue
             evidence = {
                 "title": entry["title"],
@@ -772,6 +814,9 @@ def _check_page_mismatch(bag, tree_headings, popo_titles, toc_entries, sources):
                           source_b: joined_pages},
                 "page": entry["page"],
             }
+            if offset:
+                evidence["page_offset"] = offset
+                evidence["pages_adjusted"] = {source_b: joined_adjusted}
             evidence.update(_join_evidence(match))
             bag.add(
                 "title_page_mismatch", "medium",

@@ -758,3 +758,38 @@ class TestRealIzuno(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestPageOffsetInference(AuditTestBase):
+    """C5-G9：印刷目录页 vs 扫描页整书偏移推断（audit title_page_mismatch 降噪）。"""
+
+    _TITLES = [("第一章 起点", 1), ("第二章 终点", 10),
+               ("第三章 转折", 20), ("第四章 收束", 30), ("第五章 尾声", 40)]
+
+    def _book(self, toc_pages):
+        titles = self._TITLES
+        tree = make_tree([tree_node(t, page) for t, page in titles])
+        popo = make_popo([(i + 1, page, t, 1)
+                          for i, (t, page) in enumerate(titles)])
+        toc = make_toc([(t, 1, page) for t, page in zip(
+            [x[0] for x in titles], toc_pages)])
+        nav = [(t, "c{}.xhtml".format(i)) for i, (t, _) in enumerate(titles)]
+        return self.make_book(tree=tree, popo=popo, toc=toc, nav=nav)
+
+    def test_consistent_offset_no_false_mismatch(self):
+        book = self._book([24, 33, 43, 53, 63])  # 全为 +23 偏移
+        result = self.call_book(book, {"sources": ["tree", "popo", "toc"]})
+        self.assertNotIn("title_page_mismatch", kinds_of(result))
+
+    def test_inconsistent_offset_skips_page_mismatch(self):
+        book = self._book([24, 33, 47, 61, 70])  # 偏移不一致 -> 少报
+        result = self.call_book(book, {"sources": ["tree", "popo", "toc"]})
+        self.assertNotIn("title_page_mismatch", kinds_of(result))
+
+    def test_offset_adjusted_real_mismatch_still_reported(self):
+        book = self._book([24, 33, 43, 53, 68])  # 最后一条比 +23 多 5 页
+        result = self.call_book(book, {"sources": ["tree", "popo", "toc"]})
+        mismatches = findings_by_kind(result, "title_page_mismatch")
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0]["evidence"]["page_offset"], 23)
+        self.assertEqual(mismatches[0]["evidence"]["page_toc_raw"], 68)

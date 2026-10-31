@@ -2467,7 +2467,20 @@ def _locate_soft(locator, ctx):
 
 
 def _cover_source_paths(ctx):
-    return [ctx.workdir / "cover.jpg", Path(ctx.run_dir) / "assets" / "cover.jpg"]
+    """封面源图候选（重渲染可从这些位置复用封面）。
+
+    除 workdir/cover.jpg 与 run_dir/assets/cover.jpg 外，三格式产物目录里的
+    images/cover.jpg 也是复用源（ensure_cover_asset 会从 md/images 取；B1 实测
+    hanyu 的 cover_missing_source 是"只查 workdir/run_dir"造成的误报）。
+    """
+    candidates = [ctx.workdir / "cover.jpg",
+                  Path(ctx.run_dir) / "assets" / "cover.jpg"]
+    for sub in ("md", "tex", "epub"):
+        candidates.append(ctx.workdir / sub / "images" / "cover.jpg")
+    # 分章 md 包：md/<书名>_md/images/cover.jpg
+    for bundle in sorted((ctx.workdir / "md").glob("*_md")):
+        candidates.append(bundle / "images" / "cover.jpg")
+    return candidates
 
 
 def _md_cover_info(ctx, path):
@@ -2637,8 +2650,8 @@ def _cover_guard_impl(ctx, params):
         candidates.append({
             "kind": "cover_missing_source", "severity": "medium",
             "format": "", "page": None, "file": "", "snippet": "",
-            "detail": "三格式有封面，但源图 workdir/cover.jpg 与 "
-                      "run_dir/assets/cover.jpg 都不存在（下次重渲染可能丢封面）",
+            "detail": "三格式有封面，但 workdir/run_dir/md|tex|epub images "
+                      "的 cover.jpg 候选都不存在（下次重渲染可能丢封面）",
         })
     counts = {}
     for candidate in candidates:

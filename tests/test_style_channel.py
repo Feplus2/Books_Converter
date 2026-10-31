@@ -627,6 +627,10 @@ class RealCopiesNoStyleTest(unittest.TestCase):
                 # 逐字节守卫改为"去标题记号+空白后内容完全一致"，仍能抓住
                 # style 通道对无 style 书的内容级影响。
                 def _content(text):
+                    # C5-G8 后 URL/邮箱不再被中文标点转换（旧产物里是全角），
+                    # 比对时把 URL 整体归一，避免把有意修复当成内容回归。
+                    text = re.sub(r"https?[：:]//\S+", "[URL]", text)
+                    text = re.sub(r"www[.。]\S+", "[URL]", text)
                     return re.sub(r"\s+", "",
                                   re.sub(r"(?m)^#{1,6}[ \t]*", "", text))
                 self.assertEqual(
@@ -935,3 +939,22 @@ class CodeBlockRealHanyuTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PunctProtectTest(unittest.TestCase):
+    """C5-G8：中文标点转换保护 URL/邮箱（liuqing 版权页实测）。"""
+
+    def test_url_and_email_untouched(self):
+        from stage3_epub import _convert_punctuation
+        text = "地址 www.newstarpress.com, 邮箱 a.b@example.com, 网址 https://x.test/a?b=1&c=2。"
+        out = _convert_punctuation(text)
+        self.assertIn("www.newstarpress.com", out)
+        self.assertIn("a.b@example.com", out)
+        self.assertIn("https://x.test/a?b=1&c=2", out)
+        self.assertNotIn("www。", out)
+        self.assertNotIn("example。com", out)
+
+    def test_plain_punctuation_still_converted(self):
+        from stage3_epub import _convert_punctuation
+        out = _convert_punctuation("中文, 标点; 测试!")
+        self.assertEqual(out, "中文， 标点； 测试！")

@@ -757,11 +757,12 @@ class CoverGuardTest(unittest.TestCase):
         add_md_cover(cls.nav)
         add_tex_cover(cls.nav)
         (cls.nav / "cover.jpg").write_bytes(COVER_BYTES)
-        # 三格式都有封面但源图缺失（下次重渲染可能丢封面）
+        # 有封面（EPUB 内嵌）但所有可复用源图缺失（下次重渲染可能丢封面）；
+        # C5-G12 扩查后 workdir/run_dir/md|tex|epub images 都算源，故这里
+        # EPUB 内嵌 cover 之外不落任何 images/cover.jpg。
         cls.source_missing = root / "cover-source-missing"
+        # 只有 EPUB（内嵌 cover）：三格式不存在“缺封面”，但所有可复用源图缺失
         add_epub_cover(cls.source_missing)
-        add_md_cover(cls.source_missing)
-        add_tex_cover(cls.source_missing)
 
     @classmethod
     def tearDownClass(cls):
@@ -783,8 +784,8 @@ class CoverGuardTest(unittest.TestCase):
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(result["candidates"], [])
         self.assertEqual(result["total"], 0)
-        self.assertEqual(result["scope"]["source_image"],
-                         [str(self.clean / "cover.jpg")])
+        self.assertIn(str(self.clean / "cover.jpg"),
+                      result["scope"]["source_image"])
 
     def test_mixed_formats_inconsistent(self):
         result = call_scan(BcaContext(self.mixed), "cover_guard")
@@ -1143,3 +1144,44 @@ class TableStructureTest(unittest.TestCase):
         hits = [c for c in result["candidates"] if c.get("page") == 70]
         self.assertTrue(hits, "p70 亲属词表应被 table_structure 报出")
         self.assertEqual(hits[0]["severity"], "high")
+
+
+class CoverSourceFallbackTest(unittest.TestCase):
+    """C5-G12：cover_guard 源图候选扩查 md/tex/epub images（不再只查 workdir/run_dir）。"""
+
+    def _book(self, root, with_source):
+        work = root / "book"
+        work.mkdir(parents=True)
+        structure = {
+            "engine": "hybrid", "popo_blocks_file": "popo_blocks.json",
+            "metadata": {"title": "封面源测试", "language": "zh"},
+            "front_matter": [], "back_matter": [], "noise_ranges": [],
+            "toc_entries": [], "toc_source": None, "tree": {"children": []},
+        }
+        write_json(work / "structure.json", structure)
+        write_json(work / "popo_blocks.json", [])
+        # 三格式都引用封面；只有 md/images/cover.jpg 存在
+        (work / "md" / "images").mkdir(parents=True)
+        make_epub(work / "epub" / "book.epub",
+                  body_xhtml=u"<html><body><p>x</p></body></html>",
+                  entries={"EPUB/content.opf": (
+                      '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf">'
+                      '<metadata><meta name="cover" content="cover"/></metadata>'
+                      '<manifest><item id="cover" href="images/cover.jpg" '
+                      'media-type="image/jpeg"/></manifest></package>'),
+                      "EPUB/images/cover.jpg": u"x"})
+        (work / "md" / "book.md").write_text("![封面](images/cover.jpg)\n正文\n", encoding="utf-8")
+        (work / "md" / "images" / "cover.jpg").write_bytes(b"x")
+        (work / "tex" / "book.tex").write_text(
+            "\\includegraphics{images/cover.jpg}\n", encoding="utf-8")
+        (work / "tex" / "images").mkdir(parents=True)
+        (work / "tex" / "images" / "cover.jpg").write_bytes(b"x")
+        return work
+
+    def test_md_images_cover_counts_as_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = self._book(Path(td), True)
+            result = call_scan(BcaContext(work), "cover_guard")
+            self.assertTrue(result["ok"], result)
+            self.assertNotIn("cover_missing_source", result["counts"])
+            self.assertTrue(result["scope"]["source_image"])

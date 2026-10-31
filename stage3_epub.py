@@ -181,17 +181,38 @@ _MATH_SPAN = re.compile(r'(\$\$.*?\$\$|\$[^$\n]+\$)', re.DOTALL)
 _MATH_FULL = re.compile(r'\$\$(.+?)\$\$|\$([^$\n]+?)\$', re.DOTALL)
 
 
+# C5-G8：URL/邮箱整体保护（中文标点转换会把 www.xxx.com 的点/括号/问号转全角，
+# liuqing 版权页实测 www。newstarpress。com）。失败方向=保护失败也绝不改内容。
+_PUNCT_PROTECT_RE = re.compile(
+    r"(?:https?://|ftp://|www\.)[^\s，。；！？、（）()\[\]<>\x22']+"
+    r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
 def _convert_punctuation(text: str) -> str:
-    """将英文标点转为中文标点（仅用于含中文的文本，公式段跳过）"""
+    """将英文标点转为中文标点（仅用于含中文的文本，公式段与 URL/邮箱跳过）
+
+    公式段按 _MATH_SPAN 切分保护；URL/邮箱先整体打占位符（U<n>），
+    转换后原样还原——否则网址里的 . : ? & 会被转成全角（liuqing 实测）。
+    """
     if not re.search(r'[\u4e00-\u9fff]', text):
         return text
+    protected = []
+
+    def _mask(match):
+        protected.append(match.group(0))
+        return "\x00U{}\x00".format(len(protected) - 1)
+
+    text = _PUNCT_PROTECT_RE.sub(_mask, text)
     # 按公式段切分：偶数段为普通文本（做转换），奇数段为数学（原样保留）
     parts = _MATH_SPAN.split(text)
     for i in range(0, len(parts), 2):
         parts[i] = parts[i].translate(_PUNCT_MAP)
         # 句号：避免误转数字中的点（如 3.14）
         parts[i] = re.sub(r'(?<!\d)\.(?!\d)', '。', parts[i])
-    return ''.join(parts)
+    result = ''.join(parts)
+    for index, piece in enumerate(protected):
+        result = result.replace("\x00U{}\x00".format(index), piece)
+    return result
 
 
 def _escape_attr(s: str) -> str:

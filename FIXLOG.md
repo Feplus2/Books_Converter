@@ -2667,3 +2667,27 @@
 - **回归**：tests/test_bca_scan_extra.py 新增 6 例（hanyu 式 colspan 正例 high / 正常表不报 / 行列不齐 medium / 空列 medium / 合并表头不报 / 真实 hanyu p70 必报）；scan_extra 57 tests 绿；test_bca_scan_tools 注册表 12→13 同步。
   真实数据：hanyu 27 表 → 2 候选（p70 high colspan、p76 medium 空列）；liuqing/izuno 0；baci 8 表 0、defend/born 0（rowspan 展开后合并单元格不误报）。
 - **状态**：C1.1 完成（2026-10-31）；T2 数据修复/原表图兜底、T4 检查项在 C1.2/C1.3 继续（需开发者批准写操作/兜底策略）。
+
+## 病例 092｜BCA audit — title_page_mismatch 未做印刷页→扫描页偏移推断（C5-G9，2026-10-31）
+
+- **现象**（B 独立复核）：hanyu/liuqing 的 audit title_page_mismatch 分别 67/54 条 medium 几乎全为假阳性——目录页用印刷页码、popo/tree 用扫描页，整书固定偏移（如 +23）被当成矛盾。
+- **根因**：_check_page_mismatch 逐条直接比 page_a vs page_b，没有整书偏移推断；heading_coverage 已有同类偏移推断但 audit 未复用。
+- **修补**（bca/audit_tools.py）：新增 _infer_page_offset——按两方唯一精确匹配标题的页码差值统计，样本>=3 且众数占比>=80% 视为一致偏移；一致时按 page_b-offset 折算比对并在 evidence 记 page_offset/page_<src>_raw；偏移不一致时跳过该对页码比对（失败方向=少报）；样本<3 保持原逐条比对（小书不误伤）。
+- **回归**：tests/test_bca_audit_tools.py 新增 3 例（一致偏移不报、不一致偏移不报、偏移折算后真矛盾仍报且带 page_offset/page_toc_raw）；audit 40 tests 绿。真实书：hanyu title_page_mismatch 67→1、liuqing 54→7（其余为真实偏移不一致/拼接案例），两本 high 仍 0；izuno 不变（0）。
+- **状态**：C5-G9 完成（2026-10-31）。
+
+## 病例 093｜BCA cover_guard — 源图候选只查 workdir/run_dir（B1 误报，C5-G12，2026-10-31）
+
+- **现象**：三格式都有封面且 md/images/cover.jpg 存在时，cover_guard 仍报 cover_missing_source（medium，"下次重渲染可能丢封面"）；B1 hanyu 基线复现。
+- **根因**：_cover_source_paths 只返回 workdir/cover.jpg 与 run_dir/assets/cover.jpg；而 ensure_cover_asset 重渲染时也会从 md/images（及 tex/epub images）复用封面。
+- **修补**（bca/scan_tools.py）：源图候选扩为 workdir/cover.jpg、run_dir/assets/cover.jpg、md|tex|epub/images/cover.jpg、md/<书名>_md/images/cover.jpg；候选说明文字同步。
+- **回归**：tests/test_bca_scan_extra.py 新增 CoverSourceFallbackTest（仅 md/images 存在即视为源可用、不再报 missing_source）；更新既有 cover fixtures 语义（source_missing 场景改为"只有 EPUB 内嵌 cover、无任何可复用源图"）；scan_extra 57 tests 绿。真实书 cover_guard 仍 0（hanyu/liuqing/izuno 无回归）。
+- **状态**：C5-G12 完成（2026-10-31）。
+
+## 病例 094｜渲染层 — 中文标点转换误伤 URL/邮箱（C5-G8，2026-10-31）
+
+- **现象**（B 独立复核/用户可见）：liuqing 版权页 www.newstarpress.com 被转成 www。newstarpress。com（句点/冒号/问号等全角化），EPUB/md 中 URL 不可用。
+- **根因**：_convert_punctuation 对含中文的文本整体 translate ASCII 标点，未保护 URL/邮箱；只对数学公式段做了切分保护。
+- **修补**（stage3_epub.py）：新增 _PUNCT_PROTECT_RE（http/https/ftp/www 前缀串 + email），先整体打 NUL 占位符，标点转换后原样还原；失败方向=保护失败也不改内容（正则只匹配可确定形态）。
+- **回归**：tests/test_style_channel.py 新增 PunctProtectTest 2 例（URL/邮箱原样、普通标点仍转换）；_content 比对时 URL 归一（旧产物全角属有意修复，不算内容回归）；style_channel 54 tests 绿。
+- **状态**：C5-G8 完成（2026-10-31）。
