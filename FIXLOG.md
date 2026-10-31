@@ -2920,3 +2920,21 @@
 - 仍挂账 14 段：块顺序错置（6 段）、跨插图续段（6 段）、ENT16 源书形态、ENT80 证据不足、块 442 新发现、ENT60 口径差异。
   继续需“结构性修复”授权（块重排 + 跨 image 合并）；ENT16 仅标注。
 - 产物：izuno 已重渲染（含 C2 p2 肖像）；证据 run/evidence_task3b/（232 文件）；报告 C3-断引修复报告.md §8。
+
+## 病例 111｜脚注映射工具面 + binding 渲染消费 + exam 链接审计（2026-10-31）
+
+- **背景**：docs/BCA-脚注映射-挂账.md（用户 2026-10-30 提出）挂账的 marker↔注文映射本轮实现。目标：EPUB 脚注可点击、可回跳、可验收；失败方向=不动作（无 binding 文件=旧行为）。
+- **新增工具面**（bca/footnote_tools.py，30→35 工具）：footnote_inventory（marker/注文清单+注释节 scope）、
+  footnote_candidates（同页/章末书末注候选+confidence+证据）、footnote_bind（全量校验→dry_run→写
+  workdir/footnote_bindings.json，旧文件快照+审计；任一条非法整批不写）、footnote_audit（悬空/歧义/未引用/
+  可选 products 链接统计）、endnote_pair（章末/书末注释节按编号配对建议）。
+- **渲染消费**（stage3_epub +721 行 / stage3_export +102 行）：load_footnote_bindings；marker→noteref 优先、
+  未绑定回退旧规则；标题内 marker；多 marker→同一注文多回链；跨页/章末/书末注预校验+原位置抑制+兜底渲染；
+  前后页 binding 路径；md [^id] 按 binding；TeX 自动编号不变。**无 binding 时 md/tex 逐字节不变**（5 本真书对照）。
+- **exam**：exam/footnote_link_audit.py（覆盖率/悬空/重复 id/未引用/内容丢失；失败方向=少报）。
+- **验证**：新测试 28（工具）+33（渲染）全绿；AGENTS 全链 0 失败；真实 binding 集成 smoke：baci 146 条 →
+  EPUB noteref/回链 146/146、悬空 0、md 146/146、exam pass；defend 94 条 → 91 消费（3 条 text 型注文按口径忽略）、
+  noteref 99、悬空 0、exam pass。
+- **边界**：渲染层只消费 type=page_footnote 注文（text 型目标忽略、内容不丢；扩 text 消费挂账）；跨单元同注
+  只首单元回链（防跨文件悬空）；认领失败注文兜底到最后一个内容页。
+- **状态**：工具面+渲染层完成（2026-10-31）；真书试点（baci/defend）进行中，结果见追记。

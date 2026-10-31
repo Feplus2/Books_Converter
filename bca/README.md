@@ -1,4 +1,4 @@
-# bca/ — BCA 工具台 v0.3（第 5 场工具治理 + 阶段 A1 感官工具后）
+# bca/ — BCA 工具台 v0.4（第 6 场脚注映射工具面后）
 
 把"修一本书最后一公里"的动作封装成稳定 JSON 工具。本包不绑定任何 Agent 框架：
 内置 BCA 可直接调 Python 函数，外部 Agent 可经 CLI（将来 MCP）调用同一套工具。
@@ -13,7 +13,7 @@
 4. **每个工具必须有**：一句话语义、参数/返回契约、失败方向（不动作）、dry_run/备份/
    审计（写工具）、测试、README 条目；
 5. **模型面工具预算 ≈20 是参考线（防无限扩张），不是硬性 DoD**：质量（语义清晰、参数契约
-   自然、安全护栏、可测试、可发现）优先于数字。当前 **30 个**（阶段 A1 新增 4 个：
+   自然、安全护栏、可测试、可发现）优先于数字。当前 **35 个**（第 6 场新增 5 个脚注映射工具：`footnote_inventory` / `footnote_candidates` / `footnote_bind` / `footnote_audit` / `endnote_pair`；阶段 A1 新增 4 个：
    `pdf_read` / `structure_rebuild` / `popo_insert_text` / `structure_popo_nav_audit`；阶段1 新增 4 个图片资产/
    表格兜底：`pdf_crop_image` / `popo_insert_image` / `table_fallback_mark` / `table_complexity_scan`）——其中 `diagnose`/`verify`、
    `check_format_consistency`/`compare_epub_text` 因语义/输入/返回不同而**保持独立**：
@@ -43,6 +43,7 @@
 | `diagnose_tools.py` | `diagnose`（判卷器体检）/ `verify`（改前改后验收） |
 | `scan_tools.py` | `readability_scan(checks=[...])`（13 项巡检：运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读/标题覆盖/TeX 缺字/封面守卫/日文校对/表格结构） |
 | `audit_tools.py` | `structure_popo_nav_audit`（tree↔popo↔toc↔nav 四方一致性只读审计） |
+| `footnote_tools.py` | 脚注映射数据层：`footnote_inventory` / `footnote_candidates` / `footnote_bind` / `footnote_audit` / `endnote_pair`（marker↔注文 binding，写 `footnote_bindings.json`） |
 
 ## 统一契约
 
@@ -66,7 +67,7 @@ def pdf_text(ctx, params):
 - 所有输出必须 JSON-able、小、带证据定位（page / block_id / file / snippet）。
 - **失败方向 = 不动作**：拿不准就 ok=false / needs_human=true，绝不乱写、绝不丢内容。
 
-## 工具清单（30 个；预算 ≈20 参考线，质量优先）
+## 工具清单（35 个；预算 ≈20 参考线，质量优先）
 
 | # | 工具 | 作用 | 关键参数 → 返回 |
 |---|---|---|---|
@@ -100,6 +101,11 @@ def pdf_text(ctx, params):
 | 28 | `popo_insert_image` | 插入 image 块（可选 caption 生成 image_caption 块） | items[{page,asset,bbox,caption,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
 | 29 | `table_fallback_mark` | table 块裁图 + 写 render_as_image 标记（可跨页 stitch） | ids、evidence、reason、out_name、dpi、gap、padding、dry_run → asset/render_as_image/marked/backup |
 | 30 | `table_complexity_scan` | 只读表格复杂度评估（兜底候选） | ids、max_candidates → fallback_candidates/counts/verdict_counts/scope/note |
+| 31 | `footnote_inventory` | 只读清点全书 marker（形态/块/页/上下文）与 page_footnote/注释节，报告旧规则同页链接估算 | max_markers、max_notes、max_sections、include_text_notes → markers/notes/note_sections/counts/bindings_file |
+| 32 | `footnote_candidates` | 只读为 marker 生成候选注文（同页/编号连续/章末书末注节），给 high·medium·low + 证据 | marker_block_ids、max_candidates、max_markers、only_unbound、max_section_distance → markers[{candidates}]/counts |
+| 33 | `footnote_bind` | 全量校验后写 `workdir/footnote_bindings.json`（dry_run 默认 true、旧文件快照、审计；失败整批不写） | bindings[{marker_block_id,marker,note_block_id,confidence?,evidence?,page?}]、dry_run、replace、reason、evidence → dry_run/written/bindings/unbound/notes_unreferenced/backup |
+| 34 | `footnote_audit` | 只读脚注链接图审计：悬空 marker/注文、一 marker 多目标、未绑定 marker、未引用注文；可选出产物统计 | report_unbound、report_notes_unreferenced、mode=data·products、epub_path、md_path、max_findings → findings/counts/products |
+| 35 | `endnote_pair` | 只读章末/书末注释节与正文 marker 按编号配对（候选 binding + 证据，不写盘） | max_sections、max_pairs、max_distance、only_unbound、include_text_notes、include_page_sections → sections/candidates/counts |
 
 ## 旧工具 → 新工具迁移映射（第 5 场 32→22）
 
@@ -263,13 +269,44 @@ max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matte
   超宽（≥12 列）/超长（≥30 行）/单元格文字粘连/多层表头/跨页 -> `review`。
   **失败方向=少报**：没有信号的干净表不报；只读不写盘。
 
+## 脚注映射工具面（footnote_tools，第 6 场）
+
+把「正文 marker（`$^{①}$` / `<sup>①</sup>` / 裸上标 `^{26}` / 方括号 `[1]` / 裸圈码 ①）↔ 注文
+（page_footnote 块 / 章末·书末注释节）」的绑定做成**可验收的数据层**，供渲染层（stage3_epub /
+stage3_export）消费。失败方向 = 不动作：无 binding 文件 = 旧行为；证据不足不绑定；写操作
+dry_run + 旧文件快照 + 审计，任一条非法整批不写。
+
+- 数据契约（可选，`workdir/footnote_bindings.json`，不存在=旧行为）：
+
+  ```json
+  {"version": 1, "book": "baci", "bindings": [
+     {"marker_block_id": 63, "page": 9, "marker": "①", "note_block_id": 65,
+      "confidence": "high",
+      "evidence": {"kind": "same_page", "detail": "同页 p9 注文块 65 开头编号 ①"}}],
+   "unbound": [{"marker_block_id": 21, "page": 4, "marker": "①", "reason": "…"}],
+   "notes_unreferenced": [65]}
+  ```
+
+  `kind ∈ same_page|numbering|endnote|page_image`；一个 marker（同块同 marker 串）只能一个目标，
+  多 marker 可指向同一注文；未引用注文保留、不删不隐藏。
+- 使用顺序：`footnote_inventory`（清点）→ `footnote_candidates` / `endnote_pair`（候选+证据）→
+  人工/页图复核 → `footnote_bind`（dry_run 预览）→ 真写 → `footnote_audit`（链接图验收，可
+  `mode="products"` 统计 EPUB/md 的 noteref/脚注锚点覆盖率）。
+- 口径/限制：marker 形态识别是"清单级"的（inventory 会列出裸圈码/方括号等弱形态；candidates
+  靠同页编号/注节编号给置信度）；CIP/版权编目串块整块跳过（少报）；数学区内的 `^{...}`/`[n]`
+  不算 marker；text 型注释节候选被 bind 接受，但当前渲染层只消费 `type=page_footnote` 目标
+  （bind 会在 warnings 里提示）。
+- 验收：`tests/test_bca_footnote_tools.py`（26 例）+ 真实书只读 smoke
+  （`_regress/agent-runs/bca-fn-001/tools-smoke/REPORT.md`：baci/defend/hanyu/liuqing/izuno/born）。
+
 ## 安全纪律
 
 1. 写工具一律支持 `dry_run`（默认 true），返回 diff；`render_outputs`/`render_page` 同样安全默认；
 2. 真写前自动 `backup` 快照，`snapshot(action="rollback")` 可恢复；
 3. 移除块必须先归档（`archive/removed_blocks_*.jsonl`），并写 reason + evidence；
-4. 只读工具不改盘；写工具只碰 `structure.json` / `popo_blocks.json` / `epub/` / `md/` / `tex/`
-   （`render_page` 只写预览图；`pdf_crop_image`/`table_fallback_mark` 只写 `<workdir>/assets/`，重名自动加后缀不覆盖）；
+4. 只读工具不改盘；写工具只碰 `structure.json` / `popo_blocks.json` / `epub/` / `md/` / `tex/` /
+   `footnote_bindings.json`（`render_page` 只写预览图；`pdf_crop_image`/`table_fallback_mark` 只写
+   `<workdir>/assets/`，重名自动加后缀不覆盖）；
 5. 失败方向 = 不动作。
 
 ## 会话配置
@@ -285,7 +322,7 @@ max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matte
 ## CLI 示例
 
 ```bash
-.venv/Scripts/python.exe -m bca list                 # 30 个工具（count=30）
+.venv/Scripts/python.exe -m bca list                 # 35 个工具（count=35）
 .venv/Scripts/python.exe -m bca describe popo_update
 .venv/Scripts/python.exe -m bca call pdf_text \
     --workdir _regress/agent-runs/bca-live-001/baci \

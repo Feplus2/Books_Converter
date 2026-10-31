@@ -47,11 +47,16 @@ def _load_cache(work_dir: Path, engine: str) -> dict:
 
 
 def build_units(work_dir: str | Path, use_translations: bool = True,
-                zh_override: bool | None = None) -> list:
+                zh_override: bool | None = None,
+                footnote_bindings: dict | None = None) -> list:
     """从工作目录缓存重建 stage3 单元（HTML parts 已含全部结构判定）。
 
     zh_override：强制中文标点转换开关（译文按目标语言定，与原文语言无关）；
-    None 时按书籍元数据 language 判定。"""
+    None 时按书籍元数据 language 判定。
+
+    footnote_bindings：脚注 binding（None=从 <work_dir>/footnote_bindings.json
+    读取；无文件/坏文件 → 旧行为逐字节不变）。binding 注文在 marker 所在单元
+    渲染一次，原位置抑制；未被认领的注文追加到最后一个单元兜底（内容不丢）。"""
     import stage3_epub as s3
     work_dir = Path(work_dir)
     structure = json.loads((work_dir / "structure.json").read_text(encoding="utf-8"))
@@ -84,6 +89,33 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
     meta = structure.get("metadata", {})
     zh = zh_override if zh_override is not None else meta.get("language", "zh") == "zh"
 
+    # 脚注 binding（可选数据层）：无文件 = None → 旧行为逐字节不变。
+    if footnote_bindings is None:
+        footnote_bindings = s3.load_footnote_bindings(work_dir)
+    binding_state = None
+    if footnote_bindings:
+        render_ranges = s3._footnote_render_ranges(
+            structure, (body_start, body_end),
+            front_keep_only=True, back_keep_only=True)
+        renderable = set()
+        for block in popo_blocks:
+            if not isinstance(block, dict):
+                continue
+            block_id, page = block.get("id"), block.get("page")
+            if not s3._is_int(block_id) or not s3._is_int(page):
+                continue
+            if any(ps <= page <= pe for ps, pe in render_ranges):
+                renderable.add(block_id)
+        binding_state = s3._prepare_footnote_bindings(
+            footnote_bindings, popo_blocks, translations,
+            renderable_block_ids=renderable, page_ranges=render_ranges)
+        if binding_state:
+            logger.info(
+                f"  脚注 binding: {len(binding_state['bindings'])} 条 "
+                f"marker→注文（{len(binding_state['notes'])} 条注文待渲染）")
+        else:
+            logger.info("  脚注 binding: 无可消费条目（走旧行为）")
+
     def _extra_units(entries: list, default_label: str, matter: str) -> list:
         """前页/后页（前言、版权页、附录等 keep=true 条目）→ 单元。
         每个条目并成一个以 label 命名的单元（内容不丢，封面 keep=false 跳过）。
@@ -97,7 +129,7 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
                 popo_blocks, content_list,
                 int(it.get("page_start", 0)), int(it.get("page_end", 0)),
                 zh, label, toc_entries=None, translations=translations,
-                workdir=str(work_dir))
+                workdir=str(work_dir), binding_state=binding_state)
             if not us:
                 continue
             u = us[0]
@@ -116,11 +148,27 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
         meta.get("title") or work_dir.name,
         toc_entries=structure.get("toc_entries"),
         translations=translations,
-        workdir=str(work_dir),
+        workdir=str(work_dir), binding_state=binding_state,
     )
     units += _extra_units(structure.get("back_matter", []), "后页", "back")
     for u in units:
         u.setdefault("matter", "body")
+
+    # 脚注 binding 兜底：未被 marker 认领的绑定注文 → 最后一个单元（内容不丢）
+    if binding_state and binding_state["pending"]:
+        def _convert(text: str) -> str:
+            text = s3._convert_latex_sup(text)
+            if zh:
+                text = s3._convert_punctuation(text)
+            return text
+        pending = sorted(note_id for note_id in binding_state["pending"]
+                         if s3._is_int(note_id))
+        aside = s3._orphan_bound_notes_html(
+            pending, binding_state["notes"], _convert)
+        if aside and units:
+            units[-1].setdefault("parts", []).append(aside)
+            logger.warning(
+                f"  脚注 binding: {len(pending)} 条注文未被 marker 认领，已兜底渲染")
     return units
 
 
@@ -488,13 +536,25 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
         return
     name = node.name
     if name in ("h1", "h2", "h3", "h4", "h5", "h6"):
-        events.append(("h", int(name[1]), _text_of(node).strip()))
+        # 标题内 marker 被 binding 转成 noteref 时走 h_inline（保留内联通道，
+        # md 才能发射 [^id]）；无 noteref 的标题严格走旧口径（逐字节不变）。
+        has_noteref = node.find(
+            lambda tag: tag.name == "a"
+            and "noteref" in (tag.get("epub:type") or "")) is not None
+        if has_noteref:
+            events.append((
+                "h_inline", int(name[1]),
+                "".join(str(child) for child in node.children),
+                _text_of(node).strip()))
+        else:
+            events.append(("h", int(name[1]), _text_of(node).strip()))
     elif name == "aside" and "footnotes" in (node.get("class") or []):
         for p in node.find_all("p", class_="footnote"):
             fid = (p.get("id") or "").removeprefix("fn_")
-            backlink = p.find("a")
-            if backlink:
-                backlink.extract()      # 剥回链（①），只留注文
+            # 多 marker → 同一注文时有多条回链：全部剥掉，只留注文
+            for backlink in p.find_all("a"):
+                if (backlink.get("href") or "").startswith("#fnref_"):
+                    backlink.extract()
             text = _footnote_text(p)
             if fid:
                 events.append(("fndef", fid, text))
@@ -730,7 +790,11 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
     import stage3_epub as _s3
     title_display = unit.get("title_display") or _s3._display_title(unit.get("title", ""))
     title_level = max(1, min(int(title_level), 6))
-    out.append(f"\n{'#' * title_level} {title_display}\n")
+    # 标题内 marker 的 binding 引用（EPUB 标题不在 unit["parts"]，md 补 [^id]；
+    # 定义随本章 aside 的 fndef 发一次。无 binding 时该字段不存在，逐字节不变）
+    title_refs = "".join(f"[^{fn_id}]" for fn_id in
+                         unit.get("title_noteref_ids") or [])
+    out.append(f"\n{'#' * title_level} {title_display}{title_refs}\n")
     events: list = []
     soup = BeautifulSoup(_unit_html(unit), "html.parser")
     for el in soup.find_all(recursive=False):
@@ -750,6 +814,14 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
             if re.sub(r"\s+", "", ev[2]) == title_key:
                 continue                      # 章题与单元标题重复 → 不重复吐
             out.append(f"\n{'#' * min(max(2, title_level + int(ev[1]) - 2), 6)} {ev[2]}\n")
+        elif ev[0] == "h_inline":
+            # 标题内脚注引用（binding）走内联通道 → md 标题里发 [^id]
+            if re.sub(r"\s+", "", ev[3]) == title_key:
+                continue
+            level = min(max(2, title_level + int(ev[1]) - 2), 6)
+            t = inline(ev[2]).strip()
+            if t:
+                out.append(f"\n{'#' * level} {t}\n")
         elif ev[0] == "p":
             t = inline(ev[1]).strip()
             if t:
@@ -994,6 +1066,18 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                 continue
             cmd = _TEX_LEVEL.get(min(ev[1], 5), "paragraph")
             t = _tex_title_escape(ev[2])
+            line = f"\\{cmd}*{{{t}}}\n"
+            if cmd in ("section", "subsection"):
+                line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"
+            out.append(line)
+        elif ev[0] == "h_inline":
+            # 标题内 marker 的注文不进 \section*（移动参数里 \footnote 脆弱）；
+            # 标题文本按旧口径、注文由章末"注释"列表兜底（内容不丢，
+            # 自动 footnote 编号/正文内联 \footnote 不受影响）
+            if re.sub(r"\s+", "", ev[3]) == title_key:
+                continue
+            cmd = _TEX_LEVEL.get(min(ev[1], 5), "paragraph")
+            t = _tex_title_escape(ev[3])
             line = f"\\{cmd}*{{{t}}}\n"
             if cmd in ("section", "subsection"):
                 line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"

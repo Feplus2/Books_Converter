@@ -106,6 +106,416 @@ def _fn_marker_of(text: str) -> str | None:
     if m:
         return m.group(1)
     return None
+
+
+# ── 脚注 binding（<workdir>/footnote_bindings.json，可选数据层） ──────
+# 设计口径见 docs/BCA-脚注映射-挂账.md §8。硬约束：
+#   - 旧行为不变：无文件/坏文件/坏条目 = 渲染层完全不动作（逐字节不变）；
+#   - 渲染层只消费 binding，不猜；一个 marker 只能有一个目标，多 marker 可指
+#     同一注文；拿不准的条目丢弃（失败方向=不动作）；
+#   - 注文统一在「marker 所在单元」渲染一次（同文件内链接/回链恒成立），
+#     原位置抑制；最终没有被任何 marker 认领的注文由恢复步骤兜底渲染，
+#     内容绝不丢。
+FOOTNOTE_BINDINGS_FILE = "footnote_bindings.json"
+
+_BIND_TEXSUP_RE = re.compile(r"^\$?\^\{([^{}]+)\}\$?$")
+_BIND_HTMLSUP_RE = re.compile(r"^<sup>(.*?)</sup>$", re.S)
+
+
+def _is_int(value) -> bool:
+    """真整数（排除 bool）。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _binding_marker_core(marker) -> str:
+    """binding marker 外壳归一：$^{①}$ / ^{①} / <sup>①</sup> → ①。"""
+    core = (marker or "").strip()
+    for _ in range(2):
+        match = _BIND_TEXSUP_RE.match(core) or _BIND_HTMLSUP_RE.match(core)
+        if not match:
+            break
+        core = match.group(1).strip()
+    return core
+
+
+def _binding_marker_patterns(marker) -> list:
+    """marker → 在转义后 HTML 段里可定位的形式（按优先级）。
+
+    上标形式 <sup>x</sup> 必试；非 ASCII 字母数字（圈码/括号/[1]/† 等）
+    才退化裸匹配——ASCII 字母数字只认上标，防误伤正文（同现有规则口径）。
+    """
+    core = _binding_marker_core(marker)
+    if not core:
+        return []
+    patterns = [f"<sup>{core}</sup>"]
+    if not (core[0].isascii() and core[0].isalnum()):
+        patterns.append(core)
+    return patterns
+
+
+def load_footnote_bindings(workdir) -> dict | None:
+    """读取 <workdir>/footnote_bindings.json（§8.1 schema；可选 artifact）。
+
+    容错口径（失败方向=旧行为）：无文件 → None；坏 JSON/坏结构 → None + warning。
+    返回归一化 dict：
+      {"version", "bindings": [...], "by_block": {marker_block_id: [binding]},
+       "note_ids": [...], "unbound": [...], "notes_unreferenced": [...]}
+    渲染层只消费这里；不修改 popo 正文。
+    """
+    if not workdir:
+        return None
+    path = Path(workdir) / FOOTNOTE_BINDINGS_FILE
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        logger.warning(f"  脚注 binding 读取失败（忽略，走旧行为）: {exc}")
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("bindings"), list):
+        logger.warning("  脚注 binding 结构非法（忽略，走旧行为）")
+        return None
+    grouped = {}
+    for item in raw.get("bindings"):
+        if not isinstance(item, dict):
+            continue
+        marker_block_id = item.get("marker_block_id")
+        note_block_id = item.get("note_block_id")
+        marker = item.get("marker")
+        if not _is_int(marker_block_id) or not _is_int(note_block_id):
+            continue
+        if not isinstance(marker, str) or not marker.strip():
+            continue
+        core = _binding_marker_core(marker)
+        if not core:
+            continue
+        page = item.get("page")
+        grouped.setdefault((marker_block_id, core), []).append({
+            "marker_block_id": marker_block_id,
+            "page": page if _is_int(page) else None,
+            "marker": marker.strip(),
+            "marker_core": core,
+            "note_block_id": note_block_id,
+            "confidence": (item.get("confidence")
+                           if isinstance(item.get("confidence"), str) else ""),
+            "evidence": (item.get("evidence")
+                         if isinstance(item.get("evidence"), dict) else {}),
+        })
+    bindings = []
+    for (marker_block_id, core), items in grouped.items():
+        targets = {item["note_block_id"] for item in items}
+        if len(targets) > 1:
+            # 同块同 marker 指向不同注文 = 歧义：整组不动作（不猜）
+            logger.warning(
+                f"  脚注 binding 歧义丢弃: block={marker_block_id} "
+                f"marker={core!r} targets={sorted(targets)}")
+            continue
+        bindings.append(items[0])
+    by_block = {}
+    note_ids = []
+    for binding in bindings:
+        by_block.setdefault(binding["marker_block_id"], []).append(binding)
+        if binding["note_block_id"] not in note_ids:
+            note_ids.append(binding["note_block_id"])
+    return {
+        "version": raw.get("version"),
+        "bindings": bindings,
+        "by_block": by_block,
+        "note_ids": note_ids,
+        "unbound": (raw.get("unbound")
+                    if isinstance(raw.get("unbound"), list) else []),
+        "notes_unreferenced": (
+            raw.get("notes_unreferenced")
+            if isinstance(raw.get("notes_unreferenced"), list) else []),
+        "path": str(path),
+    }
+
+
+def _bbox_norm_key(value):
+    """bbox（0..1 或 0..1000）→ 归一化整数四元组键；非法返回 None。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        nums = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+    scale = 1000.0 if all(abs(v) <= 1.001 for v in nums) else 1.0
+    return tuple(round(v * scale) for v in nums)
+
+
+def _footnote_render_ranges(structure: dict, body_range=None,
+                            front_keep_only: bool = True,
+                            back_keep_only: bool = False) -> list:
+    """渲染层实际会输出的页范围（binding 预校验用）：前页/正文/后页。"""
+    ranges = []
+    for key, keep_only in (("front_matter", front_keep_only),
+                           ("back_matter", back_keep_only)):
+        for item in structure.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            if keep_only and not item.get("keep", False):
+                continue
+            try:
+                page_start = int(item.get("page_start"))
+                page_end = int(item.get("page_end"))
+            except (TypeError, ValueError):
+                continue
+            if page_end >= page_start:
+                ranges.append((page_start, page_end))
+    if body_range:
+        try:
+            body_start, body_end = int(body_range[0]), int(body_range[1])
+        except (TypeError, ValueError, IndexError):
+            body_start = body_end = None
+        if body_start is not None and body_end >= body_start:
+            ranges.append((body_start, body_end))
+    return ranges
+
+
+def _annotate_popo_ids(pages: dict, popo_blocks: list, structure: dict) -> int:
+    """给前后页 content_list 渲染块标内存字段 _popo_id（binding 消费用）。
+
+    匹配口径 = 同页 + 归一化 bbox 完全相同（与 _prefer_popo_page_content 同源），
+    页脚注再用归一化文本唯一匹配兜底。只加字段、不改文本/类型/顺序；
+    无 binding 时这些字段不会被消费（输出逐字节不变）。
+    """
+    ranges = _footnote_render_ranges(
+        structure, None, front_keep_only=True, back_keep_only=False)
+    if not ranges or not popo_blocks:
+        return 0
+
+    def _in_ranges(page) -> bool:
+        return any(ps <= page <= pe for ps, pe in ranges)
+
+    by_key = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") not in ("text", "title", "page_footnote"):
+            continue
+        page, block_id = block.get("page"), block.get("id")
+        if not _is_int(page) or not _is_int(block_id) or not _in_ranges(page):
+            continue
+        key = _bbox_norm_key(block.get("bbox"))
+        if key is None:
+            continue
+        by_key.setdefault((page, key), []).append(block_id)
+
+    annotated = 0
+    for (page, key), block_ids in by_key.items():
+        if len(set(block_ids)) != 1:
+            continue   # 同位置多块：歧义不动作
+        block_id = block_ids[0]
+        for block in pages.get(page, []):
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in ("text", "paragraph", "title",
+                                          "page_footnote"):
+                continue
+            if block.get("_popo_id") is not None:
+                continue
+            if _bbox_norm_key(block.get("bbox")) != key:
+                continue
+            block["_popo_id"] = block_id
+            annotated += 1
+
+    # 页脚注文本唯一匹配兜底（bbox 形态不一致时）
+    note_by_page = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict) or block.get("type") != "page_footnote":
+            continue
+        page, block_id = block.get("page"), block.get("id")
+        if not _is_int(page) or not _is_int(block_id) or not _in_ranges(page):
+            continue
+        key = _normalize(block.get("content") or "")
+        if key:
+            note_by_page.setdefault((page, key), []).append(block_id)
+    for (page, key), block_ids in note_by_page.items():
+        if len(set(block_ids)) != 1:
+            continue
+        block_id = block_ids[0]
+        for block in pages.get(page, []):
+            if not isinstance(block, dict):
+                continue
+            if (block.get("type") != "page_footnote"
+                    or block.get("_popo_id") is not None):
+                continue
+            if _normalize(block.get("text") or "") != key:
+                continue
+            block["_popo_id"] = block_id
+            annotated += 1
+    return annotated
+
+
+def _prepare_footnote_bindings(bindings, popo_blocks, translations=None,
+                               renderable_block_ids=None,
+                               page_ranges=None) -> dict | None:
+    """归一化 binding → 渲染状态（只保留可消费条目；全不可消费返回 None）。
+
+    预校验（失败方向=不动作）：marker 块存在且可渲染、marker 能在原文/译文里
+    定位、注文块存在且是 page_footnote、两边页码都在渲染范围内。任何一项不满足
+    → 该条 binding 忽略（注文照旧在原位置渲染，不搬、不链接）。
+    """
+    if not bindings or not bindings.get("bindings"):
+        return None
+    popo_by_id = {}
+    for block in popo_blocks or []:
+        if not isinstance(block, dict):
+            continue
+        block_id = block.get("id")
+        if _is_int(block_id) and block_id not in popo_by_id:
+            popo_by_id[block_id] = block
+
+    def _page_ok(page) -> bool:
+        if page_ranges is None:
+            return True
+        return any(ps <= page <= pe for ps, pe in page_ranges)
+
+    kept = []
+    kept_by_block = {}
+    notes = {}
+    for binding in bindings["bindings"]:
+        marker_block = popo_by_id.get(binding["marker_block_id"])
+        if not isinstance(marker_block, dict):
+            continue
+        if marker_block.get("type") not in ("text", "paragraph", "title"):
+            continue
+        marker_page = marker_block.get("page")
+        if not _is_int(marker_page) or not _page_ok(marker_page):
+            continue
+        if (renderable_block_ids is not None
+                and binding["marker_block_id"] not in renderable_block_ids):
+            continue
+        raw_text = marker_block.get("content") or ""
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        patterns = _binding_marker_patterns(binding["marker"])
+        candidates = [_convert_latex_sup(raw_text)]
+        translated = _translation_of(marker_block, translations)
+        if isinstance(translated, str) and translated.strip():
+            candidates.append(_convert_latex_sup(translated))
+        if not any(pattern in text for text in candidates
+                   for pattern in patterns):
+            continue
+        note_block = popo_by_id.get(binding["note_block_id"])
+        if not isinstance(note_block, dict):
+            continue
+        if note_block.get("type") != "page_footnote":
+            continue
+        note_text = (note_block.get("content") or "").strip()
+        if not isinstance(note_text, str) or not note_text:
+            continue
+        note_page = note_block.get("page")
+        if not _is_int(note_page) or not _page_ok(note_page):
+            continue
+        note_trans = _translation_of(note_block, translations)
+        notes[binding["note_block_id"]] = {
+            "block": note_block,
+            "page": note_page,
+            "marker": _fn_marker_of(note_trans or note_text),
+            "text": note_trans or note_text,
+        }
+        kept_by_block.setdefault(binding["marker_block_id"], []).append(binding)
+        kept.append(binding)
+    if not kept:
+        return None
+    return {
+        "raw": bindings,
+        "bindings": kept,
+        "by_block": kept_by_block,
+        "notes": notes,
+        "deferred_note_ids": set(notes),
+        "deferred_texts": {_normalize(note["text"])
+                           for note in notes.values()
+                           if _normalize(note["text"])},
+        "pending": set(notes),
+        "note_rec": {},
+        "call_seq": 0,
+    }
+
+
+def _bind_next_call(state) -> int:
+    """一次渲染调用（一个 EPUB 文件 / 一个 md 单元组）序号。"""
+    state["call_seq"] = int(state.get("call_seq", 0)) + 1
+    return state["call_seq"]
+
+
+def _strip_note_marker_prefix(text: str, marker) -> str:
+    """注文正文剥掉自带编号（与旧 path 同口径），避免与回链编号重复。"""
+    if marker:
+        for prefix in (f'$^{{{marker}}}$', marker):
+            if text.startswith(prefix):
+                return text[len(prefix):].lstrip(" .、．")
+    return text
+
+
+def _bound_note_item_html(fn: dict, convert) -> str:
+    """binding 注文条目：id + 每个 marker 一条回链 + 注文正文（渲染一次）。"""
+    text = _strip_note_marker_prefix(fn.get("text") or "", fn.get("marker"))
+    back = "".join(
+        f'<a href="#{_escape_attr(ref_id)}">'
+        f'{_escape_attr(label or "※")}</a> '
+        for ref_id, label in fn.get("backlinks") or []
+    )
+    return (f'<p class="footnote" id="fn_{fn["id"]}">{back}'
+            f'{_mathmlify(convert(text))}</p>')
+
+
+def _orphan_bound_notes_html(note_ids, notes: dict, convert) -> str:
+    """未被 marker 认领的绑定注文兜底：无 id/无链接（内容不丢、不造悬空）。"""
+    items = []
+    for note_id in note_ids:
+        note = notes.get(note_id)
+        if not isinstance(note, dict):
+            continue
+        text = _strip_note_marker_prefix(note.get("text") or "",
+                                         note.get("marker"))
+        marker = note.get("marker")
+        prefix = f'<sup>{_escape_attr(marker)}</sup> ' if marker else "※ "
+        items.append(f'<p class="footnote">{prefix}'
+                     f'{_mathmlify(convert(text))}</p>')
+    if not items:
+        return ""
+    return '<aside class="footnotes"><hr/>' + "".join(items) + "</aside>"
+
+
+def _append_binding_recovery_notes(spine: list, state: dict,
+                                   chinese_punct: bool) -> int:
+    """最终未被任何 marker 认领的绑定注文 → 兜底渲染到最后一个内容页。
+
+    只在前/后/正文页全部渲染完后调用；无 pending 则零动作。没有 marker 可
+    回链，故不写 id、不造链接（失败方向=不造悬空引用，内容绝不丢）。
+    """
+    pending = sorted(note_id for note_id in state.get("pending") or []
+                     if _is_int(note_id))
+    if not pending:
+        return 0
+
+    def convert(text: str) -> str:
+        text = _convert_latex_sup(text)
+        if chinese_punct:
+            text = _convert_punctuation(text)
+        return text
+
+    aside = _orphan_bound_notes_html(pending, state.get("notes") or {},
+                                     convert)
+    if not aside:
+        return 0
+    for item in reversed(spine):
+        content = getattr(item, "content", None)
+        if content is None:
+            continue
+        item.content = content + "\n" + aside
+        if "<math" in aside and "mathml" not in getattr(item, "properties", []):
+            try:
+                item.properties.append("mathml")
+            except AttributeError:
+                pass
+        return len(pending)
+    logger.warning(f"  脚注 binding: {len(pending)} 条注文无内容页可兜底")
+    return 0
+
+
 # 英文 → 中文标点映射（用于中文书籍）
 _PUNCT_MAP = str.maketrans({
     ',': '，',
@@ -1515,6 +1925,7 @@ def _render_pages_html(
     translations: dict = None,
     merge: bool = True,
     workdir: str = "",
+    binding_state: dict = None,
 ) -> str:
     """渲染指定页码范围的纯内容（无标题覆写，用于前页/后页/分隔页）。
 
@@ -1523,7 +1934,14 @@ def _render_pages_html(
 
     merge=False 用于后页（索引/习题答案/积分表等"无标点短行成排"体裁
     是规则合并的误并重灾区，《必须保卫社会》索引与高等数学答案区实测
-    命中），前页/分隔页引言为前言散文，正常合并。"""
+    命中），前页/分隔页引言为前言散文，正常合并。
+
+    binding_state：脚注 binding 渲染状态（可选）。None = 旧行为逐字节不变；
+    非 None 时走 _render_pages_html_bound（binding 注文在 marker 处渲染一次）。"""
+    if binding_state is not None:
+        return _render_pages_html_bound(
+            page_start, page_end, pages, images_dir, noise_pages,
+            chinese_punct, translations, merge, workdir, binding_state)
     html_parts = []
     footnote_parts = []
     for pn in range(page_start, page_end + 1):
@@ -1557,6 +1975,122 @@ def _render_pages_html(
         result, n_merged = _merge_broken_paragraphs("\n".join(html_parts))
         if n_merged:
             logger.info(f"  断段合并(前后页): {n_merged} 处")
+    if footnote_parts:
+        result += ('\n<aside class="footnotes"><hr/>'
+                   + "".join(footnote_parts) + "</aside>")
+    return result
+
+
+def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
+                             images_dir: str, noise_pages: set,
+                             chinese_punct: bool, translations: dict,
+                             merge: bool, workdir: str,
+                             state: dict) -> str:
+    """_render_pages_html 的 binding 消费路径（前页/后页/分隔页）。
+
+    与旧路径差别只在：marker 块按 binding 生成 noteref；绑定注文在 marker 所在
+    文件渲染一次（id + 每个 marker 一条回链），原位置抑制；未绑定注文仍按旧口径
+    渲染（内容不丢、不造悬空链接）。旧路径不受影响（逐字节不变）。
+    """
+    call_id = _bind_next_call(state)
+    counter = [0]
+    html_parts = []
+    plain_footnotes = []   # 未被 binding 消费的页脚注块（旧口径渲染）
+    claimed_notes = []     # 本文件认领的绑定注文（按首次认领顺序）
+
+    def convert(text: str) -> str:
+        text = _convert_latex_sup(text)
+        if chinese_punct:
+            text = _convert_punctuation(text)
+        return text
+
+    def claim(fragment: str, block: dict) -> str:
+        block_id = block.get("_popo_id")
+        if not _is_int(block_id):
+            return fragment
+        for binding in state["by_block"].get(block_id, []):
+            hit = None
+            for pattern in _binding_marker_patterns(binding["marker"]):
+                pos = fragment.find(pattern)
+                if pos >= 0:
+                    hit = (pos, pattern)
+                    break
+            if hit is None:
+                continue
+            note_id = binding["note_block_id"]
+            record = state["note_rec"].get(note_id)
+            if record is not None:
+                if record.get("call_id") != call_id:
+                    # 已在别的文件渲染过：不造跨文件悬空链接（失败方向=不动作）
+                    state["pending"].discard(note_id)
+                    continue
+                fn = record["fn"]
+            else:
+                note = state["notes"].get(note_id)
+                if not isinstance(note, dict):
+                    continue
+                counter[0] += 1
+                fn = {
+                    "marker": note.get("marker") or binding["marker_core"],
+                    "text": note["text"], "id": counter[0],
+                    "backlinks": [], "claimed": True, "bound": note_id,
+                }
+                state["note_rec"][note_id] = {"fn": fn, "call_id": call_id}
+                state["pending"].discard(note_id)
+                claimed_notes.append(fn)
+            counter[0] += 1
+            ref_id = counter[0]
+            fn["backlinks"].append((f"fnref_{ref_id}", fn["marker"]))
+            pos, pattern = hit
+            link = (f'<a epub:type="noteref" id="fnref_{ref_id}" '
+                    f'href="#fn_{fn["id"]}">{pattern}</a>')
+            fragment = (fragment[:pos] + link
+                        + fragment[pos + len(pattern):])
+        return fragment
+
+    for pn in range(page_start, page_end + 1):
+        if pn in noise_pages:
+            continue
+        for block in pages.get(pn, []):
+            btype = block.get("type", "")
+            if btype == "page_footnote":
+                block_id = block.get("_popo_id")
+                if (_is_int(block_id)
+                        and block_id in state["deferred_note_ids"]):
+                    continue        # 绑定注文：到 marker 所在单元渲染
+                if (_normalize(block.get("text") or "")
+                        in state["deferred_texts"]):
+                    continue        # bbox 没对上但文本=绑定注文：抑制防重复
+                plain_footnotes.append(block)
+                continue
+            if btype == "title":
+                text = (_translation_of(block, translations)
+                        or block.get("text", ""))
+                if text.strip():
+                    level = block.get("text_level", 0) or 1
+                    tag = f"h{min(level + 1, 4)}"
+                    rendered = claim(_convert_latex_sup(text), block)
+                    html_parts.append(f"<{tag}>{rendered}</{tag}>")
+                continue
+            rendered = _render_block_to_html(block, images_dir, chinese_punct,
+                                             translations, workdir)
+            if rendered:
+                html_parts.append(claim(rendered, block))
+
+    if not merge:
+        result = "\n".join(html_parts)
+    else:
+        result, n_merged = _merge_broken_paragraphs("\n".join(html_parts))
+        if n_merged:
+            logger.info(f"  断段合并(前后页): {n_merged} 处")
+    footnote_parts = []
+    for block in plain_footnotes:
+        rendered_fn = _render_page_footnote_html(block, chinese_punct,
+                                                 translations)
+        if rendered_fn:
+            footnote_parts.append(rendered_fn)
+    for fn in claimed_notes:
+        footnote_parts.append(_bound_note_item_html(fn, convert))
     if footnote_parts:
         result += ('\n<aside class="footnotes"><hr/>'
                    + "".join(footnote_parts) + "</aside>")
@@ -1732,7 +2266,9 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                       toc_entries: list = None,
                       translations: dict = None,
                       images_dir: str = "",
-                      workdir: str = "") -> list:
+                      workdir: str = "",
+                      binding_state: dict = None,
+                      footnote_bindings: dict = None) -> list:
     """线性遍历 Popo 标注 blocks，按层级切成 编(divider)/章(chapter) 单元。
 
     返回 units 列表：
@@ -1747,6 +2283,12 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     - 阶段1：image 块 asset（workdir 内相对路径）→ images/<文件名>；
       table 块 render_as_image → 整表输出图片（primary_block_id 处只渲染一次，
       同组其余块跳过；caption/footnote 按 block_ids 收齐，不丢内容）
+    - 脚注 binding（可选）：binding 中的 marker 优先转 noteref（含标题内
+      marker）；注文在 marker 所在单元渲染一次。无 binding = 旧行为。
+
+    binding_state：跨 front/body/back 渲染调用共享的状态（由
+    _prepare_footnote_bindings 构建；含"已渲染注文"与恢复用的 pending）。
+    footnote_bindings：单测便利入口——传归一化 binding 时本函数自建局部 state。
     """
     from popo.table_merge_utils import merge_cross_page_tables
     from popo.styles import (block_style, block_style_group,
@@ -1755,6 +2297,12 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     blocks = [b for b in popo_blocks
               if body_start <= b.get("page", 0) <= body_end]
     blocks = merge_cross_page_tables(blocks)
+
+    # 脚注 binding（可选）：只消费预校验通过的条目；无 binding 时全程不动作。
+    if binding_state is None and footnote_bindings:
+        binding_state = _prepare_footnote_bindings(
+            footnote_bindings, popo_blocks, translations)
+    bind_call_id = _bind_next_call(binding_state) if binding_state else 0
 
     # contd 目标集合：id 在其中的块是上一段的跨页延续
     contd_targets = {b["contd"] for b in blocks if b.get("contd", -1) >= 0}
@@ -1798,8 +2346,13 @@ def _render_popo_body(popo_blocks: list, content_list: list,
 
     # 页脚注收集：page → [{marker, text, claimed}]（type=page_footnote 的块）
     page_fn_map = {}
+    n_bound_deferred = 0
     for b in blocks:
         if b.get("type") != "page_footnote":
+            continue
+        if binding_state and b.get("id") in binding_state["deferred_note_ids"]:
+            # binding 注文：到 marker 所在单元渲染一次（原位置抑制）
+            n_bound_deferred += 1
             continue
         t = (b.get("content") or "").strip()
         if not t:
@@ -1812,6 +2365,8 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     n_page_footnotes = sum(len(v) for v in page_fn_map.values())
     if n_page_footnotes:
         logger.info(f"  页脚注: {n_page_footnotes} 条待锚定")
+    if n_bound_deferred:
+        logger.info(f"  脚注 binding: {n_bound_deferred} 条注文延迟到 marker 处渲染")
 
     # 层级 → spine/partition：优先用目录条目的用词形状（绝对真值），
     # 无目录信息时回退到正文顶层标题的用词启发式。
@@ -1875,6 +2430,17 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 patterns.append(mark)
             for pat in patterns:
                 pos = seg.find(pat)
+                # binding 已在该位置生成 noteref 时不得二次包裹（否则嵌套 <a>
+                # 被解析器拆坏：空链接 + 丢失内层引用）。仅 binding 激活时守卫，
+                # 旧路径逐字节不变。
+                while pos >= 0 and binding_state:
+                    prev_open = seg.rfind("<a ", 0, pos)
+                    prev_close = seg.rfind("</a>", 0, pos)
+                    if (prev_open > prev_close
+                            and seg.find("</a>", pos) >= 0):
+                        pos = seg.find(pat, pos + len(pat))
+                        continue
+                    break
                 if pos < 0:
                     continue
                 fn_counter[0] += 1
@@ -1888,6 +2454,84 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 cur.setdefault("fn_list", []).append(fn)
                 break
         return seg
+
+    def claim_binding(seg: str, block: dict, unit: dict,
+                      claimed_refs: list = None) -> str:
+        """binding 优先：把该块绑定的 marker 换成 noteref（未绑定 marker 留给
+        claim_footnotes 旧规则兜底）。注文在该 marker 所在单元渲染一次；
+        多个 marker → 同一注文 = 同一目标 id + 多条回链。
+
+        claimed_refs：可选输出 [(noteref_id, fn_id)]，供标题 marker 的 md
+        引用（标题 HTML 不在单元 parts 里，md 需要单独补 [^id]）。
+
+        block 已被 mark 过（同 note 已在别的单元/文件渲染）时不动作——绝不造
+        跨文件悬空链接（失败方向=不动作）。
+        """
+        if not binding_state:
+            return seg
+        block_id = block.get("id")
+        bindings = (binding_state["by_block"].get(block_id)
+                    if _is_int(block_id) else None)
+        if not bindings:
+            return seg
+        for binding in bindings:
+            hit = None
+            for pattern in _binding_marker_patterns(binding["marker"]):
+                pos = seg.find(pattern)
+                if pos >= 0:
+                    hit = (pos, pattern)
+                    break
+            if hit is None:
+                continue
+            note_id = binding["note_block_id"]
+            record = binding_state["note_rec"].get(note_id)
+            if record is not None:
+                if record.get("unit") is not unit:
+                    # 同一注文已在别的单元/文件渲染：此处不再造第二条链接
+                    continue
+                fn = record["fn"]
+            else:
+                note = binding_state["notes"].get(note_id)
+                if not isinstance(note, dict):
+                    continue
+                fn_counter[0] += 1
+                fn = {
+                    "marker": (note.get("marker")
+                               or binding.get("marker_core") or "※"),
+                    "text": note["text"], "id": fn_counter[0],
+                    "backlinks": [], "claimed": True,
+                    "bound": note_id,
+                }
+                binding_state["note_rec"][note_id] = {
+                    "fn": fn, "unit": unit, "call_id": bind_call_id,
+                }
+                binding_state["pending"].discard(note_id)
+                unit.setdefault("fn_list", []).append(fn)
+            fn_counter[0] += 1
+            ref_id = fn_counter[0]
+            fn["backlinks"].append((f"fnref_{ref_id}", fn["marker"]))
+            pos, pattern = hit
+            link = (f'<a epub:type="noteref" id="fnref_{ref_id}" '
+                    f'href="#fn_{fn["id"]}">{pattern}</a>')
+            seg = seg[:pos] + link + seg[pos + len(pattern):]
+            if claimed_refs is not None:
+                claimed_refs.append((f"fnref_{ref_id}", fn["id"]))
+        return seg
+
+    def _claim_title_binding(unit: dict, block: dict, display: str):
+        """章/编标题：binding marker → 单元正文标题 noteref（nav/<title> 仍用
+        title_display，不含链接）。只在确有 binding 命中时设置 title_html，
+        无 binding 时单元结构与旧版完全一致（逐字节不变）。"""
+        if not binding_state:
+            return
+        converted = _convert_latex_sup(display)
+        refs = []
+        claimed = claim_binding(converted, block, unit, claimed_refs=refs)
+        if claimed != converted:
+            unit["title_html"] = claimed
+            if refs:
+                # md 标题引用清单（标题 HTML 不在 unit["parts"]，md 需补 [^id]）
+                unit["title_noteref_ids"] = [fn_id for _ref, fn_id in refs]
 
     def flush_footnotes(before_page: int | None = None):
         """单元收尾：渲染章末尾注（含未锚定的兜底，绝不丢内容）。
@@ -1917,7 +2561,14 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                     if fn_text.startswith(pref):
                         fn_text = fn_text[len(pref):].lstrip(" .、．")
                         break
-            if fn.get("id"):
+            if fn.get("backlinks"):
+                # binding 注文：每个 marker 一条回链（同一注文只渲染一次）
+                back = "".join(
+                    f'<a href="#{_escape_attr(ref_id)}">'
+                    f'{_escape_attr(label or "※")}</a> '
+                    for ref_id, label in fn["backlinks"])
+                fid = f' id="fn_{fn["id"]}"'
+            elif fn.get("id"):
                 back = (f'<a href="#{fn["backlink"]}">{fn["marker"] or "※"}</a> ')
                 fid = f' id="fn_{fn["id"]}"'
             else:
@@ -1994,6 +2645,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             return _escape_html_text(b.get("content") or "")
         raw = _translation_of(b, translations) or (b.get("content") or "").strip()
         seg = convert(raw)
+        seg = claim_binding(seg, b, cur)
         seg = claim_footnotes(seg, b.get("page", 0))
         return _mathmlify(seg)
 
@@ -2051,6 +2703,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                        "parts": [], "subs": [], "fn_list": []}
                 units.append(cur)
                 prev_unit_key = dkey
+                _claim_title_binding(cur, b, display)
             elif level <= spine_level:
                 # 判重只许同 kind 合并：'STRUCTURE' 分区页与 'Crystal structure'
                 # 章仅一词重合，跨 kind 的包含判重会把分区首章吞进分区页
@@ -2068,6 +2721,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                        "parts": [], "subs": [], "fn_list": []}
                 units.append(cur)
                 prev_unit_key = dkey
+                _claim_title_binding(cur, b, display)
             else:
                 ensure_unit()
                 anchor = f"h{b['id']}"
@@ -2075,7 +2729,9 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 # 深度偏移：节=spine_level+1 → h3，小节 → h4，以此类推
                 # （病例 016：旧版 level 直接映射，节与章撞在 h2，层级感丢失）
                 htag = f"h{min(level - spine_level + 2, 6)}"
-                cur["parts"].append(f'<{htag} id="{anchor}">{_mathmlify(convert(display))}</{htag}>')
+                # 标题内 marker：binding 优先转 noteref（P3a 次级缺口补齐）
+                tseg = claim_binding(convert(display), b, cur)
+                cur["parts"].append(f'<{htag} id="{anchor}">{_mathmlify(tseg)}</{htag}>')
                 rel = level - spine_level
                 if rel <= max_sub_rel:
                     # 跨页近似重复去重：同一相对层与上一子标题去标点包含即跳过
@@ -2178,6 +2834,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         ensure_unit()
         raw = _translation_of(b, translations) or text
         seg = convert(raw)
+        seg = claim_binding(seg, b, cur)
         seg = claim_footnotes(seg, b.get("page", 0))
         seg = _mathmlify(seg)
         if b.get("id") in contd_targets and open_para is not None:
@@ -2227,6 +2884,15 @@ def _sub_nav_tree(subs: list) -> list:
     return nodes
 
 
+def _unit_heading_html(unit: dict) -> str:
+    """单元正文标题 HTML：binding 命中标题 marker 时用 title_html（已含
+    noteref），否则旧口径 _mathmlify(_convert_latex_sup(title))。"""
+    claimed = unit.get("title_html")
+    if isinstance(claimed, str) and claimed:
+        return _mathmlify(claimed)
+    return _mathmlify(_convert_latex_sup(unit["title"]))
+
+
 def _emit_popo_body(units: list, book, spine: list, css,
                     chapter_idx: int, lang: str) -> tuple:
     """把 _render_popo_body 的单元写入 EPUB，返回 (body_spine_info, chapter_idx)。
@@ -2253,7 +2919,7 @@ def _emit_popo_body(units: list, book, spine: list, css,
         if unit["kind"] == "divider":
             close_group()
             parts = [
-                f'<h1 class="part-title">{_mathmlify(_convert_latex_sup(unit["title"]))}</h1>'
+                f'<h1 class="part-title">{_unit_heading_html(unit)}</h1>'
             ] + unit["parts"]
             divider = epub.EpubHtml(
                 title=title_display,
@@ -2275,7 +2941,7 @@ def _emit_popo_body(units: list, book, spine: list, css,
             chapter_idx += 1
         else:
             parts = [
-                f'<h2 class="chapter-title">{_mathmlify(_convert_latex_sup(unit["title"]))}</h2>'
+                f'<h2 class="chapter-title">{_unit_heading_html(unit)}</h2>'
             ] + unit["parts"]
             file_name = f"chapter_{chapter_idx:03d}.xhtml"
             chapter = epub.EpubHtml(
@@ -2483,6 +3149,37 @@ def generate_epub(
                                   workdir=str(output_dir))
         _prefer_popo_page_types(pages, popo_blocks, structure)
 
+    # 脚注 binding（可选数据层）：无文件 = None → 旧行为逐字节不变。
+    # 只消费预校验通过的条目（marker/注文可渲染、页码在渲染范围内）。
+    footnote_bindings = load_footnote_bindings(str(output_dir))
+    binding_state = None
+    if footnote_bindings and popo_blocks:
+        _annotate_popo_ids(pages, popo_blocks, structure)
+        renderable = set()
+        if popo_body:
+            for block in popo_blocks:
+                if not isinstance(block, dict):
+                    continue
+                block_id, page = block.get("id"), block.get("page")
+                if _is_int(block_id) and _is_int(page) \
+                        and popo_body[0] <= page <= popo_body[1]:
+                    renderable.add(block_id)
+        for page_blocks in pages.values():
+            for block in page_blocks:
+                if isinstance(block, dict) and _is_int(block.get("_popo_id")):
+                    renderable.add(block["_popo_id"])
+        render_ranges = _footnote_render_ranges(
+            structure, popo_body, front_keep_only=True, back_keep_only=False)
+        binding_state = _prepare_footnote_bindings(
+            footnote_bindings, popo_blocks, translations,
+            renderable_block_ids=renderable, page_ranges=render_ranges)
+        if binding_state:
+            logger.info(
+                f"  脚注 binding: {len(binding_state['bindings'])} 条 "
+                f"marker→注文（{len(binding_state['notes'])} 条注文待渲染）")
+        else:
+            logger.info("  脚注 binding: 无可消费条目（走旧行为）")
+
     # 确定 spine 层级和分组（旧引擎；Popo 引擎 body 为空，以下分组自然跳过）
     spine_level = _determine_spine_level(body_items)
     spine_groups = _build_spine_groups(body_items, spine_level)
@@ -2577,6 +3274,7 @@ def generate_epub(
             fm.get("page_end", 0),
             pages, images_dir, noise_pages, chinese_punct, translations,
             workdir=str(output_dir),
+            binding_state=binding_state,
         )
         if not fm_html.strip():
             continue
@@ -2604,6 +3302,7 @@ def generate_epub(
                 translations=translations,
                 images_dir=images_dir,
                 workdir=str(output_dir),
+                binding_state=binding_state,
             )
             logger.info(
                 f"  Popo 渲染: {len(units)} 个单元 "
@@ -2687,6 +3386,7 @@ def generate_epub(
             pages, images_dir, noise_pages, chinese_punct, translations,
             merge=False,
             workdir=str(output_dir),
+            binding_state=binding_state,
         )
         if not bm_html.strip():
             continue
@@ -2704,6 +3404,15 @@ def generate_epub(
         back_toc.append(
             epub.Link(chapter.file_name, bm_label, f"bm_{i}")
         )
+
+    # 脚注 binding 兜底：最终未被 marker 认领的绑定注文 → 最后一个内容页
+    # （内容绝不丢；无 marker 可回链故不写 id/链接，失败方向=不造悬空引用）
+    if binding_state:
+        n_recovered = _append_binding_recovery_notes(
+            spine, binding_state, chinese_punct)
+        if n_recovered:
+            logger.warning(
+                f"  脚注 binding: {n_recovered} 条注文未被 marker 认领，已兜底渲染")
 
     # ── 封面页 ──
     if cover_image_path:
