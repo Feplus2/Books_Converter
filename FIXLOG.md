@@ -3014,3 +3014,11 @@
 - **验证**：单测 12 文件全绿（note-boundary 28、stage3_export_fixes 12、stage3_tex_math_sanitize 20、structure_rescue 65 等）；7 本真书重跑数据 evidence/e3-before.json / e3-after.json / e3-summary.json；提交前补证“同 after-popo 开/关守卫”对照（evidence/e3-noguard-compare.json）：hanyu/liuqing/defend 的 audit/QC 完全一致、format 仅 hanyu 33/47/101 vs 36/50/107（守卫略优），popo content 改动 0、EPUB recall 1.0 → 旧产物 format 0 与当前重跑的差异属既有漂移，非本守卫引入；报告 _regress/agent-runs/bca-e2-001/E3-ROOTCAUSE.md。
 - **残余/挂账**：gaoshu 108 中 10 条为页底习题列表（pos 路径放行的边角误报，建议下轮“引用证据必需”再收紧）；hanyu/liuqing/defend 全量重跑 audit 漂移属 tree/title 类（old-R3 模拟 high 28/40 同值，证非守卫；真注数量不变/可解释）；condensed/QFT TeX 残余 38/10 errors 为 Stage1 输入缺陷挂账。
 - **状态**：完成（2026-10-31），规则层预算 1 条用尽；代码改动留工作树未 commit。
+
+## 病例 115｜BCA 归档同秒覆盖（popo_remove archive 丢记录，2026-11-01）
+
+- **现象**：圣殿 L1/P4 同秒内两次 `popo_remove`，第二次归档写到同一个 `archive/removed_blocks_<同秒>.jsonl`，覆盖第一次 9 条记录，只能从 dry-run 证据补写 supplement。
+- **根因**：`bca/context.py save_removed_blocks` 用 `open(path, "w")` + 秒级时间戳文件名，同秒多次即覆盖。
+- **修复**：文件名唯一后缀（-2/-3…）+ 独占创建（`open(..., "x")`），遇到已存在（含旧遗留）也顺延；归档格式/返回语义/审计/回滚路径不变。
+- **验证**：新增 2 例（同秒两次 remove 两个文件内容完整；预置归档不被覆盖），test_bca_mutate_tools 66 OK、contract 28 OK。
+- **状态**：完成（commit 见 git log），圣殿已补写的 supplement 归档保留、不丢证据。
