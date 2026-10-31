@@ -2852,3 +2852,33 @@
 - **测试**：tests/test_bca_context_bom.py 新增 3 例（BOM json 可读 / 带 BOM session 的 ctx 能解析 pdf 路径 / 普通
   json 不受影响）全绿。
 - **状态**：已修复（2026-10-31）。
+
+## 病例 107｜izuno 断引 75 处修复（C3 数据侧，2026-10-31）
+
+- **背景**：A3 独立巡检挂账「双开无闭」断引（v2 73→v3 71，段落口径 83 段），用户批准预算修复（原 ≤80 页，实施中因 24 组跨页需续页，
+  Lead 批准上调至 ≤96 页，最终 96 distinct 源页 = 上限）。
+- **做法**：按 md 段落→popo 块链精确映射 83 组；page/VLM 候选 + 页图亲读定位印刷「」→ 只对页图清晰可见者
+  popo_update（块尾补闭引号 / 块内补「。」「」），dry_run→backup→逐块 post-verify；8 批共 **75 块**（≤83）。
+- **结果**：md 段落「双开无闭」**83→23**（失配字符 100→25）；块级 quote_pair 162→161；jp_proofread 38→75 全部 low
+  close-only（37 条是补闭引号后块级扫描器的镜像候选，开引号在相邻块/上一页，非新缺陷；语义 KPI 以段落级为准）；
+  audit 0/0/0、check_format consistent、EPUB valid；内容守恒 popo 字符 +75 且差异只有「」+75。
+- **挂账 23 段**：内容缺失（OCR 丢字）8 / 被插图或页末截断 6 / 预算用尽（续页未看）5 / 字符混淆或块边界歧义 3 /
+  已读未能定位 2。继续修需追加页图预算 + 允许改字（用户口径）。
+- **证据**：_regress/agent-runs/bca-prod-002/C3-断引修复报告.md、evidence/c3/（edit_report_final.json 75 条、
+  decisions.json、页图与拼图、VLM 原始转写、kpi_paragraph.json）。
+- **状态**：完成（2026-10-31），书面挂账接受。
+
+## 病例 108｜izuno p2 整页肖像三格式恢复（C2-O1 数据应用，2026-10-31）
+
+- **背景**：源书 p2 是整页扫描图（川端康成肖像 + 右侧竖排图注），无文字层；Stage1 只产出 1 条 text（图注），
+  无 image 块 → EPUB/md/TeX 三格式整页肖像全丢。用户批准“裁图 + 图片块注入”新能力且要求必须做。
+- **能力**（image-cap 阶段1，FIXLOG 103）：pdf_crop_image / popo_insert_image（带 dry_run/快照/审计/越界校验）。
+- **落地**：page=2 bbox=[0,0,0.858,0.952] dpi=200 裁图 → assets/izuno_p2_portrait.png（780×1300，349098B，
+  sha256 79a094a8e571e639…）→ popo_insert_image before_id=5（**不传 caption**：图注已是文本块 id=5，
+  再传会重复）+ 新块 id=3347 → render_outputs 三格式。
+- **验证**：EPUB valid/issues=0/broken=0、front_01 有且仅有 1 处 img（780×1300）、图注 1 次；md/tex 各 1 hunk
+  （新增图片），其余逐字一致；popo 3315→3316，removed=[]、existing changed=[]，非空 content 文本多重集不变；
+  nav 35 条/深度 1 无回归；C3 交付三格式与本轮同代码 baseline 0 diff（证明引号修复未受干扰）。
+- **证据**：_regress/agent-runs/bca-prod-002/run/evidence_task7/（REPORT.md、页图、资产、三格式 diff、
+  validate、popo before/after、审计日志）；回滚 snapshot 20261031-192631-8b3b。
+- **状态**：完成（2026-10-31）。
