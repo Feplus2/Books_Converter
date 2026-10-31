@@ -2979,3 +2979,25 @@
   （hanyu 447 页 / defend 333 页）：四级优先级与 policy_note 切换符合预期，三档 findings 完全一致
   （hanyu 185 条全为加工损伤→fix；defend 0）证明“只作用于源字错”；闸门 5 场景符合预期；副本 sha 不变、无备份/审计。
 - **状态**：接口层完成（2026-10-31）；真实源字错识别/保守标注清单与 GUI 高级设置按约定后置（产品化 D）。
+
+## 病例 113｜《圣殿》压轴案例修复（E1：结构重建 + 标题清理 + 错页/重复处置 + 两处导出窄修，2026-10-31）
+
+- **背景**：用户指定的压轴案例（目录页「目录」二字未被 OCR → toc_entries=0 → 结构崩坏；缺页/错页/重复三症状）。
+  基线：docs/BCA-压轴案例-圣殿.md、_regress/agent-runs/bca-saint-001/SAINT-BASELINE.md。
+- **数据层修复**（BCA 工具，副本上执行，15 份快照可回滚）：structure_set 一次写 34 条 toc_entries（扫描页+printed_page，
+  前言 offset7/正文+17）与正确前/后页（P5–7 封面/扉页/题词/题图回归、P15 归前言、P16–17 目录 keep=false）；
+  popo 176 处标题清理（49 伪标题降级、34 真标题层级对齐、27 章「主标题——副题」拆分且副题逐字插入）；
+  P65 错页块 4 个按页图归档、P330 同段重复去重、P40 噪声归档、P360 排比句不动；structure_rebuild tree。
+- **结果**：toc_entries 0→34；audit high 32→0（total 123→17）；EPUB nav 9→41（7 前页+34 TOC）；QC 无 red；
+  md 单文件 missing 3286→0；P5–7 内容回归、P16–17 不再进正文；内容守恒（块 3566→3588，33 处 content 改动逐条可归因）。
+- **导出层窄修**（源码，`stage3_export.py` +49/−5）：
+  1. 缺字形：`_TEX_TEXT_EXTRA` 补 ・→·、☑→√；导言区三语加 CJK 字符类 U+25CE（◎ 保留原字符）→ 圣殿 Missing char 21→0、
+     latex_glyph 3→0；回归 hanyu 2→0、liuqing 0→0（xelatex rc=0 两遍）。
+  2. `export_book` images_dir bug：旧实现取第一个存在的引擎目录，`mineru` 空壳目录导致 md/tex 图片漏拷（圣殿 tex images 1）；
+     新增 `_resolve_images_dir`（与 build_units 同缓存口径、跳过空壳、回退 paddleocr/mineru/vlm；失败方向=空串）→ 圣殿 images 64。
+     只读排查 hanyu/liuqing/izuno 不受影响（仅“mineru 空壳+paddleocr 缓存”布局会踩中）。
+- **验证**：tests/test_stage3_export_fixes.py 新增 6 例；stage3_export 65 例等强制链 12 文件全绿；圣殿 TeX 412 页 rc=0、
+  errors 0、Missing 0、NUL/FFFD/FFFF=0、裸 LaTeX 0；报告 REPAIR-ROUND1.md / REPAIR-ROUND2.md。
+- **残余（挂账）**：后记 nav level（显示层）、tree 幻影 11+low、title_page_mismatch 1、tex missing 5（口径假象）、
+  QC 黄（归档 5 块）、源文本 OCR/LaTeX 残迹 43（旧 EPUB 亦有 49）。
+- **状态**：E1 压轴案例完成（2026-10-31）。

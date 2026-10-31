@@ -46,6 +46,41 @@ def _load_cache(work_dir: Path, engine: str) -> dict:
             "images_dir": str(eng_dir / "images")}
 
 
+def _resolve_images_dir(work_dir: Path, structure: dict) -> str:
+    """选交付产物用的 Stage1 images 目录（与 build_units 同口径，task-19 E1 修复）。
+
+    旧实现 export_book 只看"第一个存在的引擎目录"，work_dir/mineru 存在但没有
+    images/ 时会把 images_dir 指到不存在的目录 → md/tex 图片全部漏拷（圣殿实测
+    tex 缺 p004/p006 图、md/tex images 仅封面）。现按 build_units 的缓存口径：
+    跳过无 content_list/markdown 的空壳引擎目录，只取有 images/ 的引擎；若全部
+    引擎都无 images/，回退到常见引擎目录（paddleocr/mineru/vlm）第一个存在者。
+    失败方向=返回空串（调用方只拷 assets/，绝不指向错误目录）。
+    """
+    work_dir = Path(work_dir)
+    candidates = [structure.get("engine") or "", "vlm", "mineru", "paddleocr"]
+    found_engine_cache = False
+    for eng in candidates:
+        if not eng:
+            continue
+        eng_dir = work_dir / eng
+        if not eng_dir.is_dir():
+            continue
+        cache = _load_cache(work_dir, eng)
+        if not cache["content_list"] and not cache["markdown"]:
+            continue
+        found_engine_cache = True
+        images = eng_dir / "images"
+        if images.is_dir():
+            return str(images)
+    if not found_engine_cache:
+        # 无任何可用缓存时按已知引擎目录兜底（失败方向=空串）
+        for eng in ("paddleocr", "mineru", "vlm"):
+            images = work_dir / eng / "images"
+            if images.is_dir():
+                return str(images)
+    return ""
+
+
 def build_units(work_dir: str | Path, use_translations: bool = True,
                 zh_override: bool | None = None,
                 footnote_bindings: dict | None = None) -> list:
@@ -923,6 +958,11 @@ _TEX_TEXT_EXTRA.update({
     "├": "+", "┤": "+", "┬": "+", "┴": "+", "┼": "+",
     "‏": "", "‎": "", "­": "",
     "　": " ",  # U+3000 全角空格（Times 无字形，机械手册 1582 处实测）
+    # 圣殿（task-19）实测缺字形符号：OCR 着重号/勾选框在 SimSun/Times 均无字形，
+    # 映射为同义可渲染字符（只改 TeX 显示层，md/EPUB/数据层原样）。
+    # ◎ U+25CE 不映射：SimSun 有字形，归 CJK 字符类（导言区）即可保留原字符。
+    "・": "·",          # U+30FB 片假名中点 → U+00B7 中点（SimSun/Times 均有字形）
+    "☑": "√",          # U+2611 勾选框 → √（SimSun/Times 均有字形，等价勾选语义）
 })
 _TEX_TEXT_EXTRA.update({chr(0x2460 + i): f"\\textcircled{{{i + 1}}}"
                         for i in range(20)})
@@ -1301,6 +1341,8 @@ _TEX_PREAMBLE_ZH = r"""% !TeX program = xelatex
 \usepackage{hyperref}
 % U+25CB ○ 归入 CJK 字符类（默认落西文字体 lmroman 无此字形 → TeX PDF 空白）
 \xeCJKDeclareCharClass{CJK}{"25CB}
+% U+25CE ◎ 同理归 CJK（SimSun 有字形；圣殿 task-19 实测保留原字符即可 0 missing）
+\xeCJKDeclareCharClass{CJK}{"25CE}
 """
 _TEX_PREAMBLE_EN = r"""% !TeX program = xelatex
 \documentclass[12pt]{book}
@@ -1327,6 +1369,8 @@ _TEX_PREAMBLE_EN = r"""% !TeX program = xelatex
 \usepackage{hyperref}
 % U+25CB ○ 归入 CJK 字符类（默认落西文字体 lmroman 无此字形 → TeX PDF 空白）
 \xeCJKDeclareCharClass{CJK}{"25CB}
+% U+25CE ◎ 同理归 CJK（SimSun 有字形；圣殿 task-19 实测保留原字符即可 0 missing）
+\xeCJKDeclareCharClass{CJK}{"25CE}
 """
 _TEX_PREAMBLE_JA = r"""% !TeX program = xelatex
 \documentclass[12pt]{book}
@@ -1349,6 +1393,8 @@ _TEX_PREAMBLE_JA = r"""% !TeX program = xelatex
 \usepackage{hyperref}
 % U+25CB ○ 归入 CJK 字符类（默认落西文字体 lmroman 无此字形 → TeX PDF 空白）
 \xeCJKDeclareCharClass{CJK}{"25CB}
+% U+25CE ◎ 同理归 CJK（SimSun 有字形；圣殿 task-19 实测保留原字符即可 0 missing）
+\xeCJKDeclareCharClass{CJK}{"25CE}
 """
 
 
@@ -1422,11 +1468,9 @@ def export_book(work_dir: str | Path, formats: set[str], *,
         name = _safe_stem(f"{title_orig}_{suf}" if is_trans else title_orig)
         disp = title_disp if is_trans else title_orig
         unit_lang = trans_lang if is_trans else book_lang
-        images_dir = ""
-        for eng in (structure.get("engine") or "", "vlm", "mineru", "paddleocr"):
-            if eng and (work_dir / eng).is_dir():
-                images_dir = str(work_dir / eng / "images")
-                break
+        # 与 build_units 同口径选 Stage1 images 目录（task-19 E1：旧实现只看
+        # 第一个存在的引擎目录，mineru 无 images/ 时图片漏拷）
+        images_dir = _resolve_images_dir(work_dir, structure)
         # 阶段1 popo 图片资产（image 块 block.asset / 表格图片兜底）：
         # 交付产物 images/ 需要这些文件，md/tex 的链接才不悬空。
         assets_dir = work_dir / "assets"
