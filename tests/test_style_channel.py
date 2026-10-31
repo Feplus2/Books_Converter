@@ -656,6 +656,10 @@ class RealCopiesNoStyleTest(unittest.TestCase):
                     # 比对时把 URL 整体归一，避免把有意修复当成内容回归。
                     text = re.sub(r"https?[：:]//\S+", "[URL]", text)
                     text = re.sub(r"www[.。]\S+", "[URL]", text)
+                    # task-8：表格 colspan/rowspan 展开后，旧产物里被合并的单元格
+                    # 拆成显式网格（本地副本的旧 md 仍是旧口径）——pipe 分隔符与
+                    # 空单元格属结构记号不算内容；转义字面竖线 "\|" 仍是内容。
+                    text = re.sub(r"(?<!\\)\|", "", text)
                     return re.sub(r"\s+", "",
                                   re.sub(r"(?m)^#{1,6}[ \t]*", "", text))
                 self.assertEqual(

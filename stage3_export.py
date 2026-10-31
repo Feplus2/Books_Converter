@@ -228,11 +228,103 @@ _TEXT_MATH_SHELL_RE = re.compile(
 _TEXT_NEST_RE = re.compile(r"\\text\{\\text\{([^{}]*)\}\}")
 
 
+#: LaTeX 数学段内的编号命令（反斜杠 + tag，可带 *）。
+#: task-10 背景（math-stress 压测，证据见 bca-c-002 报告 §5.5）：
+#: MinerU Stage1 会输出多重 tag（截断残片 + 正确印刷号，qft 28 处，如
+#: tag{2}tag{2.41}）或畸形 tag（未闭合 / 内含括号命令，gaoshu 7 处）。
+#: 前者触发 amsmath "Multiple tag" 编译错误，后者让 tag 参数吞掉后续至
+#: 数学段末尾。清洗策略：多个只留最后一个完整 tag（与印刷编号一致），
+#: 畸形整条删除；失败方向=保留印刷证据，不做印刷号校验、不猜。
+_TAG_CMD = r"\tag"
+
+
+def _scan_math_tags(s: str) -> list:
+    """扫描数学段内未被转义的编号命令 -> [(start, end, content, malformed)]。
+
+    - 命令前反斜杠为奇数个（双反斜杠 + 文本 tag）不算；
+    - 花括号按 LaTeX 嵌套规则配对（被反斜杠转义的括号不计数）；
+    - 未闭合 / 命令后无花括号 / 内容含左(或右)括号命令 → malformed=True。
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        i = s.find(_TAG_CMD, i)
+        if i < 0:
+            break
+        backslashes = 0
+        k = i - 1
+        while k >= 0 and s[k] == "\\":
+            backslashes += 1
+            k -= 1
+        if backslashes % 2 == 1:
+            i += len(_TAG_CMD)
+            continue
+        j = i + len(_TAG_CMD)
+        while j < n and s[j] in " \t\n":
+            j += 1
+        if j < n and s[j] == "*":
+            j += 1
+            while j < n and s[j] in " \t\n":
+                j += 1
+        if j >= n or s[j] != "{":
+            out.append((i, j, "", True))
+            i = max(j, i + 1)
+            continue
+        depth = 1
+        content_start = j + 1
+        j += 1
+        while j < n and depth > 0:
+            if s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == "{":
+                depth += 1
+            elif s[j] == "}":
+                depth -= 1
+            j += 1
+        if depth == 0:
+            content = s[content_start:j - 1]
+            malformed = ("\\(" in content) or ("\\)" in content)
+            out.append((i, j, content, malformed))
+            i = j
+        else:
+            out.append((i, n, "", True))
+            break
+    return out
+
+
+def _sanitize_math_tags(s: str) -> str:
+    """数学段编号命令清洗（task-10，失败方向=保留印刷证据）：
+
+    - 多个 tag：只保留**最后一个完整**的（MinerU 双 tag = 截断残片 + 正确印刷号，
+      后者才是书中印刷编号；同时消除 amsmath "Multiple tag" 编译错误）；
+    - 畸形 tag（未闭合 / 内含括号命令）：整条删除（保留必炸编译，编号本已损坏）；
+    - 无 tag / 单个正常 tag（含带星号形态）：原样返回。
+    """
+    if _TAG_CMD not in s:
+        return s
+    tags = _scan_math_tags(s)
+    if not tags:
+        return s
+    good = [tag for tag in tags if not tag[3]]
+    keep = good[-1] if good else None
+    remove = [tag for tag in tags if tag is not keep]
+    if not remove:
+        return s
+    for start, end, _content, _bad in sorted(remove, key=lambda tag: tag[0],
+                                             reverse=True):
+        s = s[:start] + s[end:]
+    return s
+
+
 def _tex_math_sanitize(s: str) -> str:
-    """数学体出闸：希腊命令粘连字母补空格（\\lambdax→\\lambda x，unicode 映射
-    与模型笔误同源）→ 下标裸重音命令补原子（E_\\bar\\nu→E_{\\bar{\\nu}}，
-    QFT l.8272 Missing { 实测）→ unicode 映射（λ→\\lambda、₀→_0、′→'，命令
-    后紧跟字母同样补空格）→ 剩余非 ASCII 连续段包 \\text{}。"""
+    """数学体出闸：编号命令清洗（task-10）→ 希腊命令粘连字母补空格
+    （\\lambdax→\\lambda x，unicode 映射与模型笔误同源）→ 下标裸重音命令补原子
+    （E_\\bar\\nu→E_{\\bar{\\nu}}，QFT l.8272 Missing { 实测）→ unicode 映射
+    （λ→\\lambda、₀→_0、′→'，命令后紧跟字母同样补空格）→ 剩余非 ASCII 连续段包
+    \\text{}。"""
+    s = _sanitize_math_tags(s)
     s = _GREEK_GLUE_RE.sub(r"\\\1 ", s)
     s = _SUB_ACCENT_RE.sub(r"_{\1{\2}}", s)
     s = _TEXT_MATH_SHELL_RE.sub(
@@ -275,7 +367,113 @@ def _clean_latex(s: str) -> str:
             return m.group(0)
 
     s = _ENTITY_WRECK_RE.sub(_wreck, s)
-    return _TAG_RE.sub("", s)
+    # task-10：math alttext 是 md/tex 两格式数学体的共同来源（EPUB alttext 由
+    # stage3_epub 写出），编号命令清洗放在这里对 md/tex 同时生效；HTML 标签剥除
+    # 在清洗之后（tag 内容里的 < 已由实体解码还原，不应被当标签吃掉）。
+    return _TAG_RE.sub("", _sanitize_math_tags(s))
+
+
+def _table_cell_span(cell, attr: str) -> int:
+    """colspan/rowspan 属性 -> 1..50（非法/缺失按 1，失败方向=不放大）。"""
+    try:
+        value = int(cell.get(attr) or 1)
+    except (TypeError, ValueError):
+        value = 1
+    return max(1, min(value, 50))
+
+
+_TABLE_IMG_PLACEHOLDER = "[图]"
+
+
+def _table_cell_text(cell) -> str:
+    """单元格文本（math/fnref 占位走内联通道）+ 表内嵌图可见占位。
+
+    task-8 P1：jixie 表内嵌图 533 张在旧口径 md/TeX 100% 静默丢失（单元格
+    文本走 get_text，img 标签被剥掉且没有替代物）。口径：有 alt 用 alt
+    （图名），无 alt 用 "[图]"；多图按文档顺序空格连接。图片本体由发射器
+    在表后按序补独立引用（md 图片语法 / TeX includegraphics），文件由
+    _copy_images 现有逻辑带入产物 images/。
+    """
+    text = _inline_html_to_text(
+        "".join(str(child) for child in cell.children)).strip()
+    placeholders = []
+    for img in cell.find_all("img"):
+        alt = (img.get("alt") or "").strip()
+        placeholders.append(alt or _TABLE_IMG_PLACEHOLDER)
+    if placeholders:
+        suffix = " ".join(placeholders)
+        text = f"{text} {suffix}".strip() if text else suffix
+    return text
+
+
+def _table_cell_images(table_node) -> list:
+    """表内图片（文档顺序）-> [(src, alt)]；供发射器在表后补独立图片引用。"""
+    images = []
+    for img in table_node.find_all("img"):
+        src = (img.get("src") or "").strip()
+        if not src:
+            continue
+        images.append((src, (img.get("alt") or "").strip()))
+    return images
+
+
+def _expand_table_grid(table_node) -> list:
+    """<table> -> 显式字符串网格；colspan/rowspan 展开（md/TeX 共用）。
+
+    口径（Lead 拍板 A，见 tests/test_stage3_export_table_spans.py）：
+    - colspan=c：锚点格放文本，右侧 c-1 格置空；
+    - rowspan=r：锚点格放文本，下方 r-1 行对应格置空（文本不重复，
+      内容守卫恒友好）；
+    - 行数 = <tr> 数（rowspan 越界按 HTML 语义裁到表尾，不造幻影行）；
+    - 只动 md/TeX 共用事件流；EPUB 走 HTML 原样（浏览器按 span 渲染）不受影响。
+
+    失败方向=不变：若展开后的非空文本多重集与旧口径（逐 tr 逐 cell 收集）
+    不一致，回退旧口径（不展开）——绝不新增/丢失文本。
+    """
+    trs = table_node.find_all("tr")
+    if not trs:
+        return []
+    legacy_rows = []
+    grid: dict = {}
+    occupied: dict = {}
+    ncols = 0
+    for row_index, tr in enumerate(trs):
+        cells = tr.find_all(["th", "td"])
+        legacy_row = []
+        col = 0
+        for cell in cells:
+            text = _table_cell_text(cell)
+            legacy_row.append(text)
+            colspan = _table_cell_span(cell, "colspan")
+            rowspan = _table_cell_span(cell, "rowspan")
+            row_occ = occupied.setdefault(row_index, set())
+            while col in row_occ:
+                col += 1
+            for dr in range(rowspan):
+                target_row = row_index + dr
+                if target_row >= len(trs):
+                    break       # rowspan 越界：按 HTML 语义裁到表尾
+                target_occ = occupied.setdefault(target_row, set())
+                target_grid = grid.setdefault(target_row, {})
+                for dc in range(colspan):
+                    target_occ.add(col + dc)
+                    target_grid.setdefault(col + dc, "")
+            grid.setdefault(row_index, {})[col] = text
+            col += colspan
+            ncols = max(ncols, col)
+        legacy_rows.append(legacy_row)
+    if ncols < 1:
+        return legacy_rows
+    expanded_rows = [
+        [grid.get(r, {}).get(c, "") for c in range(ncols)]
+        for r in range(len(trs))
+    ]
+    legacy_texts = sorted(text for row in legacy_rows for text in row if text)
+    expanded_texts = sorted(text for row in expanded_rows for text in row
+                            if text)
+    if legacy_texts != expanded_texts:
+        return legacy_rows
+    return expanded_rows
 
 
 def _walk(node, events: list, in_footnotes: bool = False) -> None:
@@ -309,14 +507,14 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
         events.append(("img", node.get("src", ""), node.get("alt", "")))
     elif name == "table":
         # 单元格走内联通道：$...$/math 提取 alttext（否则 get_text 把公式
-        # 压成扁平 unicode——高数导数公式表实测），fnref 一并占位
-        rows = []
-        for tr in node.find_all("tr"):
-            rows.append([_inline_html_to_text(
-                "".join(str(c) for c in td.children)).strip()
-                for td in tr.find_all(["th", "td"])])
+        # 压成扁平 unicode——高数导数公式表实测），fnref 一并占位。
+        # task-8：colspan/rowspan 展开成显式网格（md/TeX 与 EPUB 视觉行列
+        # 对等；展开异常自动回退旧口径，内容不加不丢）；表内嵌图另带
+        # [(src, alt)]，由发射器在表后按序补独立图片引用（P1：jixie 533 张
+        # 表内嵌图不再在 md/TeX 静默丢失）。
+        rows = _expand_table_grid(node)
         if rows:
-            events.append(("table", rows))
+            events.append(("table", rows, _table_cell_images(node)))
     elif name == "div" and "epigraph" in (node.get("class") or []):
         # 风格通道：div.epigraph → 事件 ("epigraph", [行内 HTML…])，每行一个 p
         # （行内 HTML 交发射器走各自的内联通道，公式/脚注引用不丢）
@@ -531,6 +729,7 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
             out.append(f"\n![{alt}]({img_prefix}{src})\n")
         elif ev[0] == "table":
             rows = ev[1]
+            images = ev[2] if len(ev) > 2 else []
             ncol = max(len(r) for r in rows)
             rows = [(r + [""] * ncol)[:ncol] for r in rows]
             out.append("")
@@ -541,6 +740,12 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
                 out.append("| " + " | ".join(_md_escape_cell(_emit_tokens_md(c))
                                              for c in r) + " |")
             out.append("")
+            # task-8 P1：表内嵌图（jixie 533 张）在表后按文档顺序补独立图片
+            # 引用；单元格里已有可见占位（alt/[图]），表结构不变。
+            for src, alt in images:
+                out.append(f"![{alt}]({img_prefix}{src})")
+            if images:
+                out.append("")
         elif ev[0] == "fndef":
             fndefs.append((ev[1], ev[2]))
         elif ev[0] == "orphanfn":
@@ -812,6 +1017,14 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                 out.append(" & ".join(_emit_tokens_tex(c, fns, in_cell=True) for c in r)
                            + tail)
             out.append("\\bottomrule\\end{longtable}\n")
+            # task-8 P1：表内嵌图在表后按文档顺序补独立图片引用
+            # （\includegraphics；文件由 _copy_images 带入 images/）。
+            for _src, _alt in (ev[2] if len(ev) > 2 else []):
+                _cap = (f"\\caption*{{{_tex_escape(_alt, quotes=True)}}}\n"
+                        if _alt else "")
+                out.append("\\begin{figure}[H]\n\\centering\n"
+                           f"\\includegraphics[width=\\linewidth]{{{_src}}}\n"
+                           + _cap + "\\end{figure}\n")
     # 未锚定尾注 + 未被引用的 fndef：章末显式注释列表（内容不丢）
     used_fids = _referenced_fids(events)
     unreferenced = [text for fid, text in fns.items() if fid not in used_fids]

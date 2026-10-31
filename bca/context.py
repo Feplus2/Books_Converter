@@ -36,7 +36,9 @@ def read_json(path):
     """读 JSON；失败统一抛 BcaError（不吞异常、不猜）。"""
     path = Path(path)
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        # utf-8-sig：容忍 Windows 工具/历史会话写出的 BOM（hanyu run_hanyu/
+        # bca_session.json 实测带 BOM，未显式 --pdf 的调用会读 session 失败）。
+        with open(path, "r", encoding="utf-8-sig") as f:
             return json.load(f)
     except OSError as exc:
         raise BcaError("读取失败 {}: {}".format(path, exc))

@@ -56,3 +56,16 @@ Stage1 出表 → popo table 块
   （其中 91 张表内嵌图 = 用户描述的“OCR 灾难现场”，正是图片兜底目标）。
 - 新增 BCA 工具：`pdf_crop_image` / `popo_insert_image` / `table_fallback_mark` / `table_complexity_scan`
   （失败方向=不动作；资源写入 `<workdir>/assets/`）。
+
+## 5. 状态更新（2026-10-31 晚，实施后）
+
+- 可解析表落点：hanyu 3 张已按页图重排（p70/p76/p442）；**md/TeX colspan/rowspan 展开已落地**
+  （口径 A：锚点格有值、其余空；失败方向=展开异常自动回退旧口径）→ hanyu 27 张表 md/TeX 0 列错位；
+  jixie 表内嵌图 533 张在 md/TeX 不再静默丢失（单元格占位 + 表后独立图片引用，md/tex 图片引用 889=356+533）。
+- 图片兜底实装：hanyu p116 军衔括号树图（id=744）已用 table_fallback_mark 落地（三格式图片、validate 0 broken、
+  文本多重集不变）；izuno p2 整页肖像（C2）按同能力实施中。
+- 机判与人工结合：table_complexity_scan 在 jixie 593 张表给出 fallback 93 / restorable 285 / review 21，
+  math-stress 人工亲读形成 evidence/table_fallback_candidates.json（fallback 10 等），作为后续批次输入；
+  本轮不批量处理极端书（用户口径：可压测但不必过度优化）。
+- 挂账：p314 id=2591 无框线语义栅格（待用户拍板）；p76 id=355 检查精度假阳性；jixie 93 张候选清单待后续批处理；
+  表内嵌图 EPUB 仍格内 img、md/TeX 为占位+表后图（格式天花板，已可见不静默）。

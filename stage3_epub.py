@@ -530,9 +530,14 @@ def _sanitize_latex(latex: str) -> str:
 
 def _strip_alignment_amp(latex: str) -> str:
     """剥除 LaTeX 对齐标记 &（aligned/eqnarray 的对位符），保留字面 \&。
-    '\\&'（换行+对位）的 & 要剥：保护 \x00 只罩“前一个字符不是反斜杠”的 \&。"""
+
+    task-10（math-stress 压测，高数 popo id2521 p138 实证）：旧版把 & 直接替换成
+    空串，'\quad&x<0' 会粘连成 '\quadx<0'（未定义命令，xelatex 报错且 EPUB
+    alttext/MathML、md、tex 三格式同损）。改为替换为**空格**：既去掉对位符语义，
+    又不制造命令粘连（失败方向：只多一个空格，不会吃字符）。
+    '\\&'（换行+对位）的 & 仍保护为字面 \&，不参与替换。"""
     latex = re.sub(r"(?<!\\)\\&", "\x00AMP\x00", latex)
-    latex = latex.replace("&", "")
+    latex = latex.replace("&", " ")
     return latex.replace("\x00AMP\x00", "\\&")
 
 

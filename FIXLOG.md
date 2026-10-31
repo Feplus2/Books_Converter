@@ -2805,3 +2805,50 @@
 - **测试**：tests/test_bca_image_tools.py（20）+ test_bca_table_fallback.py（18）+ test_stage3_image_render.py（9）；
   全量 48 文件测试链绿。
 - **状态**：能力落地（2026-10-31）；izuno p2/hanyu p116 等数据应用见 C2-C/T2 任务。
+
+## 病例 104｜TeX 数学导出两处根因：多重/畸形 \tag + 对齐 & 删成空串（task-10，2026-10-31）
+
+- **现象（math-stress 压测）**：qft 40 处、gaoshu 24 处 xelatex 编译错误。分类：qft 28 处为 MinerU
+  "双 tag"（\tag{2}\tag{2.41}，第一个是截断残片、第二个才是印刷编号）触发 amsmath Multiple tag；
+  gaoshu 7 处畸形 \tag（未闭合 / 内含 \(...\)）吞掉后续数学；另有导出层 bug：\quad&x<0 的
+  对齐 & 被 \_strip_alignment_amp 删成空串 → \quadx<0（未定义命令，且 EPUB alttext/MathML/md/tex 同损）。
+- **修法**：① \_scan_math_tags/\_sanitize_math_tags（stage3_export.py，嵌套/转义/未闭合容错）——多个 tag
+  **只留最后一个完整 tag**（与印刷编号一致），畸形整条删除，单个正常 tag 原样；接入 \_clean_latex 与
+  \_tex_math_sanitize（md/tex/alttext 同源）。② stage3_epub.\_strip_alignment_amp 的 & 由删空串改为
+  **替换为空格**（\& 仍保护为字面）。
+- **验证**：qft 错误 **40→12**（Multiple tag 清零，tag 总数 1384→1356，保留 \tag{2.41}/\tag{3.174} 等印刷号）；
+  gaoshu 错误 **24→0**（两遍 rc=0；畸形 tag 238→231；\quadx 归零）；页数/缺字符不变（qft 453、gaoshu 650，
+  Missing char 0）；剩余 qft 12 错误逐字同旧 tex（Stage1 输入缺陷：empty \tag 公式/\left 缺分隔符/Double superscript），
+  挂账不修。jixie 的 # 未转义/双下标同属 Stage1 边界外挂账。
+- **测试**：tests/test_stage3_tex_math_sanitize.py 20 例（&→空格/\& 保留/单 tag 不动/多重留最后/畸形删/
+  混合/幂等/双反斜杠不误判/md-tex 端到端）全绿；AGENTS 链与导出/表格相关测试全绿。
+- **状态**：已修复（2026-10-31）；策略 B 由 Lead 拍板。
+
+## 病例 105｜md/TeX 表格 colspan/rowspan 展开 + 表内嵌图可见化（task-8，2026-10-31）
+
+- **现象**：① 合并单元格表在 md/TeX 侧行列错位（hanyu 27 张表中 10 张列数不一致；p372/363 等
+  rowspan 组在 md 里错列），根因 \_walk 表格分支逐 tr 逐 cell 只取文本、丢弃 colspan/rowspan；
+  ② jixie 表内嵌图 533 张在 md/TeX 100% 静默丢失（EPUB 保留），FIXLOG 046 所述"外置独立插图"实际未实现。
+- **修法**（stage3_export.py，只动表格区）：\_table_cell_span/\_table_cell_text/\_table_cell_images/
+  \_expand_table_grid；\_walk 表事件改为 (table, rows, images)。口径 A（Lead 拍板）：colspan 锚点格放文本、
+  右侧置空；rowspan 锚点格放文本、下方置空；行数=tr 数（越界裁到表尾）；展开后非空文本多重集与旧口径
+  不一致则回退旧口径（失败方向=不变）。P1：单元格保留可见占位（alt 优先/缺省 [图]），md 表后
+  ![](images/…)、TeX 表后 \includegraphics（有 alt 补 \caption*）；图片走既有 \_copy_images。
+- **验证**：hanyu md 26 表块 0 列不一致（修前 10 张不一致），9/9 目标表逐格 == 页图期望；TeX 26 longtable
+  0 列不一致；表格区段字符多重集前后完全相同（纯位置重排）；jixie 533/533 表内图 → 占位+表后引用，
+  md/tex 图片引用 889=356+533；hanyu xelatex 两遍 435 页/Missing 0/Overfull 38（前 tex 对照同为 38，
+  非本次引入）；EPUB 未变（sha256 一致）。
+- **测试**：tests/test_stage3_export_table_spans.py（11）+ test_stage3_export_table_images.py（6）新增；
+  stage3_export/style_channel 等 165 例全绿；test_style_channel 增加"表格 pipe/空单元格属结构记号"归一
+  （转义 \\| 仍是内容）。
+- **状态**：完成（2026-10-31）。
+
+## 病例 106｜BCA 读 JSON 不容忍 UTF-8 BOM（run_hanyu 会话文件，2026-10-31）
+
+- **现象（image-cap task-9 发现）**：_regress/agent-runs/bca-b-001/run_hanyu/bca_session.json 带 UTF-8 BOM，
+  未显式传 --pdf 的 BCA 调用在 \_load_pdf_from_session 读 session 时 json 解析失败（整个工具报错）。
+- **根因**：bca/context.py 的 \_read_json 固定 encoding="utf-8"，Python json 遇 BOM 直接 JSONDecodeError。
+- **修法**：\_read_json 改 encoding="utf-8-sig"（有 BOM 去 BOM，无 BOM 行为不变；写盘仍 utf-8 无 BOM）。
+- **测试**：tests/test_bca_context_bom.py 新增 3 例（BOM json 可读 / 带 BOM session 的 ctx 能解析 pdf 路径 / 普通
+  json 不受影响）全绿。
+- **状态**：已修复（2026-10-31）。
