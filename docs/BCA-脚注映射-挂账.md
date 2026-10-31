@@ -82,3 +82,43 @@ marker 出现处（text/title block id, 页, 字符位置）
   `marker ↔ 注文编号绑定 + 可点击链接`仍挂账（本轮只解决「注文形态」，未做映射）。
 - 依赖：先完成规则层修复（B）或产品化决策；若做，建议单独一轮（涉及渲染契约/链接，改动面中等）；
 - 预期收益：**EPUB 脚注从「有内容无链接/偶发错配」变成「可点击、可验收」**，是 BCA 展示「读得懂书」的高价值场景。
+
+## 8. 本轮实施口径（2026-10-31 晚，用户批准启动专项）
+
+> 目标：把“marker ↔ 注文绑定”做成可验收的数据层能力；先工具 + 渲染 + 审计，再挑真书试点。
+> 失败方向：无 binding 文件 = 旧行为；证据不足不绑定；任何写操作 dry_run + 备份 + 回滚。
+
+### 8.1 新 artifact：footnote_bindings.json（workdir 根目录，可选）
+
+JSON 结构（version/bindings/unbound/notes_unreferenced）：
+
+- bindings[]: marker_block_id, page, marker, note_block_id, confidence(high|medium|low), evidence{kind: same_page|numbering|endnote|page_image, detail}
+- unbound[]: marker_block_id, page, marker, reason
+- notes_unreferenced[]: note block ids
+
+- 不修改 popo 正文内容；只新增“链接映射”数据。无文件 = 走现有规则（同页贪心配对）。
+- 多 marker 可指向同一注文（同前注）；一个 marker 只能有一个目标。
+- 渲染层只消费 binding，不猜。
+
+### 8.2 工具面（bca/footnote_tools.py，只读优先）
+
+| 工具 | 说明 |
+|---|---|
+| footnote_inventory | 清点 marker（块 id/页/形态/上下文/当前规则是否已链）与注文（页脚注/章末/书末；块 id/页/编号）；返回结构化清单 |
+| footnote_candidates | 为 marker 生成候选注文：同页 + 编号连续 + 注文开头编号 + 上下文/页图证据；给 confidence；只读 |
+| footnote_bind | 校验 binding 批次（marker 存在、注文存在、id 合法、无重复/冲突）→ dry_run 展示 → 真写 footnote_bindings.json（备份旧文件 + 审计） |
+| footnote_audit | 检查链接图：marker 无目标 / 目标不存在 / 重复绑定冲突 / 未引用注文 / 渲染产物链接覆盖（可选） |
+| endnote_pair | 章末/书末注专用：按编号 + 注释节文本配对，跨页允许 |
+
+### 8.3 渲染层
+
+- stage3_epub：generate_epub 读取 workdir/footnote_bindings.json（不存在则 None → 旧行为）；_render_popo_body 用 binding 生成 noteref/回链（含标题内 marker，补 P3a 次级缺口）。
+- stage3_export：md 的 [^id] 引用与定义按 binding；TeX 保持 footnote 自动编号，章末/书末注用列表，不造跨页链接。
+- exam：可选 footnote_link_audit prop（覆盖率/悬空/重复/未引用；失败方向=少报）；本轮优先数据层 audit。
+
+### 8.4 验收样例（试点书）
+
+- defend：章末/书末注 26 条 + 前后页 9 条（注文已是 page_footnote，仍未链接）。
+- baci：前页 7 条注文 + 标题内 ①（P3a）。
+- born：单条注释（简单正例）。
+- 回归：hanyu/liuqing/izuno 无 binding 文件时输出逐字节不变（或仅既有规则等价）。
