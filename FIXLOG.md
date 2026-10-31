@@ -2708,3 +2708,12 @@
 - **修补**（bca/format_tools.py）：_coverage_needle 对含公式块只取公式之间最长纯文本段（纯公式块返回空 needle，不参与比对，失败方向=少报）；_tex_to_text 先整段去掉 `\hspace{...}` 参数；_TEX_TITLE_RE 支持一层嵌套花括号。
 - **回归**：tests/test_bca_format_tools.py 新增 TestMathNeedle 3 例 + TestTexHspaceUnwrap 2 例；format tests 34 绿。真实书：hanyu missing epub 158→22、md 75→67、tex 276→188；标题 tex 186→12；liuqing 标题 tex 46→2、blocks tex 34→16；izuno 仍 0/0/0 consistent。剩余计数为数学/表格表示差异（后续 C5 可继续归一化，失败方向=少报）。
 - **状态**：C5-G5 完成（2026-10-31，第一轮；剩余 math/table 表示差异挂账）。
+
+## 病例 097｜PDF 书签层级倒挂（C4 评估后挂账，2026-10-31）
+
+- **现象**（A3/B 复核 low，仅 PDF 验收检查件）：hanyu 书签里每章首个 subsection 层级为 2、后续同级为 3（liuqing 同）；印刷目录层级正常，EPUB/md/tex 目录正常。
+- **根因**：TeX 用 `\chapter*`/`\subsection*` + `\addcontentsline{toc}`（星号标题不步进计数器），hyperref 自动书签层级在“每章首个 subsection”上算错，后续才回到正确值。
+- **本轮评估**：尝试显式 `\pdfbookmark[level]` + `\addtocontents{toc}{\contentsline}` 替代 addcontentsline（沙盒探针与 hanyu/izuno 实书验证）。结果：可消除倒挂，但 hyperref 对“层级跳档”的绝对 level 处理需要按每本书实际出现的标题层级做映射（hanyu 无 section 层，h2/h3/h4 实际是 chapter/subsection/subsubsection 三级；直接固定映射会丢/压平书签），且 TeX 标题 golden/tests 需整体更新；收益仅限“PDF 检查件”的导航面板。
+- **决定**：**挂账，不在 C 本轮实施**。PDF 交付物只作验收检查件（正式产品三格式 EPUB/md/TeX 的 nav/目录层级正常）；书签层级问题不影响内容/阅读。若后续要做：在 export_tex 里按全书实际标题层级生成 per-book level 映射 + golden 更新 + 真书回归，作为独立小批。
+- **证据**：_regress/a1-recon/pdfbm/*.tex|pdf 探针、本轮 hanyu/izuno 实测（恢复原实现后 74/34/103 条书签与修复前一致）；实验代码已 revert（stage3_export.py 回到 HEAD）。
+- **状态**：挂账（C4 评估完成，2026-10-31）。
