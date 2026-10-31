@@ -847,6 +847,164 @@ def _insert_visual_block(pages: dict, page: int, new_block: dict) -> None:
     blocks.append(new_block)
 
 
+# C5-G7/task-26（M1 窄修）：前/后页"整页图"过滤阈值。
+# 判定：popo 同页存在可渲染的 image 块（asset 可解析）且 bbox 归一化面积
+# ≥ FULL_PAGE_IMAGE_COVER（覆盖页面 ≥90%）→ 该页优先 popo-only 内容，
+# content_list 同页 text/image/title/table 项中与整页图 bbox 覆盖比例
+# ≥ FULL_PAGE_ITEM_OVERLAP 的视为重复/碎片（如圣殿 P4/P5 OCR 标题、P5 局部图碎片）。
+# 失败方向=不动作：无 asset/bbox 非法/覆盖不足 -> 该页完全保持旧行为。
+_FULL_PAGE_IMAGE_COVER = 0.90
+_FULL_PAGE_ITEM_OVERLAP = 0.5
+_FULL_PAGE_FILTER_TYPES = ("text", "paragraph", "title", "image", "table")
+
+
+def _norm_page_bbox(value):
+    """bbox（0..1 或 0..1000 两种来源）-> 归一化 0..1 四元组；非法返回 None。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        nums = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in nums):
+        return None
+    # 0..1 输入 -> 已是归一化；0..1000 输入 -> 除以 1000
+    scale = 1.0 if all(abs(v) <= 1.001 for v in nums) else 1000.0
+    vals = [v / scale for v in nums]
+    if vals[2] <= vals[0] or vals[3] <= vals[1]:
+        return None
+    return vals
+
+
+def _bbox_covered_ratio(inner, outer):
+    """inner bbox 被 outer bbox 覆盖的面积比例（0..1）。"""
+    x0 = max(inner[0], outer[0])
+    y0 = max(inner[1], outer[1])
+    x1 = min(inner[2], outer[2])
+    y1 = min(inner[3], outer[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = (x1 - x0) * (y1 - y0)
+    area = (inner[2] - inner[0]) * (inner[3] - inner[1])
+    return inter / area if area > 0 else 0.0
+
+
+def _norm_bbox_key(value):
+    """bbox -> 0..1000 整数四元组（同源 bbox 对齐用）；非法返回 None。"""
+    bbox = _norm_page_bbox(value)
+    if bbox is None:
+        return None
+    return tuple(int(round(v * 1000)) for v in bbox)
+
+
+def _full_page_popo_image_bboxes(popo_blocks, ranges, workdir):
+    """page -> [整页 image 块归一化 bbox]（仅 type=image 且 asset 可渲染的块）。
+
+    整页判据：bbox 面积 ≥ _FULL_PAGE_IMAGE_COVER。失败方向=不动作：
+    workdir 为空、asset 不可用、bbox 非法 -> 该块不计入（页面保持旧行为）。
+    """
+    if not workdir or not popo_blocks:
+        return {}
+    out = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        page = block.get("page")
+        if not _is_int_value(page):
+            continue
+        if not any(start <= page <= end for start, end in ranges):
+            continue
+        bbox = _norm_page_bbox(block.get("bbox"))
+        if bbox is None:
+            continue
+        if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) < _FULL_PAGE_IMAGE_COVER:
+            continue
+        if not _popo_asset_path(block, workdir):
+            continue
+        out.setdefault(page, []).append(bbox)
+    return out
+
+
+def _filter_full_page_content_list(pages, popo_blocks, ranges, workdir):
+    """前/后页含整页 popo image 时，过滤 content_list 同页重复项。
+
+    M1 修复（task-26）：前/后页 EPUB 渲染走 Stage1 content_list，而 popo 已注入
+    整页 image 资产（如圣殿 P4/P5 艺术扉页）时，content_list 同页的 OCR 标题文字/
+    局部图碎片会与整页图重复。这里对被整页图覆盖的 content_list text/image 项做
+    过滤，并把 popo 同页、落在整页图 bbox 之外的真实 text/title 块补回（保持内容
+    不丢）。失败方向=不动作：无整页图/asset 不可用/bbox 非法 -> 该页不变。
+
+    Returns:
+        (filtered_count, added_text_count)
+    """
+    full = _full_page_popo_image_bboxes(popo_blocks, ranges, workdir)
+    if not full:
+        return 0, 0
+
+    filtered = 0
+    added = 0
+    for page, bboxes in full.items():
+        items = pages.setdefault(page, [])
+        kept = []
+        for item in items:
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            if item.get("type") not in _FULL_PAGE_FILTER_TYPES:
+                kept.append(item)      # 页脚注/页眉等不参与过滤（内容不丢）
+                continue
+            bbox = _norm_page_bbox(item.get("bbox"))
+            if bbox is None:
+                kept.append(item)      # bbox 不可判 -> 保持（失败方向=不动作）
+                continue
+            covered = max(_bbox_covered_ratio(bbox, fb) for fb in bboxes)
+            if covered >= _FULL_PAGE_ITEM_OVERLAP:
+                filtered += 1
+                continue
+            kept.append(item)
+        pages[page] = kept
+        existing_keys = {_norm_bbox_key(item.get("bbox"))
+                         for item in kept if isinstance(item, dict)}
+        # 补回 popo 同页、整页图 bbox 之外的真实文字（通常为空页/边角说明）
+        for block in popo_blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in ("text", "title"):
+                continue
+            if block.get("page") != page:
+                continue
+            content = block.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            bbox = _norm_page_bbox(block.get("bbox"))
+            if bbox is None:
+                continue
+            covered = max(_bbox_covered_ratio(bbox, fb) for fb in bboxes)
+            if covered >= _FULL_PAGE_ITEM_OVERLAP:
+                continue               # 图内文字：由整页图承载，不再重复
+            key = _norm_bbox_key(block.get("bbox"))
+            if key is not None and key in existing_keys:
+                continue               # content_list 已有同 bbox 项（不重复）
+            level = block.get("level")
+            new_block = {
+                "type": "title" if block.get("type") == "title" else "text",
+                "text": content,
+                "bbox": list(block.get("bbox")),
+                "page_idx": page - 1,
+                "_idx": "",
+                "source_id": block.get("source_id", ""),
+                "_popo_id": block.get("id"),
+                "_bca_page_text": "popo:{}".format(block.get("id")),
+            }
+            if new_block["type"] == "title":
+                new_block["text_level"] = level if _is_int_value(level) else 1
+            _insert_visual_block(pages, page, new_block)
+            if key is not None:
+                existing_keys.add(key)
+            added += 1
+    return filtered, added
+
+
 def _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir: str) -> int:
     """前页/后页渲染补入 popo-only 视觉块（image 块 / 表格图片兜底）。
 
@@ -1840,6 +1998,10 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
     渲染（izuno p2 肖像在扉页区间即属此类）。只新增视觉块，不动既有块。
 
     只在 structure 的 front/back matter 页范围生效（body 已走 popo 路径）。
+
+    M1（task-26）窄修：若前/后页 popo 存在可渲染的整页级 image 块（bbox 覆盖
+    页面 ≥90%），该页优先 popo-only 内容——过滤 content_list 同页 text/image
+    重复项与局部碎片，并补回整页图 bbox 之外的真实文字；无整页图时行为不变。
     """
     ranges = []
     for key in ("front_matter", "back_matter"):
@@ -1858,6 +2020,14 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
 
     def _in_ranges(pg: int) -> bool:
         return any(ps <= pg <= pe for ps, pe in ranges)
+
+    # M1：整页 popo image 页优先 popo-only 内容（先过滤 content_list 重复项，
+    # 再补回整页图之外的 popo 真实文字；无整页图页完全不动）。
+    filtered_page_items = 0
+    added_page_text = 0
+    if workdir:
+        filtered_page_items, added_page_text = _filter_full_page_content_list(
+            pages, popo_blocks, ranges, workdir)
 
     def _bbox_key(value):
         if not isinstance(value, (list, tuple)) or len(value) != 4:
@@ -1919,13 +2089,17 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
                 block["text_level"] = level
                 retyped += 1
     added_visual = _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir)
+    if filtered_page_items:
+        logger.info(f"  前后页整页图过滤(content_list): {filtered_page_items} 项"
+                    f"（M1 重复标题/碎片；补回 popo 文字 {added_page_text} 块）")
     if changed:
         logger.info(f"  前后页文本同步(popo): {changed} 块采用已修正内容")
     if retyped:
         logger.info(f"  前后页标题对齐(popo): {retyped} 块按 title 渲染")
     if added_visual:
         logger.info(f"  前后页图片/表格兜底补入(popo): {added_visual} 块")
-    return changed + retyped + added_visual
+    return (changed + retyped + added_visual
+            + filtered_page_items + added_page_text)
 
 
 def _render_pages_html(

@@ -3023,3 +3023,11 @@
 - **验证**：新增 2 例（同秒两次 remove 两个文件内容完整；预置归档不被覆盖），test_bca_mutate_tools 66 OK、contract 28 OK。
 - **状态**：完成（commit 见 git log），圣殿已补写的 supplement 归档保留、不丢证据。
 - **追记（task-27）**：圣殿 round3 supplement 9 条已由插入前快照 20261101-013210-f047 回填完整 block 字段（与 live 记录同源字段，content/type/page 逐字未改；旧 4 字段版本备份为 .before-backfill），main 2 + supplement 9 = 11 块与 popo 差异核对一致。
+
+## 病例 116｜EPUB 前后页“整页图优先”过滤（圣殿 M1，2026-11-01）
+
+- **现象**：圣殿 EPUB front_03（P4/P5 艺术扉页）在补入整页图后，仍残留重复 OCR 标题文字（圣殿/1959–1961/张向持 著/959-1961…）与 p004_img 局部图碎片。
+- **根因**：前后页渲染走 Stage1 content_list，L2 只归档了 popo 块；content_list 同页 OCR 文字/碎片未被过滤。
+- **修复**（stage3_epub.py，窄）：前/后页渲染新增“整页图优先”——popo 同页存在可渲染 image 块（bbox 归一化面积 ≥90%）时，过滤 content_list 同页 text/image/title/table 中与整页图 bbox 覆盖 ≥50% 的重复项/碎片，并补回整页图 bbox 之外的真实 popo 文字；page_footnote 不参与过滤（内容不丢）。无整页图/asset 不可用/bbox 非法/无 workdir → 完全保持旧行为（失败方向=不动作）。
+- **验证**：新增 tests/test_stage3_front_page_filter.py 9 例（正反例/90% 边界/失败方向）；圣殿仅 front_03 变化（重复文字与碎片清除、两整页图在、其余 13 xhtml 逐字不变、nav 41、validate 0 issues）；hanyu/liuqing/izuno 回归 xhtml/图片/nav 不变（字节差为 EPUB 生成器非确定性）。
+- **状态**：完成（未提交源码前 Lead 已亲验 front_03 无重复标题/碎片；另行安排独立复核）。
