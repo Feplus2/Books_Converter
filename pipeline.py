@@ -127,6 +127,39 @@ class _ErrCapture(logging.Handler):
             _ErrCapture.first = record.getMessage()
 
 
+def _load_existing_translations(work_dir):
+    """未传 --translate 时读取已有 <workdir>/translations.json（FIXLOG 123）。
+
+    背景：md/tex 导出层一直按磁盘 translations.json 决定译语，而 EPUB 只在本次
+    跑 Stage 4 时才有 translations → 同一次运行 EPUB 原文 / MD·TeX 译文不一致。
+    用户 2026-11-01 拍板：三格式统一译文。
+    返回 {key: 译文} 或 None（无文件/空/损坏 → 不动作，保持原文输出）。
+    """
+    import json as _json_tr
+    path = Path(work_dir) / "translations.json"
+    if not path.is_file():
+        return None
+    try:
+        raw = _json_tr.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    inner = raw.get("translations")
+    if isinstance(inner, dict) and inner:
+        return inner
+    return None
+
+
+def _epub_langs(export_lang, has_trans):
+    """EPUB 语言决策（与 stage3_export.export_book 同口径，病例 062 用户裁定）。"""
+    if export_lang == "both" and has_trans:
+        return ["orig", "trans"]
+    if export_lang == "orig" or not has_trans:
+        return ["orig"]
+    return ["trans"]
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Books_Converter — PDF 转 EPUB 智能转换工具",
@@ -340,6 +373,17 @@ def main():
                 sys.exit(1)
             pw.complete_stage(1, f"{s1_name} (缓存)", 0)
 
+        # 记录本次运行使用的 Stage1 引擎（FIXLOG 121）：md/TeX 导出在双缓存书
+        # 需要按本次引擎选 content_list/images，否则选错缓存会丢图。
+        try:
+            import json as _json_stage1
+            (work_dir / "stage1_engine.json").write_text(
+                _json_stage1.dumps({"engine": engine,
+                                    "source": "cache" if args.skip_mineru else "parse"},
+                                   ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
         # ═══ Stage 2: 结构分析（Hybrid / VLM-Structure） ═══════════════
         structure = None
         if not args.skip_deepseek:
@@ -419,6 +463,15 @@ def main():
                 translations = None
             stage_times["翻译"] = time.time() - t0
             pw.complete_stage(3, "翻译", stage_times["翻译"])
+        else:
+            # FIXLOG 123：未传 --translate 但已有 translations.json → 三格式统一译文
+            # （md/tex 导出层早已按磁盘文件出译文；EPUB 旧逻辑只在本次 Stage4 才有
+            #  translations，导致同一次运行 EPUB 原文 / MD·TeX 译文不一致）。
+            translations = _load_existing_translations(work_dir)
+            if translations is not None:
+                logger.info(
+                    f"检测到已有 translations.json（{len(translations)} 条译文）："
+                    f"三格式统一按 --export-lang={args.export_lang} 输出")
 
         # ═══ Stage 3: EPUB 生成 ════════════════════════════════════
         pw.update_stage(s_epub, "EPUB 生成", "渲染章节 HTML、构建嵌套 TOC、打包...")
@@ -432,21 +485,17 @@ def main():
             meta = structure.get("metadata", {})
             title_orig = meta.get("title") or book_name
             has_trans = translations is not None
-            if args.export_lang == "both" and has_trans:
-                epub_langs = ["orig", "trans"]
-            elif args.export_lang == "orig" or not has_trans:
-                epub_langs = ["orig"]
-            else:  # auto/trans：有译文出译文
-                epub_langs = ["trans"]
+            epub_langs = _epub_langs(args.export_lang, has_trans)
+            trans_lang_resolved = args.translate or "zh"
             from stage3_export import LANG_SUFFIX
-            suf = LANG_SUFFIX.get(args.translate or "", args.translate or "")
+            suf = LANG_SUFFIX.get(trans_lang_resolved, trans_lang_resolved)
             epub_paths: list[Path] = []
             for elang in epub_langs:
                 if elang == "trans":
                     # 译文版：展示标题/正文用译文，元数据语言=目标语言
                     meta_t = {**meta,
                               "title": meta.get("title_zh") or title_orig,
-                              "language": args.translate or meta.get("language", "zh")}
+                              "language": trans_lang_resolved}
                     ep = generate_epub(
                         book_name, mineru_info, {**structure, "metadata": meta_t},
                         str(work_dir), pdf_path=str(pdf_path),
@@ -525,7 +574,7 @@ def main():
                         str(work_dir), extra_formats,
                         md_split=args.md_split, md_dialect=args.md_dialect,
                         tex_full=args.tex_full, export_lang=args.export_lang,
-                        trans_lang=args.translate or "zh",
+                        trans_lang=args.translate or "zh", engine=engine,
                         progress=lambda d, f=None: pw.update_stage(s_epub, "EPUB 生成", d, f),
                     )
                     for fmt, paths in produced.items():

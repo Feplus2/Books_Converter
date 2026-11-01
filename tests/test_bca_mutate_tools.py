@@ -329,11 +329,11 @@ class StructureToolsTest(BcaToolTestCase):
         })
 
 
-# ── backup / snapshot(action=diff|rollback|list) ───────────────
+# ── snapshot(action=create|diff|rollback|list) ─────────────────
 
 class SafetyToolsTest(BcaToolTestCase):
-    def test_backup_creates_snapshot_and_manifest(self):
-        result = self.ok("backup", {"label": "手动基线"})
+    def test_create_snapshot_and_manifest(self):
+        result = self.ok("snapshot", {"action": "create", "label": "手动基线"})
         snapshot_dir = Path(result["dir"])
         self.assertTrue(snapshot_dir.is_dir())
         self.assertEqual(snapshot_dir.parent, self.backups_dir())
@@ -353,21 +353,33 @@ class SafetyToolsTest(BcaToolTestCase):
                              hashlib.sha256(copied.read_bytes()).hexdigest())
         self.assertEqual(result["created"], manifest["created"])
 
-    def test_backup_rejects_escape_and_missing(self):
+    def test_create_rejects_escape_and_missing(self):
         for files in (["../outside.json"],
                       [str(self.base / "outside.json")],
                       ["missing.json"]):
             with self.subTest(files=files):
-                self.bad("backup", {"files": files})
+                self.bad("snapshot", {"action": "create", "files": files})
         self.assert_no_writes()
 
-    def test_backup_custom_files(self):
-        result = self.ok("backup", {"files": ["structure.json"]})
+    def test_create_custom_files(self):
+        result = self.ok("snapshot", {"action": "create", "files": ["structure.json"]})
         self.assertEqual([f["name"] for f in result["files"]], ["structure.json"])
+
+    def test_create_records_action_audit(self):
+        result = self.ok("snapshot", {"action": "create", "label": "审计口径"})
+        self.assertEqual(result["action"], "create")
+        records = [json.loads(line) for line in
+                   (self.base / "bca_actions.jsonl").read_text(
+                       encoding="utf-8").splitlines()]
+        record = next(r for r in records
+                      if r.get("tool") == "snapshot"
+                      and (r.get("params") or {}).get("action") == "create")
+        self.assertEqual(record["extra"]["snapshot"], result["snapshot"])
+        self.assertEqual(record["params"]["label"], "审计口径")
 
     def test_rollback_dry_run_then_restore(self):
         original = self.read_structure()
-        snapshot = self.ok("backup", {"label": "改前"})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create", "label": "改前"})["snapshot"]
         self.ok("structure_set", {
             "updates": [{"path": "toc_entries[0].text", "value": "改坏的标题"}],
             "reason": "制造改动",
@@ -395,7 +407,7 @@ class SafetyToolsTest(BcaToolTestCase):
         self.assertIn("rollback", log)
 
     def test_rollback_rejects_corrupt_snapshot(self):
-        snapshot = self.ok("backup", {})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create"})["snapshot"]
         snapshot_file = self.backups_dir() / snapshot / "structure.json"
         snapshot_file.write_bytes(snapshot_file.read_bytes() + b"tampered")
         before = self.structure_bytes()
@@ -408,7 +420,7 @@ class SafetyToolsTest(BcaToolTestCase):
         self.bad("snapshot", {"action": "rollback", "snapshot": "../outside"})
 
     def test_diff_report_latest_and_changed_paths(self):
-        snapshot = self.ok("backup", {"label": "diff 基线"})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create", "label": "diff 基线"})["snapshot"]
         empty = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         self.assertEqual(empty["count"], 0)
         self.assertEqual(empty["changes"], [])
@@ -444,7 +456,7 @@ class SafetyToolsTest(BcaToolTestCase):
                 "contd": -1, "image": -1,
             })
         _write_json(self.workdir / "popo_blocks.json", blocks)
-        snapshot = self.ok("backup", {})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create"})["snapshot"]
         # 删 id=3（下标 2）→ id 4/5/6 整体前移；再改 id=6 的 level
         self.ok("popo_remove", {
             "ids": [3], "reason": "测试删块", "evidence": "测试", "dry_run": False,
@@ -472,7 +484,7 @@ class SafetyToolsTest(BcaToolTestCase):
         self.assertEqual(changed["after"], "2")
 
     def test_diff_report_keyed_list_added_and_removed(self):
-        snapshot = self.ok("backup", {})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create"})["snapshot"]
         blocks = self.read_popo()
         phantom = next(b for b in blocks if b["id"] == 3)
         remaining = [b for b in blocks if b["id"] != phantom["id"]]
@@ -505,7 +517,7 @@ class SafetyToolsTest(BcaToolTestCase):
             {"id": 1, "content": "b"},
         ]
         _write_json(self.workdir / "popo_blocks.json", duplicate)
-        snapshot = self.ok("backup", {})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create"})["snapshot"]
         duplicate[1]["content"] = "B"
         _write_json(self.workdir / "popo_blocks.json", duplicate)
         report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
@@ -516,7 +528,7 @@ class SafetyToolsTest(BcaToolTestCase):
     def test_diff_report_non_json_file(self):
         binary = self.workdir / "notes.bin"
         binary.write_bytes(b"\x00\x01\x02")
-        snapshot = self.ok("backup", {"files": ["notes.bin"]})["snapshot"]
+        snapshot = self.ok("snapshot", {"action": "create", "files": ["notes.bin"]})["snapshot"]
         binary.write_bytes(b"\x03\x04\x05")
         report = self.ok("snapshot", {"action": "diff", "snapshot": snapshot})
         self.assertEqual(report["count"], 1)
@@ -1207,7 +1219,7 @@ class SnapshotListTest(BcaToolTestCase):
         self.assertIsNone(empty["latest"])
         self.assertTrue(Path(empty["root"]).name == "backups")
 
-        created = self.ok("backup", {"label": "list 测试"})
+        created = self.ok("snapshot", {"action": "create", "label": "list 测试"})
         listing = self.ok("snapshot", {"action": "list"})
         self.assertEqual(listing["count"], 1)
         self.assertEqual(listing["latest"], created["snapshot"])
@@ -1219,9 +1231,21 @@ class SnapshotListTest(BcaToolTestCase):
 
     def test_snapshot_action_and_param_validation(self):
         for params in ({"action": "nope"}, {"action": "diff", "dry_run": True},
-                       {"action": "list", "snapshot": "x"}, {"action": 1}):
+                       {"action": "list", "snapshot": "x"}, {"action": 1},
+                       {"action": "create", "snapshot": "x"},
+                       {"action": "create", "dry_run": True},
+                       {"action": "diff", "label": "x"},
+                       {"action": "diff", "files": ["structure.json"]},
+                       {"action": "rollback", "snapshot": "x",
+                        "files": ["structure.json"]},
+                       {"action": "list", "label": "x"}):
             with self.subTest(params=params):
                 self.bad("snapshot", params)
+
+    def test_legacy_backup_name_removed(self):
+        """2026-11-01 工具合并：backup 并入 snapshot(action=create)，旧名必须消失。"""
+        result = self.bad("backup", {})
+        self.assertIn("未知工具", result["error"])
 
 
 # ── popo_update op=update|unescape（第 5 场合并）────────────────

@@ -14,7 +14,7 @@
 
 ```
 diagnose(改前) → strategy.detect(取证) → dry_run 预演
-   → backup(写前快照) → apply(工具) → snapshot(action=diff)
+   → snapshot(action=create, 写前快照) → apply(工具) → snapshot(action=diff)
    → render_outputs(formats=[epub] 或 [epub,md,tex]，一次调用防 md/tex 过期)
    → compare_epub_text(内容不丢不变量) → check_format_consistency(三格式一致)
    → verify(exam 改前/改后验收，可选) → ACCEPT / snapshot(action=rollback)+ESCALATE
@@ -24,6 +24,9 @@ diagnose(改前) → strategy.detect(取证) → dry_run 预演
 > diff_report/render_epub/refresh_exports/rollback/popo_unescape，已迁移到
 > snapshot(action=diff|rollback)、render_outputs(formats=[...])、popo_update(op="unescape")；
 > diagnose/verify/compare_epub_text/check_format_consistency 语义不同，按质量优先保持独立。
+>
+> 2026-11-01 工具合并 35→30：本闭环的写前快照从旧 backup 工具改为 snapshot(action="create")，
+> 其余不变。
 
 预算/停止/升级规则（v0 硬编码，可配置）：
 - `max_tool_calls`（默认 40）、`max_seconds`（默认 900）、`max_api_calls=0`（本场零 API）；

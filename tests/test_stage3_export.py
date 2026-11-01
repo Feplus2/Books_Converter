@@ -64,7 +64,8 @@ class TestTex(unittest.TestCase):
         self.assertIn("\\footnote{参见《某书》第 7 页。}", tex)          # 内联脚注
         self.assertIn("含 \\& 符号 \\& 特殊\\%字符", tex)               # 特殊字符转义
         self.assertIn("\\begin{figure}[H]", tex)            # 图片精确就位不漂移
-        self.assertIn("\\includegraphics[width=\\linewidth]{images/p0033_0.png}", tex)
+        self.assertIn("\\includegraphics[width=\\linewidth,height=0.92\\textheight,"
+                      "keepaspectratio]{images/p0033_0.png}", tex)
         self.assertIn("\\begin{longtable}", tex)
         self.assertIn("\\toprule", tex)
 

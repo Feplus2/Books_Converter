@@ -1117,6 +1117,55 @@ def test_anchor_strips_html_tags():
     assert m is not None and m[1] == 1
 
 
+# ────────────────────────────────────────────────────────────────
+# D6（病例：批 3 c03）：PaddleOCR 目录页整页合并块 / 点线引导行
+# ────────────────────────────────────────────────────────────────
+
+def test_find_toc_page_by_dot_leader_density():
+    """无"目录"标题行，但点线引导行密度高 → 识别为目录页（c03 形态）。"""
+    from stage2_common import _find_toc_page
+    pages = {
+        2: "导言\n19\n这本书记录了自毛泽东逝世后中国的政治斗争。",
+        29: ("第一章 破冰—走出毛泽东的阴影……1\n"
+             "第一节 中国改革的初始状态……1\n"
+             "第二节 继承人位置的争夺节胜利……30\n"
+             "第三节 邓小平力破“两个凡是”……60\n"
+             "第四节 真理标准大讨论的曲曲折折……79\n"
+             "第五节 政治路线的大转变……93"),
+        30: "禁书网 http://www.bannedbook.org/ 禁片禁闻网大陆直连：http://tiny.cc/meyarw",
+    }
+    assert _find_toc_page(pages) == 29
+
+
+def test_find_toc_page_dot_density_negative():
+    """点线行太少/占比较低的正文页不误判（失败方向=不动作）。"""
+    from stage2_common import _find_toc_page
+    pages = {
+        10: "本章讲了三件事。\n这是正文第一段。\n这是正文第二段。\n"
+            "《资本论》……1\n参考书目……2",
+        11: "正文继续。\n没有目录。",
+    }
+    assert _find_toc_page(pages) is None
+
+
+def test_rule_extract_dot_leaders_without_space():
+    """点线紧贴页码（无空格）的目录行也能提取（c03 形态：……1）。"""
+    from stage2_common import _rule_toc_extract
+    pages = {
+        29: ("第一章 破冰—走出毛泽东的阴影……1\n"
+             "第一节 中国改革的初始状态……1\n"
+             "第二节 继承人位置的争夺节胜利……30\n"
+             "第八章 明天—重新争论中国向何处去……495\n"
+             "第一节 世纪之交的中国状况……495"),
+    }
+    entries = _rule_toc_extract(pages, 29)
+    by = {e["text"]: e for e in entries}
+    assert by["第一章 破冰—走出毛泽东的阴影"]["page"] == 1
+    assert by["第一章 破冰—走出毛泽东的阴影"]["level"] == 2
+    assert by["第一节 中国改革的初始状态"]["level"] == 3
+    assert by["第八章 明天—重新争论中国向何处去"]["page"] == 495
+
+
 if __name__ == "__main__":
     sys.exit(1 if _run_all() else 0)
 

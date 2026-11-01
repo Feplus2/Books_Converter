@@ -774,7 +774,7 @@ def _render_page_pages(params):
     for item in raw:
         if isinstance(item, bool) or not isinstance(item, int):
             raise BcaError("pages 必须是整数数组（收到 {!r}）".format(item))
-        # 越界页（含 <1）走软失败 page_out_of_range，不在这里抛（与 pdf_text 同口径）
+        # 越界页（含 <1）走软失败 page_out_of_range，不在这里抛（与 pdf_read 同口径）
         if item in seen:
             continue
         seen.add(item)

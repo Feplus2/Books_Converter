@@ -15,7 +15,8 @@
 取证缺口：
 - epub_inspect(mode=locate)：把 popo 块/页/查询词落到 EPUB 的 xhtml 文件里，
   found=false 的块就是"产物里真丢了"的取证点（P5 脚注丢失 / P3a 残留标记）；
-- compare_epub_text：改前/改后内容是否保住（real_loss 为零即 content_preserved）。
+- compare_epub_text：改前/改后内容是否保住（real_loss 为零即 content_preserved；
+  MathML <annotation> 的 LaTeX 源码副本不参与正文比较——FIXLOG 120）。
 
 匹配口径：文本去标签、还原实体、压掉全部空白后做子串匹配（ASCII 大小写不敏感）；
 title 块与 nav 节点文本做前缀/包含匹配，两侧都 ≥6 字才做（防误配）。
@@ -46,6 +47,9 @@ from .registry import tool
 _XHTML_SUFFIXES = (".xhtml", ".html", ".htm")
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.S | re.I)
 _TAG_RE = re.compile(r"<[^>]+>")
+#: MathML annotation（LaTeX 源码副本，阅读器不显示）：正文比较/定位/段落抽取时剔除，
+#: 否则数学书会把它当正文（FIXLOG 120：gaoshu compare_epub_text 曾报 265k→605k 假差）。
+_ANNOTATION_RE = re.compile(r"<annotation\b[^>]*>.*?</annotation\s*>", re.S | re.I)
 _WHITESPACE_RE = re.compile(r"\s+")
 #: 段落抽取：p / h1-6 / li / td / th（契约口径）
 _PARA_RE = re.compile(r"<(p|h1|h2|h3|h4|h5|h6|li|td|th)\b[^>]*>(.*?)</\1\s*>",
@@ -171,7 +175,10 @@ def _read_epub(path):
             raws = {}
             for name in names:
                 try:
-                    raws[name] = zf.read(name).decode("utf-8", errors="replace")
+                    raw = zf.read(name).decode("utf-8", errors="replace")
+                    # FIXLOG 120：剔除 MathML annotation（LaTeX 源码副本，阅读器不显示），
+                    # 否则数学书 compare/定位会把源码算成正文（假 missing/added）。
+                    raws[name] = _ANNOTATION_RE.sub(" ", raw)
                 except KeyError:  # 理论上不会发生（namelist 与 read 不一致）
                     continue
     except zipfile.BadZipFile as exc:
@@ -383,6 +390,8 @@ _COMPARE_NOTE = (
     "（只改显示形态，如 ^{26}→<sup>26</sup>、标题富化，不算丢失，配对记入 display_changes）；"
     "否则 real_loss。added 同理（出现在 before 正文里 -> boundary，否则 real_added，"
     "合法恢复内容不判失败；与 missing 配成 display_change 的 added 段不再列出）。"
+    "MathML annotation（<annotation encoding=\"application/x-tex\"> 的 LaTeX 源码副本，"
+    "阅读器不显示）不计入正文文本；"
     "5-gram 是压白正文字符的 5 字滑窗多重集差；"
     "content_preserved 只看 real_loss 是否为零，added/display_change 不判失败。"
 )

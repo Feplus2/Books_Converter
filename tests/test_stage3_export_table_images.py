@@ -85,6 +85,36 @@ def _tex_rows(tex: str) -> list:
     return rows
 
 
+class TestImageCaptionDedupe(unittest.TestCase):
+    """FIXLOG 122：图 alt 与图注段同文时，TeX 不再重复出图题（EPUB 不受影响）。"""
+
+    def test_tex_drops_caption_alt_duplicate(self):
+        unit = {"kind": "chapter", "title": "第三章 测试", "subs": [],
+                "parts": ['<img src="images/a.jpg" alt="图 1-1 抗辩的分类"/>'
+                          '<p class="no_indent"><small>图 1-1 抗辩的分类</small></p>']}
+        tex = render_unit_tex(unit)
+        self.assertEqual(tex.count("图 1-1 抗辩的分类"), 1)
+        self.assertNotIn("\\caption*{图 1-1 抗辩的分类}", tex)
+        self.assertIn("\\includegraphics", tex)
+
+    def test_tex_keeps_caption_when_text_differs(self):
+        unit = {"kind": "chapter", "title": "第三章 测试", "subs": [],
+                "parts": ['<img src="images/a.jpg" alt="图 1-1"/>'
+                          '<p class="no_indent"><small>补充说明文字</small></p>']}
+        tex = render_unit_tex(unit)
+        self.assertIn("\\caption*{图 1-1}", tex)
+        self.assertIn("补充说明文字", tex)
+
+    def test_md_keeps_alt_for_reader(self):
+        """md 侧不改：alt 是图片替换文本，不丢可见图注。"""
+        unit = {"kind": "chapter", "title": "第三章 测试", "subs": [],
+                "parts": ['<img src="images/a.jpg" alt="图 1-1 抗辩的分类"/>'
+                          '<p class="no_indent"><small>图 1-1 抗辩的分类</small></p>']}
+        md = render_unit_md(unit)
+        self.assertIn("![图 1-1 抗辩的分类](images/a.jpg)", md)
+        self.assertIn("图 1-1 抗辩的分类", md)
+
+
 class TestTableCellImages(unittest.TestCase):
     def test_md_cell_placeholder_and_refs(self):
         md = render_unit_md(_unit(TABLE_WITH_IMGS))
@@ -108,8 +138,10 @@ class TestTableCellImages(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(len(r) == 2 for r in rows))
         self.assertIn("[图]", rows[2][1])
-        self.assertIn("\\includegraphics[width=\\linewidth]{images/a.jpg}", tex)
-        self.assertIn("\\includegraphics[width=\\linewidth]{images/b.jpg}", tex)
+        self.assertIn("\\includegraphics[width=\\linewidth,height=0.92\\textheight,"
+                      "keepaspectratio]{images/a.jpg}", tex)
+        self.assertIn("\\includegraphics[width=\\linewidth,height=0.92\\textheight,"
+                      "keepaspectratio]{images/b.jpg}", tex)
         self.assertIn("\\caption*{图1}", tex)
         self.assertLess(tex.index("{images/a.jpg}"), tex.index("{images/b.jpg}"))
 
@@ -140,7 +172,8 @@ class TestTableCellImages(unittest.TestCase):
         self.assertEqual(rows[1][13], "极限偏差")
         self.assertIn(f"![]({JIXIE_IMG})", md)
         tex = render_unit_tex(_unit(JIXIE_TABLE))
-        self.assertIn("\\includegraphics[width=\\linewidth]{" + JIXIE_IMG + "}", tex)
+        self.assertIn("\\includegraphics[width=\\linewidth,height=0.92\\textheight,"
+                      "keepaspectratio]{" + JIXIE_IMG + "}", tex)
         self.assertEqual(len(_tex_rows(tex)), 2)
 
 

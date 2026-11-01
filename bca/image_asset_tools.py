@@ -1,10 +1,12 @@
 """image_asset_tools.py — 图片资产与表格图片兜底（阶段1，2026-10-31）。
 
-工具面（4 个，全部失败方向=不动作）：
+工具面（2026-11-01 工具合并 35→30 后 3 个，全部失败方向=不动作）：
 - pdf_crop_image：真值 PDF 指定页 + 页内归一化 bbox → PNG 资产存 <workdir>/assets/；
   可多页纵向 stitch（只允许同宽拼接，宽不同 -> BcaError 不动作）。
-- popo_insert_image：插入 image 块（+ 可选 image_caption 块），
-  dry_run 默认 true / 真写前自动快照 / 审计日志 / 页码/锚点/asset 越界校验。
+- popo_insert(mode=image) 的 image 插入实现（原 popo_insert_image 工具已并入
+  mutate_tools.popo_insert；本模块只保留 insert_image_impl 实现函数，不再单独注册工具）：
+  插入 image 块（+ 可选 image_caption 块），dry_run 默认 true / 真写前自动快照 /
+  审计日志 / 页码/锚点/asset 越界校验。
 - table_fallback_mark：把 table 块（可跨页续表）按块 bbox 裁成图片资产，
   在块上写 render_as_image 标记（供阶段2渲染层三格式输出该图）；
   多块跨页时纵向 stitch 成一张资产。
@@ -546,7 +548,7 @@ def pdf_crop_image(ctx, params):
     }
 
 
-# ── 工具 2：popo_insert_image ───────────────────────────────────
+# ── mode=image 实现：insert_image_impl（原 popo_insert_image，已并入 popo_insert）──
 
 def _insert_index(blocks):
     """块表索引：by_id / id->下标 / 每页块下标 / 全书页范围。数据异常 -> BcaError。"""
@@ -776,41 +778,12 @@ def _insert_image_apply(blocks, accepted, next_id, book):
     return work, inserted
 
 
-@tool(
-    name="popo_insert_image",
-    summary="插入 image 块（asset 相对 workdir 的 PNG/JPG + page + bbox，可选 caption 生成"
-            " image_caption 块）；dry_run 默认 true、真写前快照、审计；页码/锚点/asset 越界校验，"
-            "失败方向=不动作（只改 popo_blocks，不自动重渲染）",
-    params={
-        "items": {"type": "list[{page, asset, bbox, caption?, before_id?, after_id?, position?}]",
-                  "required": True,
-                  "desc": "要插入的图片块（1..20 条）：page=1-based 页码（必填）；"
-                          "asset=workdir 内相对路径（必填，须存在且可解码）；"
-                          "bbox=页内归一化 [x0,y0,x1,y1]（必填，0..1）；"
-                          "caption=可选图注（插入 image_caption 块，关联 image=新图片块 id）；"
-                          "before_id/after_id=同页锚点块 id（二选一，与 position 互斥）；"
-                          "position=start|end（默认 end；无锚点时按该页首/尾插入）"},
-        "evidence": {"type": "str", "required": True,
-                     "desc": "证据定位（页图/PDF 哪一处证明该图应存在，写审计）"},
-        "reason": {"type": "str", "required": False,
-                   "desc": "为什么插入（写审计日志）"},
-        "dry_run": {"type": "bool", "required": False,
-                    "desc": "true 只预览不写盘（默认 true）"},
-    },
-    returns={
-        "dry_run": "bool",
-        "written": "bool：是否真写盘（全部被去重跳过时不写）",
-        "inserted": "list[{new_id, caption_id, page, asset, bbox, width, height, "
-                    "anchor:{kind, anchor_id}}]",
-        "skipped": "list[{item_index, page, asset, reason}]"
-                   "（reason=duplicate_asset_on_page：同页同 asset 同 bbox 已存在）",
-        "backup": "str|null 快照名（真写时）",
-        "backup_dir": "str 快照目录（真写时）",
-        "note": "str（全部被去重跳过时的说明）",
-    },
-    tags=("popo", "image", "write"),
-)
-def popo_insert_image(ctx, params):
+def insert_image_impl(ctx, params):
+    """popo_insert(mode=image) 的实现：插入 image 块（+ 可选 image_caption 块）。
+
+    契约（参数/返回/安全默认）见 mutate_tools.popo_insert 的工具描述；
+    本函数只做实现，从 mutate_tools.popo_insert 懒加载调用（避免循环 import）。
+    """
     items = params.get("items")
     if not isinstance(items, list) or not items:
         raise BcaError("items 必须是非空数组")
@@ -830,7 +803,7 @@ def popo_insert_image(ctx, params):
     normalized, errors = _validate_insert_items(
         ctx, blocks, by_id, id_to_index, page_indices, max_page, items)
     if errors:
-        raise BcaError("popo_insert_image 校验失败（未做任何改动）: "
+        raise BcaError("popo_insert(mode=image) 校验失败（未做任何改动）: "
                        + "；".join(errors))
 
     accepted, skipped = _skip_duplicate_images(blocks, normalized)
@@ -856,8 +829,8 @@ def popo_insert_image(ctx, params):
     write_json_atomic(ctx.popo_blocks_path, work)
     ctx.invalidate()
     ctx.record_action(
-        "popo_insert_image",
-        {"reason": reason, "evidence": evidence,
+        "popo_insert",
+        {"mode": "image", "reason": reason, "evidence": evidence,
          "new_ids": [item["new_id"] for item in inserted],
          "caption_ids": [item["caption_id"] for item in inserted
                          if item["caption_id"] is not None],

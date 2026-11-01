@@ -18,8 +18,11 @@ popo_insert / popo_insert_text。
     缺证据拒绝；通过后仍走 dry_run/快照/审计。不传该参数 = 旧行为完全不变；
 - popo_remove 先归档被移除块（archive/removed_blocks_*.jsonl，内容可找回）
   再快照、再移除；所有 id 必须存在，全量校验后 all-or-nothing；
-- popo_insert 把 Stage1 里完好、被 Stage2 丢掉的块原样插回（content 只从
-  Stage1 取，set 可覆盖 type/level 等字段）；全量校验后一次应用；
+- popo_insert(mode=stage1|image) 同一写通道两用：mode=stage1（默认）把 Stage1 里完好、
+  被 Stage2 丢掉的块原样插回（content 只从 Stage1 取，set 可覆盖 type/level 等字段）；
+  mode=image 插入 image 块（asset+bbox，可选 caption；实现懒加载 image_asset_tools 的
+  insert_image_impl —— 2026-11-01 工具合并把旧 popo_insert_image 并入本工具）；
+  全量校验后一次应用；
 - popo_insert_text 插入 Stage1 里根本不存在的"合成块"（典型：页图上有、OCR
   丢掉的「一」「三」区切标题）；content 由 BCA 依页图证据给出，新块 id =
   现有最大 id+1、source_label=bca_insert_text；同页同 type 同内容走 skipped
@@ -651,28 +654,66 @@ def _parse_insert_position(item_index, position, popo_ids):
     return {key: target_id}, None
 
 
+#: popo_insert 的 mode：stage1=从 Stage1 原样插回（默认）；image=插入图片块
+_INSERT_MODES = ("stage1", "image")
+
+
+def _insert_mode(params):
+    mode = params.get("mode", "stage1")
+    if not isinstance(mode, str) or not mode.strip():
+        raise BcaError("mode 必须是字符串（stage1/image），收到 {!r}".format(mode))
+    mode = mode.strip()
+    if mode not in _INSERT_MODES:
+        raise BcaError("mode 只允许 {}，收到 {!r}".format(
+            "/".join(_INSERT_MODES), mode))
+    return mode
+
+
 @tool(
     name="popo_insert",
-    summary="把 Stage1 里完好、但被 Stage2 丢掉的块原样插回 popo_blocks（可定位插入）",
+    summary="插入 popo 块：mode=stage1 把 Stage1 里完好、被 Stage2 丢掉的块原样插回 / "
+            "mode=image 插入 image 块（asset+bbox，可选 caption 生成 image_caption 块）；"
+            "dry_run 默认 true、真写前快照、审计，全量校验 all-or-nothing，失败方向=不动作",
     params={
-        "items": {"type": "list[{stage1_idx, position, set?}]", "required": True,
-                  "desc": "要插回的 Stage1 块：stage1_idx 必填；position 三选一 "
-                          "(before_id / after_id / append:true)；set 可选字段覆盖"},
-        "reason": {"type": "str", "required": True, "desc": "为什么插回（写审计日志）"},
+        "mode": {"type": "str", "required": False, "default": "stage1",
+                 "enum": ["stage1", "image"],
+                 "desc": "stage1=从 Stage1 原样插回（默认）；image=插入图片块"},
+        "items": {"type": "list", "required": True,
+                  "desc": "stage1：[{stage1_idx, position{before_id|after_id|append:true}, "
+                          "set?}]；image：[{page, asset, bbox, caption?, "
+                          "before_id?/after_id?/position?}]（image 单次 1..20 条）"},
+        "reason": {"type": "str", "required": False,
+                   "desc": "为什么插入（写审计日志）；stage1 必填，image 可选"},
         "evidence": {"type": "str", "required": True,
-                     "desc": "证据定位（该块在 Stage1 的哪份材料、为什么判定被丢）"},
+                     "desc": "证据定位（stage1：该块在 Stage1 的哪份材料、为什么判定被丢；"
+                             "image：页图/PDF 哪一处证明该图应存在；写审计）"},
         "dry_run": {"type": "bool", "required": False,
                     "desc": "true 只预览不写盘（默认 true）"},
     },
     returns={
         "dry_run": "bool",
-        "inserted": "list[{new_id, stage1_idx, page, type, level, content}]",
-        "backup": "str|null 快照名",
         "written": "bool",
+        "inserted": "stage1：list[{new_id, stage1_idx, page, type, level, content}]；"
+                    "image：list[{new_id, caption_id, page, asset, bbox, width, height, "
+                    "anchor:{kind, anchor_id}}]",
+        "skipped": "image：list[{item_index, page, asset, reason}]"
+                   "（reason=duplicate_asset_on_page：同页同 asset 同 bbox 已存在）",
+        "backup": "str|null 快照名（真写时）",
+        "backup_dir": "str|null 快照目录（image 真写时）",
+        "note": "str|null（image 全部被去重跳过时的说明）",
+        "mode": "str：stage1|image（回显本次模式）",
     },
-    tags=("popo", "write"),
+    tags=("popo", "image", "write"),
 )
 def popo_insert(ctx, params):
+    mode = _insert_mode(params)
+    if mode == "image":
+        # 懒加载：image_asset_tools 在模块级 import 本模块的 _index_blocks，
+        # 这里反向懒加载避免循环 import（调用时包已初始化完毕，安全）。
+        from .image_asset_tools import insert_image_impl
+        payload = insert_image_impl(ctx, params)
+        payload["mode"] = mode
+        return payload
     items = params.get("items")
     if not isinstance(items, list) or not items:
         raise BcaError("items 必须是非空数组")
@@ -808,20 +849,20 @@ def popo_insert(ctx, params):
 
     if dry_run:
         return {"dry_run": True, "inserted": inserted, "backup": None,
-                "written": False}
+                "written": False, "mode": "stage1"}
 
     snapshot = create_snapshot(ctx, label="popo_insert", files=[_POPO_NAME])
     write_json_atomic(ctx.popo_blocks_path, work)
     ctx.invalidate()
     ctx.record_action(
         "popo_insert",
-        {"reason": reason, "evidence": evidence,
+        {"mode": "stage1", "reason": reason, "evidence": evidence,
          "stage1_idxs": [spec["stage1_idx"] for spec in normalized]},
         "插回 popo 块 {} 个（{}）".format(len(inserted), reason),
         extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
     return {"dry_run": False, "inserted": inserted,
             "backup": snapshot["snapshot"], "written": True,
-            "backup_dir": snapshot["dir"]}
+            "backup_dir": snapshot["dir"], "mode": "stage1"}
 
 
 # ── popo_insert_text ──────────────────────────────────────────

@@ -1,8 +1,8 @@
-"""safety_tools.py — 变更安全层：backup + snapshot（diff/rollback/list）+ 快照助手。
+"""safety_tools.py — 变更安全层：snapshot（create/diff/rollback/list）+ 快照助手。
 
-工具面（第 5 场治理后只剩 2 个）：
-- backup：拍快照（不变）；
-- snapshot：快照的三种侧面，一个工具按 action 分派——
+工具面（2026-11-01 工具合并 35→30：backup 并入 snapshot(action="create")，只剩 1 个）：
+- snapshot：快照的四个动作，一个工具按 action 分派——
+  action=create 给当前产物拍快照（原 backup；可用 rollback 恢复）；
   action=diff（默认）对比快照与当前产物的 JSON 结构化 diff；
   action=rollback 校验快照完整性后恢复（真撤回滚前自动再拍 pre-rollback 快照）；
   action=list 列出可用快照（名字/时间/标签/文件），不用再靠报错猜有哪些快照。
@@ -12,7 +12,7 @@
   （schema 版本、created、label、每个文件的 name/bytes/sha256）与文件副本；
 - rollback 先校验 manifest 与快照文件 hash 一致（不完整/被改 -> BcaError，不动作），
   失败方向 = 不动作。
-- backup 只接受相对 workdir 的路径，禁止逃逸出 workdir。
+- create 只接受相对 workdir 的路径，禁止逃逸出 workdir。
 
 create_snapshot(ctx, label=None, files=None, allow_missing=False) 是模块级助手，
 structure/mutate/render 等写工具复用它做写前快照。
@@ -250,25 +250,10 @@ def _verify_snapshot(snap_dir):
     return manifest, entries
 
 
-# ── backup ─────────────────────────────────────────────────────
+# ── create（snapshot(action="create") 的实现，原 backup）──────────
 
-@tool(
-    name="backup",
-    summary="给当前产物拍快照（可用 snapshot(action=rollback) 恢复），默认备份 structure/popo_blocks",
-    params={
-        "label": {"type": "str", "required": False, "desc": "快照标签（写 manifest）"},
-        "files": {"type": "list[str]", "required": False,
-                  "desc": "相对 workdir 的文件列表，默认 structure.json + popo_blocks.json"},
-    },
-    returns={
-        "snapshot": "str 快照目录名",
-        "dir": "str 快照绝对路径",
-        "files": "list[{name, bytes, sha256}]",
-        "created": "str ISO 时间",
-    },
-    tags=("safety", "write"),
-)
-def backup(ctx, params):
+def _snapshot_create_impl(ctx, params):
+    """给当前产物拍快照（原 backup 工具；审计日志记在 tool=snapshot、action=create）。"""
     label = params.get("label")
     if label is not None and not isinstance(label, str):
         raise BcaError("label 必须是字符串")
@@ -281,7 +266,9 @@ def backup(ctx, params):
                 raise BcaError("files 必须是字符串数组")
     snapshot = create_snapshot(ctx, label=label, files=files)
     ctx.record_action(
-        "backup", {"label": label, "files": files or list(DEFAULT_BACKUP_FILES)},
+        "snapshot",
+        {"action": "create", "label": label,
+         "files": files or list(DEFAULT_BACKUP_FILES)},
         "快照 {}（{} 个文件）".format(snapshot["snapshot"], len(snapshot["files"])),
         extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
     return {"snapshot": snapshot["snapshot"], "dir": snapshot["dir"],
@@ -541,7 +528,8 @@ def _diff_report_impl(ctx, params):
         snapshots = _list_snapshot_dirs(ctx)
         if not snapshots:
             raise BcaError(
-                "没有任何快照可用（先调用 backup）；备份根: {}".format(ctx.backup_root))
+                "没有任何快照可用（先调用 snapshot(action=\"create\")）；"
+                "备份根: {}".format(ctx.backup_root))
         snap_dir = snapshots[-1]
     _manifest, entries = _load_manifest(snap_dir)
 
@@ -583,7 +571,7 @@ def _diff_report_impl(ctx, params):
 
 # ── snapshot：diff / rollback / list 一个工具 ───────────────────
 
-_SNAPSHOT_ACTIONS = ("diff", "rollback", "list")
+_SNAPSHOT_ACTIONS = ("create", "diff", "rollback", "list")
 
 
 def _snapshot_list_impl(ctx):
@@ -617,7 +605,7 @@ def _snapshot_list_impl(ctx):
 def _action_of(params):
     action = params.get("action", "diff")
     if not isinstance(action, str):
-        raise BcaError("action 必须是字符串（diff/rollback/list），收到 {}".format(
+        raise BcaError("action 必须是字符串（create/diff/rollback/list），收到 {}".format(
             type(action).__name__))
     action = action.strip()
     if action not in _SNAPSHOT_ACTIONS:
@@ -628,20 +616,31 @@ def _action_of(params):
 
 @tool(
     name="snapshot",
-    summary="快照管理：action=diff 对比快照与当前产物 / rollback 恢复 / list 列出可用快照"
-            "（默认 diff，只读；rollback 默认 dry_run=true）",
+    summary="快照管理：action=create 拍快照（原 backup）/ diff 对比快照与当前产物 / "
+            "rollback 恢复 / list 列出可用快照（默认 diff；create 写盘、rollback 默认 dry_run=true）",
     params={
         "action": {"type": "str", "required": False, "default": "diff",
-                   "enum": ["diff", "rollback", "list"],
-                   "desc": "要做的快照操作：diff 对比、rollback 恢复、list 列出（默认 diff）"},
+                   "enum": ["create", "diff", "rollback", "list"],
+                   "desc": "要做的快照操作：create 拍快照、diff 对比、rollback 恢复、"
+                           "list 列出（默认 diff）"},
         "snapshot": {"type": "str", "required": False,
-                     "desc": "快照目录名；diff 缺省最新快照，rollback 必填，list 不接受"},
+                     "desc": "快照目录名；diff 缺省最新快照，rollback 必填；"
+                             "create/list 不接受"},
         "dry_run": {"type": "bool", "required": False,
                     "desc": "仅 rollback：true 只预览恢复计划不写盘（默认 true）"},
+        "label": {"type": "str", "required": False,
+                  "desc": "仅 create：快照标签（写 manifest，便于 diff/审计辨识）"},
+        "files": {"type": "list[str]", "required": False,
+                  "desc": "仅 create：相对 workdir 的文件列表，默认 "
+                          "structure.json + popo_blocks.json"},
     },
     returns={
-        "action": "str：diff|rollback|list（本次执行的动作）",
-        "snapshot": "str|null：diff/rollback 的快照名（list 时为 null）",
+        "action": "str：create|diff|rollback|list（本次执行的动作）",
+        "snapshot": "str|null：create/diff/rollback 的快照名（list 时为 null）",
+        "dir": "str|null：快照绝对路径（create）",
+        "files": "list[{name, bytes, sha256}]|null（create）",
+        "created": "str|null：ISO 时间（create）",
+        "label": "str|null：快照标签（create）",
         "count": "int|null：diff 的改动条数 / list 的快照个数",
         "changes": "list[{file, path, op, before, after}]（diff）或 "
                    "list[{file, op, before_sha256, after_sha256}]（rollback）",
@@ -659,11 +658,21 @@ def _action_of(params):
 def snapshot(ctx, params):
     action = _action_of(params)
     snapshot_name = params.get("snapshot")
+    if action == "create":
+        if snapshot_name is not None:
+            raise BcaError("action=create 不接受参数 snapshot（create 只拍新快照）")
+        if "dry_run" in params:
+            raise BcaError("action=create 不接受参数 dry_run（create 本身就写快照）")
+        payload = _snapshot_create_impl(ctx, params)
+        payload["action"] = action
+        return payload
     if action == "list":
         if snapshot_name is not None:
             raise BcaError("action=list 不接受参数 snapshot")
         if "dry_run" in params:
             raise BcaError("action=list 不接受参数 dry_run（list 只读）")
+        if "label" in params or "files" in params:
+            raise BcaError("action=list 不接受参数 label/files（属于 action=create）")
         payload = _snapshot_list_impl(ctx)
         payload["note"] = "按 created 升序列出 <run_dir>/backups/ 下 manifest 完整的快照；latest 为最新一个"
         payload["snapshot"] = None
@@ -672,12 +681,16 @@ def snapshot(ctx, params):
     if action == "diff":
         if "dry_run" in params:
             raise BcaError("action=diff 不接受参数 dry_run（diff 只读）")
+        if "label" in params or "files" in params:
+            raise BcaError("action=diff 不接受参数 label/files（属于 action=create）")
         payload = _diff_report_impl(ctx, {"snapshot": snapshot_name})
         payload["action"] = action
         payload["note"] = ("对比快照与当前产物；带唯一 id 的块表（popo_blocks）按 id 对齐，"
                            "最多返回 300 条改动（truncated=true 表示截断）")
         return payload
     # rollback
+    if "label" in params or "files" in params:
+        raise BcaError("action=rollback 不接受参数 label/files（属于 action=create）")
     payload = _rollback_impl(ctx, {
         "snapshot": snapshot_name,
         "dry_run": params.get("dry_run", True),

@@ -43,7 +43,9 @@ Stage1 出表 → popo table 块
 - **EPUB**：`<img src="images/<asset>"/>`，alt=表题（若有）；HTML 表保留 colspan/rowspan 原样。
 - **MD**：图片引用 `![表题](images/xxx.png)`；可解析表用 **显式网格**——colspan 拆成多列（内容在首列，其余空），
   rowspan 拆成多行（内容在首行，其余行空），保证行/列数与 EPUB 视觉一致。
-- **TeX**：`\\includegraphics[width=\\linewidth]{...}`；可解析表用 longtable 展开网格（不依赖 multirow 宏包，
+- **TeX**：`\\includegraphics[width=\\linewidth,height=0.92\\textheight,keepaspectratio]{...}`
+  （高度上限防旋转页/整页表被页边界裁切，jixie p409 实战；FIXLOG 118）；
+  可解析表用 longtable 展开网格（不依赖 multirow 宏包，
   避免字体/宏包兼容风险；展开规则同 md）。
 - **跨页表格**：可解析表靠 popo `table_merge` 合并；图片兜底用多页纵向 stitch（只允许同宽）。
 
@@ -69,3 +71,17 @@ Stage1 出表 → popo table 块
   本轮不批量处理极端书（用户口径：可压测但不必过度优化）。
 - 挂账：p314 id=2591 无框线语义栅格（待用户拍板）；p76 id=355 检查精度假阳性；jixie 93 张候选清单待后续批处理；
   表内嵌图 EPUB 仍格内 img、md/TeX 为占位+表后图（格式天花板，已可见不静默）。
+
+## 6. jixie 实战批处理（2026-11-01，task-3，ACCEPT）
+
+- 用当前代码端到端重跑 jixie（Stage2 Hybrid 真实 API 126 次 200、0 失败；Stage3 三格式 18.6s）后，
+  对 **33 个书页**执行表格图片兜底：预算内 30 张复杂表（人工核过 10 张 + scan fallback/high 扩 20 张）
+  + 3 张跨页续表补偿页（p23/p27/p138：MinerU 把本页表内容并进上一页 table 块，只兜上一页会丢本页内容）。
+- 效果：EPUB 13.6→41.9MB / 33 图；MD 33 图引用；TeX 33 图引用；TeX→PDF 1947→**1665 页**（-14%）；
+  内容守恒 ≈100% 可归因（表内文字被图替代 = 预期，正文/标题/脚注/封面无新增缺失）；
+  EPUB validate valid、nav 55 不变；检查无新增红黄（既有项同因同数）。
+- 实战发现：① TeX 图片只给 width 导致越页裁切（**已修 FIXLOG 118**：加 `height=0.92\textheight,keepaspectratio`，
+  jixie 越界图 18→0）；② MinerU 跨页合并/空 table 占位页是数据层根因（建议全库回归时统一评估，不长期靠兜底补图）；
+  ③ 旋转页（p24/p37/p409）兜底图保留原书方向（EPUB/MD 需旋转阅读）。
+- 残余：未兜底 fallback 候选 **64 张**（预算外，清单见验收包 evidence/兜底批次/）；既有黄项（running_head 461、
+  table_structure 45、无印刷目录页）不变。验收包：`output/BCA验收-jixie-机械设计手册-2026-11-01/`。

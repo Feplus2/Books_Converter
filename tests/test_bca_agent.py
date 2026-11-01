@@ -289,13 +289,17 @@ class LoopToolMigrationTest(AgentLoopTestBase):
             out = run_case(ctx, case, apply=True)
         self.assertEqual(out["status"], "applied", out)
         names = [tool for tool, _params in recorded]
-        for required in ("diagnose", "backup", "popo_update", "snapshot"):
+        for required in ("diagnose", "popo_update", "snapshot"):
             self.assertIn(required, names)
         for legacy in ("exam", "format_audit", "rollback", "diff_report",
-                       "render_epub", "refresh_exports", "popo_unescape"):
+                       "render_epub", "refresh_exports", "popo_unescape",
+                       # 2026-11-01 工具合并：backup 并入 snapshot(action=create)
+                       "backup"):
             self.assertNotIn(legacy, names)
         snapshots = [params for tool, params in recorded if tool == "snapshot"]
         self.assertTrue(any(params.get("action") == "diff" for params in snapshots))
+        self.assertTrue(any(params.get("action") == "create" for params in snapshots),
+                        "写前快照必须走 snapshot(action=create)")
 
     def test_render_and_refresh_use_one_render_outputs_call(self):
         work, pdf = self.make_promote_book()

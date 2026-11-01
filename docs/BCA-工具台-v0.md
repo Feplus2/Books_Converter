@@ -716,3 +716,29 @@ jp close-only 38 low；C-R2 通用 CJK fallback 待开发者批准；audit nav �
   FIXLOG 079 有意保留行为矛盾（HEAD 888f419 复现），已按 FIXLOG 079 更新断言。
 
 
+
+## 20. 工具合并 35→30（2026-11-01，用户指定：M1–M5）
+
+> 触发：用户指出"工具从 22 涨到 35，增加工具不是免费的"，要求按准入审计合并入口。
+> 依据 `docs/BCA-工具面审计-2026-11-01.md` §2.2（5 组可合并 → 30；观察 `search_everywhere`、
+> 条件保留 `table_fallback_mark`）。原则：**只合并入口**，行为语义不变、能力零丢失；
+> 旧名一律从注册表移除（不做别名，调用返回"未知工具"）；每批带契约测试 + 真书只读冒烟。
+
+| 批 | 旧工具 | 新入口 | 分派/参数 | 行为保留与验证 |
+|---|---|---|---|---|
+| M1 | `pdf_text` | `pdf_read(mode=page·search·vlm)` | mode 默认 page；page=文字层页读（原 pdf_read，vlm 布尔兜底保留）；search=原 pdf_text(mode=search)（压白/ASCII 折叠/limit/context）；vlm=强制逐页 OCR | page 输出加 quality、search 输出加 pdf/page_count/mode；跨 mode 参数拒绝；`tests/test_bca_pdf_read.py` 迁移 pdf_text 用例（56 tests） |
+| M2 | `backup` | `snapshot(action=create)` | action 默认 diff 不变；create 收 label/files | 快照/manifest/审计/rollback 全保留；`bca_agent/loop.py` 写前快照同步；审计记 tool=snapshot、params.action=create |
+| M3 | `extract_facts` | `page_dossier(mode=page·facts)` | mode 默认 page；facts=原 extract_facts(pages) | 输出原样 + mode 回显；跨 mode 参数拒绝（`tests/test_bca_read_tools.py`） |
+| M4 | `endnote_pair` | `footnote_candidates(mode=candidates·endnote)` | mode 默认 candidates；endnote=原 endnote_pair 全参数 | endnote 输出原样 + mode 回显；only_unbound 共用；真实书只读 smoke 与旧报告逐项一致（baci/defend/hanyu/liuqing/izuno，`_regress/agent-runs/bca-fn-001/tools-smoke/REPORT.md` §2） |
+| M5 | `popo_insert_image` | `popo_insert(mode=stage1·image)` | mode 默认 stage1；image=原 popo_insert_image items | 图片插入校验/去重/快照/审计全保留；实现懒加载 `image_asset_tools.insert_image_impl`（无循环 import） |
+
+- 调用方/文档同步：`bca_agent/loop.py`、`bca/README.md`（清单 30 + 迁移映射 + 合并参数设计）、
+  `bca_agent/README.md`；`tests/test_bca_contract.py` 工具面门禁（EXPECTED 30、LEGACY 增 5 个旧名、
+  DISPATCH_PARAMS 增 mode、write 集合去 backup/popo_insert_image、新增 mode 默认值断言）。
+- 验证：**62 个测试文件全 exit=0**（含 bca 30 个测试文件；本批新增用例：pdf_read 56、
+  read_tools 67、mutate 68、image 21、agent 11、contract 29、footnote 36）+ 真书只读冒烟
+  （pdf_read search 检索、page_dossier facts、footnote_candidates endnote 数字与旧报告一致、
+  popo_insert image dry_run、snapshot create→list→rollback 链路）。
+- 状态：完成（2026-11-01；按 AGENTS 未 commit，待用户指令）。
+- 下一阶段（按用户 2026-11-01 顺序）：机械设计手册实战 ∥ OCR 伪文字清理能力 → 全库历史回归 →
+  3 本全新书"零新增能力"冷启动验收（产品化门禁）→ 冻结 → 产品化讨论。

@@ -5,16 +5,18 @@
     from .registry import tool
 
     @tool(
-        name="pdf_text_page",
-        summary="读 PDF 某几页的文字层",
+        name="pdf_read",
+        summary="读真值 PDF 页级文字（含可选 VLM OCR 兜底）",
         params={
-            "pages": {"type": "list[int]", "required": True,
+            "mode": {"type": "str", "required": False, "default": "page",
+                     "enum": ["page", "search", "vlm"]},
+            "pages": {"type": "list[int]", "required": False,
                       "desc": "1-based 页码列表，例如 [251, 254]"},
         },
-        returns={"pages": "list[{page, has_text, text, ...}]"},
+        returns={"pages": "list[{page, has_text, text, quality, ...}]"},
         tags=("pdf", "read"),
     )
-    def pdf_text_page(ctx, params):
+    def pdf_read(ctx, params):
         ...
         return {"pages": [...]}
 

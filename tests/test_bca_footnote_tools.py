@@ -1,19 +1,20 @@
 # -*- coding: utf-8 -*-
 """tests/test_bca_footnote_tools.py — BCA 脚注映射工具面单测。
 
-覆盖 bca/footnote_tools.py 的 5 个工具（全部用 tempfile 合成小书，不碰真实书/产物）：
+覆盖 bca/footnote_tools.py 的 4 个工具（全部用 tempfile 合成小书，不碰真实书/产物）：
 
 - footnote_inventory：marker 形态（LaTeX 上标/裸圈码/方括号）、page_footnote 注文、
   连续编号注释节（章末/书末）、CIP 噪声块跳过、旧规则链接估算、只读；
-- footnote_candidates：同页高置信、方括号编号、章末注节配对、无候选说明、
-  marker_block_ids 过滤、已绑定跳过、max_candidates 上限；
+- footnote_candidates：mode=candidates（默认）同页高置信、方括号编号、章末注节配对、
+  无候选说明、marker_block_ids 过滤、已绑定跳过、max_candidates 上限；mode=endnote
+  （原 endnote_pair 合并入口）章末/书末注节按编号配对、同页页脚注交给 candidates 模式、
+  readonly；另覆盖 mode 分派/回显、非法 mode、跨 mode 参数拒绝、旧名消失；
 - footnote_bind：dry_run 默认安全、真写 schema/unbound/notes_unreferenced、旧文件备份、
   同一 marker 改绑冲突拒绝、非法批次整批不写（含已存在文件不被覆盖）、
   replace 覆盖、text 型注文校验与渲染层提示、evidence 归一；
 - footnote_audit：无 binding 文件不炸、悬空 marker 块/注文块、marker 不在块内、
   一 marker 多目标、未引用注文 info、report_unbound/report_notes_unreferenced 开关、
   binding 文件损坏软处理、mode=products 产物统计与软失败；
-- endnote_pair：章末/书末注节按编号配对、同页页脚注交给 candidates、readonly；
 - 工具契约（describe 完整、只读/写标签、dry_run 只在写工具）。
 
 运行：.venv/Scripts/python.exe tests/test_bca_footnote_tools.py
@@ -31,8 +32,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import bca  # noqa: E402,F401  —— import 触发全部 @tool 注册
-from bca.context import BcaContext  # noqa: E402
-from bca.registry import call_tool, get_tool  # noqa: E402
+from bca.context import BcaContext, BcaError  # noqa: E402
+from bca.registry import TOOLS, call_tool, get_tool  # noqa: E402
 
 BOOK = "fnbook"
 BINDINGS_NAME = "footnote_bindings.json"
@@ -41,7 +42,6 @@ FOOTNOTE_TOOLS = (
     "footnote_candidates",
     "footnote_bind",
     "footnote_audit",
-    "endnote_pair",
 )
 
 
@@ -285,7 +285,8 @@ class FootnoteInventoryTest(FootnoteToolsBase):
             candidates["counts"]["skipped_list_numbering"], 2)
         ids = {item["marker_block_id"] for item in candidates["markers"]}
         self.assertNotIn(50, ids)
-        endnote = self.ok("endnote_pair", {})
+        endnote = self.ok("footnote_candidates", {"mode": "endnote"})
+        self.assertEqual(endnote["mode"], "endnote")
         self.assertGreaterEqual(
             endnote["counts"]["skipped_list_numbering"], 2)
 
@@ -304,6 +305,7 @@ class FootnoteInventoryTest(FootnoteToolsBase):
 class FootnoteCandidatesTest(FootnoteToolsBase):
     def _entries(self, params=None):
         result = self.ok("footnote_candidates", params or {"max_candidates": 3})
+        self.assertEqual(result["mode"], "candidates")
         return {(item["marker_block_id"], item["marker"]): item
                 for item in result["markers"]}, result
 
@@ -383,6 +385,7 @@ class CandidateCompetitionTest(FootnoteToolsBase):
 
     def test_same_key_competition_downgrades_confidence(self):
         result = self.ok("footnote_candidates", {})
+        self.assertEqual(result["mode"], "candidates")
         entries = {item["marker_block_id"]: item
                    for item in result["markers"]}
         for block_id in (1, 2):
@@ -390,7 +393,8 @@ class CandidateCompetitionTest(FootnoteToolsBase):
             self.assertEqual(candidate["confidence"], "medium")
             self.assertTrue(any("歧义" in item["detail"]
                                 for item in candidate["evidence"]))
-        endnote = self.ok("endnote_pair", {})
+        endnote = self.ok("footnote_candidates", {"mode": "endnote"})
+        self.assertEqual(endnote["mode"], "endnote")
         self.assertEqual(endnote["counts"]["pairs_total"], 2)
         for candidate in endnote["candidates"]:
             self.assertEqual(candidate["confidence"], "medium")
@@ -632,11 +636,12 @@ class FootnoteAuditTest(FootnoteToolsBase):
         self.assertIn("不接受", bad_mode["error"])
 
 
-# ── endnote_pair ──────────────────────────────────────────────
+# ── footnote_candidates(mode=endnote)，吸收原 endnote_pair ─────
 
-class EndnotePairTest(FootnoteToolsBase):
-    def test_endnote_pair_default(self):
-        result = self.ok("endnote_pair", {})
+class CandidatesEndnoteModeTest(FootnoteToolsBase):
+    def test_endnote_default(self):
+        result = self.ok("footnote_candidates", {"mode": "endnote"})
+        self.assertEqual(result["mode"], "endnote")
         counts = result["counts"]
         self.assertEqual(counts["sections_total"], 2)  # 章末注节 + 书末注节
         self.assertEqual(counts["skipped_same_page"], 4)
@@ -657,25 +662,101 @@ class EndnotePairTest(FootnoteToolsBase):
         self.assertFalse((self.work / BINDINGS_NAME).exists())
         self.assertFalse((self.run / "bca_actions.jsonl").exists())
 
-    def test_endnote_pair_page_sections_and_text_notes_switch(self):
-        with_page = self.ok("endnote_pair", {"include_page_sections": True})
+    def test_endnote_old_params_still_accepted(self):
+        # 旧 endnote_pair 专有参数在 mode=endnote 下原样生效
+        result = self.ok("footnote_candidates",
+                         {"mode": "endnote", "max_sections": 1,
+                          "max_pairs": 1, "max_distance": 10,
+                          "include_text_notes": True,
+                          "include_page_sections": False})
+        self.assertEqual(result["mode"], "endnote")
+        self.assertEqual(len(result["sections"]), 1)
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertTrue(result["truncated"])
+
+    def test_endnote_page_sections_and_text_notes_switch(self):
+        with_page = self.ok("footnote_candidates",
+                            {"mode": "endnote", "include_page_sections": True})
         self.assertEqual(with_page["counts"]["sections_total"], 3)
         self.assertEqual(with_page["counts"]["skipped_same_page"], 0)
         self.assertGreaterEqual(with_page["counts"]["markers_with_candidate"], 4)
 
-        no_text = self.ok("endnote_pair", {"include_text_notes": False})
+        no_text = self.ok("footnote_candidates",
+                          {"mode": "endnote", "include_text_notes": False})
         self.assertEqual(no_text["counts"]["sections_total"], 0)
         self.assertEqual(no_text["candidates"], [])
 
-    def test_endnote_pair_skip_bound(self):
+    def test_endnote_skip_bound(self):
         self.ok("footnote_bind", {"dry_run": False, "bindings": [
             {"marker_block_id": 5, "marker": "1", "note_block_id": 20}]})
-        result = self.ok("endnote_pair", {})
+        result = self.ok("footnote_candidates", {"mode": "endnote"})
         pairs = {(item["marker_block_id"], item["marker"])
                  for item in result["candidates"]}
         self.assertNotIn((5, "1"), pairs)
         self.assertIn((5, "2"), pairs)
         self.assertEqual(result["counts"]["skipped_bound"], 1)
+
+
+# ── footnote_candidates mode 分派 / 跨参数拒绝 / 旧名消失 ──────
+
+class FootnoteCandidatesModeDispatchTest(FootnoteToolsBase):
+    def test_default_mode_is_candidates(self):
+        result = self.ok("footnote_candidates", {})
+        self.assertEqual(result["mode"], "candidates")
+        self.assertIn("markers", result)
+        self.assertNotIn("sections", result)
+        explicit = self.ok("footnote_candidates", {"mode": "candidates"})
+        self.assertEqual(explicit["mode"], "candidates")
+        self.assertEqual(explicit["counts"], result["counts"])
+        self.assertEqual(
+            [(item["marker_block_id"], item["marker"])
+             for item in explicit["markers"]],
+            [(item["marker_block_id"], item["marker"])
+             for item in result["markers"]])
+
+    def test_invalid_mode_rejected(self):
+        result = self.call("footnote_candidates", {"mode": "nope"})
+        self.assertFalse(result["ok"])
+        self.assertIn("只允许 candidates/endnote", result["error"])
+
+    def test_candidates_mode_rejects_endnote_params(self):
+        for param, value in (("include_text_notes", False),
+                             ("include_page_sections", True),
+                             ("max_sections", 2),
+                             ("max_pairs", 2),
+                             ("max_distance", 30)):
+            with self.subTest(param=param):
+                result = self.call("footnote_candidates", {param: value})
+                self.assertFalse(result["ok"])
+                self.assertIn("mode=candidates 不接受参数", result["error"])
+                self.assertIn(param, result["error"])
+
+    def test_endnote_mode_rejects_candidates_params(self):
+        for param, value in (("marker_block_ids", [1]),
+                             ("max_candidates", 2),
+                             ("max_markers", 2),
+                             ("max_section_distance", 30)):
+            with self.subTest(param=param):
+                result = self.call("footnote_candidates",
+                                   {"mode": "endnote", param: value})
+                self.assertFalse(result["ok"])
+                self.assertIn("mode=endnote 不接受参数", result["error"])
+                self.assertIn(param, result["error"])
+
+    def test_only_unbound_shared_by_both_modes(self):
+        candidates = self.ok("footnote_candidates", {"only_unbound": False})
+        self.assertEqual(candidates["mode"], "candidates")
+        endnote = self.ok("footnote_candidates",
+                          {"mode": "endnote", "only_unbound": False})
+        self.assertEqual(endnote["mode"], "endnote")
+
+    def test_legacy_endnote_pair_removed(self):
+        self.assertNotIn("endnote_pair", TOOLS)
+        with self.assertRaises(BcaError):
+            get_tool("endnote_pair")
+        result = call_tool("endnote_pair", {}, self.ctx)
+        self.assertFalse(result["ok"])
+        self.assertIn("未知工具", result["error"])
 
 
 # ── 工具契约 ──────────────────────────────────────────────────
@@ -705,6 +786,21 @@ class FootnoteToolContractTest(unittest.TestCase):
                 self.assertNotIn("write", get_tool(name).tags)
                 self.assertIn("read", get_tool(name).tags)
                 self.assertNotIn("dry_run", get_tool(name).params)
+
+    def test_candidates_mode_contract(self):
+        spec = get_tool("footnote_candidates")
+        mode = spec.params["mode"]
+        self.assertIs(mode["required"], False)
+        self.assertEqual(mode["default"], "candidates")
+        self.assertEqual(set(mode["enum"]), {"candidates", "endnote"})
+        for param in ("marker_block_ids", "max_candidates", "max_markers",
+                      "max_section_distance", "only_unbound", "max_sections",
+                      "max_pairs", "max_distance", "include_text_notes",
+                      "include_page_sections"):
+            self.assertIn(param, spec.params)
+        self.assertIn("mode", spec.returns)
+        # 旧工具名已从注册表移除
+        self.assertNotIn("endnote_pair", TOOLS)
 
     def test_unknown_params_rejected(self):
         for name in FOOTNOTE_TOOLS:

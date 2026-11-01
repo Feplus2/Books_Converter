@@ -2,7 +2,8 @@
 
 第四场能力层交付；第 5 场工具治理后 5 个只读工具合并为 1 个
 readability_scan(checks=[...])（单项底层实现函数保留，能力不丢）。
-2026-10-31 阶段 A1（独立巡检工具缺口）新增 4 项，共 12 项 check；阶段 C1 新增 table_structure（共 13 项）：
+2026-10-31 阶段 A1（独立巡检工具缺口）新增 4 项，共 12 项 check；阶段 C1 新增 table_structure（共 13 项）；
+2026-11-01 新增 pseudo_text（生成失败伪文字清理检测；共 14 项）：
 
 - running_head：双信号找运行头/页码泄漏——(a) Stage1 header/footer/page_number
   文本 ↔ 同页 Popo 非标题块近似匹配（high）；(b) 多页页顶重复短串（medium）；
@@ -27,7 +28,10 @@ readability_scan(checks=[...])（单项底层实现函数保留，能力不丢�
 - cover_guard（新）：封面守卫——EPUB/MD/TeX 三格式 + 源图是否齐全、三格式是否
   一致、EPUB 封面 xhtml 是否进了 nav（check_format "全缺=一致" 假绿的检查项侧）；
 - jp_proofread（新）：日文 OCR 校对——年号年份越界（掉首「一」）、汉字年份里的
-  拉丁 O/0、段内 close-only 引号；只报候选，需人工判断。
+  拉丁 O/0、段内 close-only 引号；只报候选，需人工判断；
+- pseudo_text（新，2026-11-01）：生成失败伪文字候选（图片内文字被 OCR 成正文 / 幻觉
+  n-gram 循环 / 乱码串）——image_overlap / ngram_loop / char_run / kana_noise /
+  mojibake / pdf_text_mismatch 六信号组合；只报候选，删除须页图复核后走 popo_remove 归档。
 
 纪律（docs/BCA-工具台-v0.md §9.2）：
 - 只读、确定性、输出小（列表 cap + 总数），每条候选带 page/block_id/文件/行号/snippet；
@@ -3033,7 +3037,518 @@ def _table_structure_impl(ctx, params):
     }
 
 
-#: 规范 check 名与执行顺序（12 项；单 check 平铺旧契约，多 check 返回 results 分组）
+# ---------------------------------------------------------------------------
+# 2026-11-01 生成失败伪文字清理能力（用户批准方向；政策见
+# docs/BCA-修复边界与责任分层.md §4.1）：pseudo_text
+#
+# 只读检测"生成失败伪文字"候选（OCR 把图片内文字写成正文 / 幻觉循环 / 乱码串），
+# 供 BCA 用页图复核后走 popo_remove 归档删除（图片缺失时先 pdf_crop_image +
+# popo_insert(mode=image) 兜底原图）。本 check 只报候选、绝不写盘、失败方向=少报：
+# - 短文本 / 正常图注 / 正常署名的 image_overlap 不报（长文本或文字已可疑才报）；
+# - 正常日文书（structure.metadata.language=ja）不报假名信号；语言未知只报"几乎全假名"；
+# - 无 PDF / 该页无文字层 / PDF 不可读 → pdf_text_mismatch 跳过（ok=true + note，不算失败）；
+# - 证据不足（页图/PDF 读不到、阈值模糊）→ 不报，不猜。
+# ---------------------------------------------------------------------------
+
+_PSEUDO_TEXT_NOTE = (
+    "生成失败伪文字候选（只读、只报候选、失败方向=少报）。kinds："
+    "image_overlap（text 块 bbox 被同页 image 块覆盖 ≥80%，且文本 ≥60 字或已出现其它可疑信号；"
+    "短图注/摄影署名/ISBN/表格单元等合法内容不报）/ ngram_loop（同一 n-gram 循环重复 ≥4 次且覆盖 "
+    "≥60%，给重复单元/次数/覆盖率；纯符号/单字符循环不报）/ char_run（非拉丁同字符长串 / "
+    "U+FFFD·控制符 / CJK 低唯一字符率）/ kana_noise（中文书里出现假名且含平假名；"
+    "日文书与片假名专名不误伤）/ mojibake（经典乱码组合）/ "
+    "pdf_text_mismatch（给了真值 PDF 且该页有文字层，但块文本在文字层找不到 + 块位于图片区域内 "
+    "→ 强信号）。候选带 page/block_id/bbox/snippet/len/kinds/confidence/overlap/evidence；"
+    "一个候选可命中多个 kind（counts 各项之和可能大于 total）。"
+    "删除属写操作：必须由 BCA 用页图复核后走 popo_remove 归档（本 check 绝不改盘）。"
+)
+
+#: text bbox 被同页 image bbox 覆盖多少比例才算"位于图片区域内"（失败方向=少报）
+_PSEUDO_IMAGE_OVERLAP_MIN = 0.80
+#: 图片区域内多长的文本才单独构成可疑（短文本多是图注/署名/ISBN/表格单元 → 不报）
+_PSEUDO_IMAGE_TEXT_LONG = 60
+#: 同字符连续重复的最小长度（只对非拉丁字符生效：英文里 "Yeahhhhhh" 这类语气拖长是
+#: 正常文字，不能当乱码串；CJK/假名/符号长串才是可疑信号）
+_PSEUDO_CHAR_RUN_MIN = 6
+#: 低唯一字符率：文本长度下限 / 唯一字符率上限 / CJK 占比下限
+#: （拉丁字母只有 26 个，英文正文唯一字符率天然 ≤0.3——按字符集唯一率判会整本误报
+#: defend/born/qft 实测；失败方向=少报，该信号只对 CJK 文本生效且阈值取很低的 0.15：
+#: 正常中文段落唯一字符率常 0.25-0.45，密度高的目录/表格也不该报）
+_PSEUDO_UNIQUE_MIN_LEN = 20
+_PSEUDO_UNIQUE_RATIO_MAX = 0.15
+_PSEUDO_UNIQUE_CJK_RATIO = 0.50
+#: n-gram 循环：候选单元长度（字）/ 最少重复次数 / 重复覆盖比例
+#: （加严到"单元 ≥6 字、≥4 次、覆盖 ≥60%"：4 字以内/3 次的重复在正常文字里太常见
+#: ——电话号、目录点线、排比句、对话重复都会误报；纯符号单元与单字符循环不算）
+_PSEUDO_NGRAM_SIZES = (6, 8, 10, 12)
+_PSEUDO_NGRAM_MIN_COUNT = 4
+_PSEUDO_NGRAM_MIN_COVERAGE = 0.60
+#: 假名：中文书里 >=2 个假名且占比 >=5% 且**含平假名**才报（书目里的日文书名多为
+#: 片假名专名，不算乱码；语言未知时只报"假名占比 >=50%"）
+_PSEUDO_KANA_MIN_COUNT = 2
+_PSEUDO_KANA_ZH_RATIO = 0.05
+_PSEUDO_KANA_UNKNOWN_RATIO = 0.50
+#: 平假名（判断"是不是日文书写"而非专名；kana_noise 需要平假名证据）
+_HIRAGANA_RE = re.compile(r"[\u3041-\u3096\u309d\u309e]")
+#: n-gram 循环单元必须含字母/数字/假名/汉字（纯符号单元=目录点线/下划线/省略号，不报）
+_PSEUDO_LOOP_MEANINGFUL_RE = re.compile(
+    r"[0-9a-zA-Z\u3041-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+#: 正常日文书写语言（这些语言的书不报假名信号，避免误伤）
+_PSEUDO_JP_LANGS = ("ja", "jp", "jpn", "japanese")
+#: mojibake：C1 控制符个数 / 已知乱码组合
+_PSEUDO_MOJIBAKE_MIN = 2
+_PSEUDO_MOJIBAKE_KNOWN = ("锟斤拷", "ï¿½", "\ufffd\ufffd", "Ã©", "Ã¨", "â€™", "â€œ")
+#: PDF 文字层对照：页面文字层短于该长度 = 无文字层（跳过）；块文本 8-gram 命中覆盖 < 50% = 找不到
+_PSEUDO_PDF_TEXT_MIN = 30
+_PSEUDO_PDF_GRAM = 8
+_PSEUDO_PDF_COVERAGE_MIN = 0.50
+
+_PSEUDO_CONF_RANK = {"high": 0, "medium": 1, "low": 2}
+
+#: 假名（平/片假名 + 长音 + 半角片假名）
+_KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\u309d\u309e\u30fd\u30fe\uff66-\uff9d]")
+#: CJK 汉字（低唯一字符率信号的前置条件，避免误伤拉丁字母文本）
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+#: 替换符 / NUL / C0 控制符（正文里出现即损坏）
+_CORRUPT_CHARS = ("\ufffd", "\uffff", "\x00")
+_CONTROL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
+#: 经典 UTF-8↔Latin-1 mojibake 的 C1 控制符
+_C1_RE = re.compile(r"[\u0080-\u009f]")
+#: CJK/假名/ASCII 字母数字以外的字符（PDF 文字层对照用）
+_PSEUDO_CORE_STRIP_RE = re.compile(
+    r"[^0-9a-z\u3041-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _pseudo_bbox(block):
+    """块归一化 bbox（0..1、左上原点）；非法/缺省返回 None（不判 overlap）。"""
+    bbox = block.get("bbox") if isinstance(block, dict) else None
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        coords = [float(value) for value in bbox]
+    except (TypeError, ValueError):
+        return None
+    if not all(0.0 <= value <= 1.0 for value in coords):
+        return None
+    x0, y0, x1, y1 = coords
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return coords
+
+
+def _pseudo_area(bbox):
+    return (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+
+
+def _pseudo_overlap(text_bbox, image_bbox):
+    """text bbox 被 image bbox 覆盖的比例（交集 / text 面积，0..1）。"""
+    width = min(text_bbox[2], image_bbox[2]) - max(text_bbox[0], image_bbox[0])
+    height = min(text_bbox[3], image_bbox[3]) - max(text_bbox[1], image_bbox[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    return (width * height) / _pseudo_area(text_bbox)
+
+
+def _pseudo_image_blocks(blocks):
+    """{page -> [{id, bbox}]}：可参与 image_overlap 判定的 image 块。"""
+    mapping = defaultdict(list)
+    for block in blocks or []:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        page = _block_page(block)
+        bbox = _pseudo_bbox(block)
+        if page is None or bbox is None:
+            continue
+        mapping[page].append({"id": block.get("id"), "bbox": bbox})
+    return mapping
+
+
+def _pseudo_char_run(text):
+    """char_run 信号：同字符长串 / 损坏字符 / 低唯一字符率；无信号返回 None。"""
+    compact = _WS_RE.sub("", text)
+    if not compact:
+        return None
+    info = {}
+    best_char, best_len, cur_char, cur_len = "", 0, "", 0
+    for char in compact:
+        if char == cur_char:
+            cur_len += 1
+        else:
+            cur_char, cur_len = char, 1
+        if cur_len > best_len:
+            best_char, best_len = cur_char, cur_len
+    # 同字符长串只对非拉丁字符生效（英文 "Yeahhhhhh" 这类语气拖长是正常文字）
+    if best_len >= _PSEUDO_CHAR_RUN_MIN and ord(best_char) > 0x7F:
+        info["run_char"] = best_char
+        info["run_len"] = best_len
+    corrupt = sum(compact.count(char) for char in _CORRUPT_CHARS)
+    corrupt += len(_CONTROL_RE.findall(compact))
+    if corrupt:
+        info["corrupt_chars"] = corrupt
+        info["corrupt_ratio"] = round(corrupt / len(compact), 3)
+    # 低唯一字符率只对 CJK 文本生效（拉丁字母表太小，正常英文会全部误报）
+    cjk_ratio = len(_CJK_RE.findall(compact)) / len(compact)
+    if (len(compact) >= _PSEUDO_UNIQUE_MIN_LEN
+            and cjk_ratio >= _PSEUDO_UNIQUE_CJK_RATIO):
+        unique_ratio = len(set(compact)) / len(compact)
+        if unique_ratio <= _PSEUDO_UNIQUE_RATIO_MAX:
+            info["unique_ratio"] = round(unique_ratio, 3)
+    return info or None
+
+
+def _pseudo_ngram_loop(text):
+    """ngram_loop 信号：同一 n-gram 重复 >=3 次且覆盖 >=40% 文本；返回单元/次数/覆盖率。"""
+    compact = _WS_RE.sub("", text)
+    if len(compact) < 12:
+        return None
+    best_key = None
+    best_info = None
+    for size in _PSEUDO_NGRAM_SIZES:
+        counts = {}
+        for start in range(len(compact) - size + 1):
+            unit = compact[start:start + size]
+            counts[unit] = counts.get(unit, 0) + 1
+        for unit, count in counts.items():
+            if count < _PSEUDO_NGRAM_MIN_COUNT:
+                continue
+            coverage = count * size / len(compact)
+            if coverage < _PSEUDO_NGRAM_MIN_COVERAGE:
+                continue
+            if len(set(unit)) <= 1:
+                continue  # 单字符循环（hhhhhh）不是 n-gram 信号，由 char_run 负责
+            if not _PSEUDO_LOOP_MEANINGFUL_RE.search(unit):
+                continue  # 纯符号单元（..... / ____ / ……）= 目录点线/下划线，不报
+            key = (coverage, size, count)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_info = {"unit": unit, "count": count, "size": size,
+                             "coverage": round(coverage, 3)}
+    return best_info
+
+
+def _pseudo_kana_noise(text, language):
+    """kana_noise 信号：中文书里出现假名（正常日文书跳过；语言未知只报几乎全假名）。"""
+    compact = _WS_RE.sub("", text)
+    if not compact:
+        return None
+    kana_count = len(_KANA_RE.findall(compact))
+    if not kana_count:
+        return None
+    hiragana_count = len(_HIRAGANA_RE.findall(compact))
+    ratio = kana_count / len(compact)
+    lang = (language or "").strip().lower()
+    if lang in _PSEUDO_JP_LANGS:
+        return None  # 正常日文书：不报（不误伤）
+    if hiragana_count < _PSEUDO_KANA_MIN_COUNT:
+        # 只有片假名专名（书目里的日文书名/品牌名）不算"日文乱码正文" → 少报
+        return None
+    if lang:
+        if kana_count < _PSEUDO_KANA_MIN_COUNT or ratio < _PSEUDO_KANA_ZH_RATIO:
+            return None
+        return {"kana_count": kana_count, "hiragana_count": hiragana_count,
+                "ratio": round(ratio, 3), "language": lang}
+    if ratio < _PSEUDO_KANA_UNKNOWN_RATIO:
+        return None
+    return {"kana_count": kana_count, "hiragana_count": hiragana_count,
+            "ratio": round(ratio, 3), "language": ""}
+
+
+def _pseudo_mojibake(text):
+    """mojibake 信号：C1 控制符或经典乱码组合；拿不准不报。"""
+    compact = _WS_RE.sub("", text)
+    if not compact:
+        return None
+    c1_count = len(_C1_RE.findall(compact))
+    known = sum(compact.count(token) for token in _PSEUDO_MOJIBAKE_KNOWN)
+    hits = c1_count + known
+    if hits < _PSEUDO_MOJIBAKE_MIN:
+        return None
+    tiny = "锟斤拷" in compact or "ï¿½" in compact
+    if not tiny and hits / len(compact) < 0.1:
+        return None
+    return {"mojibake_chars": hits, "ratio": round(hits / len(compact), 3)}
+
+
+def _pseudo_pdf_page_text(doc, page):
+    """读 PDF 某页文字层（压白折叠）；越界/读失败返回 None（无法判定，不猜）。"""
+    if page < 1 or page > doc.page_count:
+        return None
+    try:
+        return _norm(doc[page - 1].get_text("text") or "")
+    except Exception:  # noqa: BLE001 —— 单页读失败按"无法判定"处理
+        return None
+
+
+def _pseudo_pdf_coverage(block_text, page_text):
+    """块文本在页文字层里的 8-gram 命中覆盖率；无法判定（无文字层/文本太短）返回 None。"""
+    if not page_text or len(page_text) < _PSEUDO_PDF_TEXT_MIN:
+        return None
+    core = _PSEUDO_CORE_STRIP_RE.sub("", _norm(block_text))
+    if len(core) < _PSEUDO_PDF_GRAM * 2:
+        return None
+    grams = [core[start:start + _PSEUDO_PDF_GRAM]
+             for start in range(0, len(core) - _PSEUDO_PDF_GRAM + 1, _PSEUDO_PDF_GRAM)]
+    if not grams:
+        return None
+    hits = sum(1 for gram in grams if gram in page_text)
+    return hits / len(grams)
+
+
+def _pseudo_confidence(kinds, info):
+    """候选置信度：pdf 强信号/强循环/假名占比高/长乱码串 → high；纯 overlap/乱码 → medium。"""
+    if "pdf_text_mismatch" in kinds:
+        return "high"
+    kana = info.get("kana_noise") or {}
+    if "kana_noise" in kinds:
+        if kana.get("ratio", 0) >= 0.20 or kana.get("kana_count", 0) >= 3:
+            return "high"
+        return "medium"
+    ngram = info.get("ngram_loop") or {}
+    if ngram.get("coverage", 0) >= _PSEUDO_PDF_COVERAGE_MIN:
+        return "high"
+    char_run = info.get("char_run") or {}
+    if (char_run.get("run_len") or 0) >= 10 or char_run.get("corrupt_chars") \
+            or char_run.get("unique_ratio") is not None:
+        return "high"
+    if "image_overlap" in kinds or "mojibake" in kinds:
+        return "medium"
+    return "low"
+
+
+def _pseudo_detail(kinds, info, overlap, image_ids):
+    """候选证据的一句话摘要（人类读）。"""
+    parts = []
+    if "image_overlap" in kinds:
+        parts.append("位于同页图片区域内（overlap={:.2f}，image_ids={}）".format(
+            overlap, image_ids or "无"))
+    if "ngram_loop" in kinds:
+        loop = info["ngram_loop"]
+        parts.append("n-gram 循环：单元 {!r} ×{}（覆盖 {:.0%}）".format(
+            _clip(loop["unit"], 24), loop["count"], loop["coverage"]))
+    if "char_run" in kinds:
+        run = info["char_run"]
+        bits = []
+        if "run_len" in run:
+            bits.append("同字符 {!r} ×{}".format(_clip(run["run_char"], 4), run["run_len"]))
+        if "corrupt_chars" in run:
+            bits.append("损坏字符 {} 个（{:.0%}）".format(
+                run["corrupt_chars"], run.get("corrupt_ratio", 0)))
+        if "unique_ratio" in run:
+            bits.append("唯一字符率 {:.0%}".format(run["unique_ratio"]))
+        parts.append("；".join(bits))
+    if "kana_noise" in kinds:
+        kana = info["kana_noise"]
+        parts.append("假名噪声：{:.0%} 假名（{} 个，language={}）".format(
+            kana["ratio"], kana["kana_count"], kana["language"] or "未知"))
+    if "mojibake" in kinds:
+        moji = info["mojibake"]
+        parts.append("乱码字符 {} 个（{:.0%}）".format(
+            moji["mojibake_chars"], moji["ratio"]))
+    if "pdf_text_mismatch" in kinds:
+        pdf = info["pdf_text_mismatch"]
+        parts.append("PDF 文字层找不到该块文本（8-gram 命中 {:.0%}，页文字层 {} 字）".format(
+            pdf["coverage"], pdf["page_text_chars"]))
+    return "；".join(parts)
+
+
+def _pseudo_text_impl(ctx, params):
+    pages = optional_int_list(params, "pages")
+    min_len = optional_int(params, "min_len", 6, minimum=1)
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
+    use_pdf_text = optional_bool(params, "use_pdf_text", True)
+
+    try:
+        blocks = ctx.popo_blocks
+    except BcaError as exc:  # 块表缺失 → 软失败（只读巡检不猜）
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"book": ctx.book, "workdir": str(ctx.workdir),
+                      "blocks_scanned": 0, "pages": 0, "image_blocks": 0,
+                      "language": None, "pdf": None, "pdf_text_pages": 0,
+                      "min_len": min_len, "max_candidates": max_candidates},
+            "note": _PSEUDO_TEXT_NOTE + "本轮说明：popo_blocks 不可读（{}）：跳过（软失败）".format(
+                _clip(str(exc), 120)),
+        }
+
+    notes = []
+    language = ""
+    try:
+        structure = ctx.structure
+    except BcaError as exc:
+        structure = {}
+        notes.append("structure 不可读（{}）：语言未知（假名信号按保守口径）".format(
+            _clip(str(exc), 120)))
+    metadata = structure.get("metadata") if isinstance(structure, dict) else None
+    if isinstance(metadata, dict) and isinstance(metadata.get("language"), str):
+        language = metadata["language"].strip().lower()
+
+    page_filter = set(pages or ())
+    image_by_page = _pseudo_image_blocks(blocks)
+    image_count = sum(len(items) for items in image_by_page.values())
+
+    pdf_path = ctx.pdf_path
+    pdf_doc = None
+    if use_pdf_text:
+        if pdf_path is None:
+            notes.append("未配置真值 PDF：跳过 pdf_text_mismatch（软失败，不算检测失败）")
+        else:
+            try:
+                pdf_doc = open_pdf(pdf_path)
+            except BcaError as exc:
+                notes.append("真值 PDF 不可读（{}）：跳过 pdf_text_mismatch".format(
+                    _clip(str(exc), 120)))
+    pdf_text_cache = {}
+    pdf_text_pages = 0
+    blocks_scanned = 0
+    pages_seen = set()
+    candidates = []
+
+    try:
+        for block in blocks or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in ("text", "page_footnote"):
+                continue
+            content = block.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            page = _block_page(block)
+            if page is None:
+                continue
+            if page_filter and page not in page_filter:
+                continue
+            display = _display(content)
+            if len(display) < min_len:
+                continue
+            blocks_scanned += 1
+            pages_seen.add(page)
+
+            kinds = []
+            info = {}
+            char_run = _pseudo_char_run(display)
+            if char_run:
+                kinds.append("char_run")
+                info["char_run"] = char_run
+            ngram_loop = _pseudo_ngram_loop(display)
+            if ngram_loop:
+                kinds.append("ngram_loop")
+                info["ngram_loop"] = ngram_loop
+            kana_noise = _pseudo_kana_noise(display, language)
+            if kana_noise:
+                kinds.append("kana_noise")
+                info["kana_noise"] = kana_noise
+            mojibake = _pseudo_mojibake(display)
+            if mojibake:
+                kinds.append("mojibake")
+                info["mojibake"] = mojibake
+
+            # image_overlap：只在"长文本或文字已可疑"时计入（短图注/署名/ISBN 不报）
+            bbox = _pseudo_bbox(block)
+            overlap = 0.0
+            image_ids = []
+            if bbox is not None:
+                for image in image_by_page.get(page, ()):
+                    ratio = _pseudo_overlap(bbox, image["bbox"])
+                    if ratio > overlap:
+                        overlap = ratio
+                        image_ids = [image["id"]]
+                    elif ratio == overlap and ratio > 0:
+                        image_ids.append(image["id"])
+                if overlap >= _PSEUDO_IMAGE_OVERLAP_MIN and (
+                        len(display) >= _PSEUDO_IMAGE_TEXT_LONG or kinds):
+                    kinds.insert(0, "image_overlap")
+                    info["image_overlap"] = {
+                        "ratio": round(overlap, 3),
+                        "image_ids": [item for item in image_ids if item is not None],
+                    }
+
+            if not kinds:
+                continue
+
+            # pdf_text_mismatch：仅对"位于图片区域内"的候选做（文字层无该文本 = 强信号）
+            if "image_overlap" in kinds and pdf_doc is not None:
+                if page not in pdf_text_cache:
+                    pdf_text_cache[page] = _pseudo_pdf_page_text(pdf_doc, page)
+                page_text = pdf_text_cache[page]
+                coverage = _pseudo_pdf_coverage(display, page_text)
+                if coverage is not None:
+                    info["pdf_text_mismatch"] = {
+                        "page": page,
+                        "coverage": round(coverage, 3),
+                        "page_text_chars": len(page_text),
+                    }
+                    if coverage < _PSEUDO_PDF_COVERAGE_MIN:
+                        kinds.append("pdf_text_mismatch")
+
+            confidence = _pseudo_confidence(kinds, info)
+            candidates.append({
+                "page": page,
+                "block_id": block.get("id"),
+                "type": block.get("type"),
+                "bbox": [round(value, 4) for value in bbox] if bbox else None,
+                "snippet": _clip(display, 160),
+                "len": len(display),
+                "kinds": kinds,
+                "confidence": confidence,
+                "overlap": round(overlap, 3) if overlap else None,
+                "image_ids": [item for item in image_ids if item is not None],
+                "detail": _pseudo_detail(kinds, info, overlap, image_ids),
+                "evidence": {
+                    "page": page,
+                    "block": {
+                        "id": block.get("id"),
+                        "type": block.get("type"),
+                        "bbox": [round(value, 4) for value in bbox] if bbox else None,
+                        "text_chars": len(display),
+                    },
+                    "signals": info,
+                    "language": language or None,
+                    "image_blocks_on_page": len(image_by_page.get(page, ())),
+                },
+            })
+    finally:
+        if pdf_doc is not None:
+            pdf_doc.close()
+
+    pdf_text_pages = sum(
+        1 for text in pdf_text_cache.values()
+        if text and len(text) >= _PSEUDO_PDF_TEXT_MIN)
+    if blocks_scanned == 0:
+        notes.append("没有可检测的 text 块（或 pages 过滤后为空）")
+    counts = {}
+    for candidate in candidates:
+        for kind in candidate["kinds"]:
+            counts[kind] = counts.get(kind, 0) + 1
+    candidates.sort(key=lambda item: (
+        _PSEUDO_CONF_RANK.get(item["confidence"], 3),
+        item["page"] or 0,
+        item["block_id"] if isinstance(item["block_id"], int) else -1,
+    ))
+    note = _PSEUDO_TEXT_NOTE
+    if notes:
+        note = note + "本轮说明：" + "；".join(notes)
+    return {
+        "candidates": _cap_candidates(candidates, max_candidates),
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {
+            "book": ctx.book,
+            "workdir": str(ctx.workdir),
+            "blocks_scanned": blocks_scanned,
+            "pages": len(pages_seen),
+            "image_blocks": image_count,
+            "language": language or None,
+            "pdf": str(pdf_path) if pdf_path is not None else None,
+            "pdf_text_pages": pdf_text_pages,
+            "min_len": min_len,
+            "max_candidates": max_candidates,
+        },
+        "note": note,
+    }
+
+
+#: 规范 check 名与执行顺序（14 项；单 check 平铺旧契约，多 check 返回 results 分组）
 _READABILITY_CHECKS = (
     "running_head",
     "chapter_boundary",
@@ -3048,6 +3563,7 @@ _READABILITY_CHECKS = (
     "cover_guard",
     "jp_proofread",
     "table_structure",
+    "pseudo_text",
 )
 
 #: 每个 check 接受的参数（其余参数拒绝；max_candidates 是候选列表共享参数）
@@ -3065,6 +3581,7 @@ _CHECK_PARAMS = {
     "cover_guard": ("max_candidates",),
     "jp_proofread": ("max_candidates",),
     "table_structure": ("max_candidates",),
+    "pseudo_text": ("max_candidates", "min_len", "pages", "use_pdf_text"),
 }
 
 #: check -> 实现函数（单项返回旧工具的完整契约）
@@ -3082,6 +3599,7 @@ _CHECK_IMPLS = {
     "cover_guard": _cover_guard_impl,
     "jp_proofread": _jp_proofread_impl,
     "table_structure": _table_structure_impl,
+    "pseudo_text": _pseudo_text_impl,
 }
 
 
@@ -3105,26 +3623,29 @@ def _readability_checks(params):
 
 @tool(
     name="readability_scan",
-    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~13 项——"
+    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~14 项——"
             "running_head 运行头/页码泄漏 / chapter_boundary 章节边界吞章 / "
             "note_block 连续注文块（N./[N]/①-⑳/a)）/ "
             "section_number_body 独立编号正文段 / paragraph_continuation 段末延续断段 / "
             "quote_pair 日文引号配对 / quote 引号方向 / "
             "readability_sample 抽读 N 页 digest / heading_coverage 目录↔Stage1↔标题三方覆盖 / "
             "latex_glyph TeX 缺字形与损坏字符 / cover_guard 封面三格式+源图守卫 / "
-            "jp_proofread 日文 OCR 校对（年号/拉丁 O/close-only 引号）/ table_structure 表格结构（colspan/列数/空列）；"
+            "jp_proofread 日文 OCR 校对（年号/拉丁 O/close-only 引号）/ table_structure 表格结构（colspan/列数/空列）/ "
+            "pseudo_text 生成失败伪文字候选（图片内文字/幻觉循环/乱码串）；"
             "单 check 返回平铺旧契约，多 check 返回 results 分组",
     params={
         "checks": {"type": "list[str]", "required": True,
-                   "desc": "要跑的巡检项（可多选，共 13 项）：running_head / chapter_boundary / "
+                   "desc": "要跑的巡检项（可多选，共 14 项）：running_head / chapter_boundary / "
                            "note_block / section_number_body / paragraph_continuation / "
                            "quote_pair / quote / readability_sample / heading_coverage / "
-                           "latex_glyph / cover_guard / jp_proofread / table_structure"},
+                           "latex_glyph / cover_guard / jp_proofread / table_structure / "
+                           "pseudo_text"},
         "max_candidates": {"type": "int", "required": False,
                            "desc": "候选列表最多返回条数（各 check 缺省：running_head 200 / "
                                    "chapter_boundary 200 / note_block 100 / section_number_body 200 / "
                                    "paragraph_continuation 400 / quote_pair 200 / heading_coverage 200 / "
-                                   "latex_glyph 200 / cover_guard 50 / jp_proofread 200 / table_structure 100）；cap 只影响返回条数，"
+                                   "latex_glyph 200 / cover_guard 50 / jp_proofread 200 / table_structure 100 / "
+                                   "pseudo_text 200）；cap 只影响返回条数，"
                                    "total/counts 仍是全量（截断看 truncated；超出 cap 时按全量顺序均匀抽取，"
                                    "back matter 也有代表；jp_proofread 按高严重度在前截断）"},
         "page_tolerance": {"type": "int", "required": False, "default": 2,
@@ -3141,13 +3662,19 @@ def _readability_checks(params):
                       "desc": "仅 quote：候选/信息列表最多返回条数（默认 100；跨来源轮转取样；"
                               "各检查总数见 counts）"},
         "pages": {"type": "list[int]", "required": False,
-                  "desc": "仅 readability_sample：1-based 页码列表（显式指定要抽读的页）"},
+                  "desc": "仅 readability_sample / pseudo_text：1-based 页码列表"
+                          "（readability_sample=显式抽读页；pseudo_text=只检测这些页）"},
         "page_start": {"type": "int", "required": False,
                        "desc": "仅 readability_sample：抽样页范围起点（与 pages 互斥）"},
         "page_end": {"type": "int", "required": False,
                      "desc": "仅 readability_sample：抽样页范围终点（与 pages 互斥）"},
         "count": {"type": "int", "required": False, "default": 20,
                   "desc": "仅 readability_sample：抽样页数上限（默认 20；显式 pages 时按给定页数）"},
+        "min_len": {"type": "int", "required": False, "default": 6,
+                    "desc": "仅 pseudo_text：参与检测的文本最短字数（默认 6；短于该长度的块跳过）"},
+        "use_pdf_text": {"type": "bool", "required": False, "default": True,
+                         "desc": "仅 pseudo_text：是否用真值 PDF 文字层做 pdf_text_mismatch 对照"
+                                 "（无 PDF/无文字层时自动跳过，软失败不算检测失败）"},
     },
     returns={
         "checks": "list[str]：本次跑的 check（去重保序，回显）",
@@ -3164,7 +3691,9 @@ def _readability_checks(params):
         "scanned": "dict（quote 单 check 平铺）",
         "sample/pages/summary": "（readability_sample 单 check 平铺；见旧契约）",
         "evidence/kinds": "（heading_coverage 候选带 evidence{toc_text/popo_ids/stage1_idx}；"
-                          "latex_glyph/cover_guard/jp_proofread 候选带 kind/char 或 format/detail）",
+                          "latex_glyph/cover_guard/jp_proofread 候选带 kind/char 或 format/detail；"
+                          "pseudo_text 候选带 page/block_id/bbox/snippet/len/kinds/confidence/"
+                          "overlap/evidence{signals}）",
         # 多 check
         "results": "dict[check -> 该 check 的完整旧契约 payload]（多 check 时）",
     },

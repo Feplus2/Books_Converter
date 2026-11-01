@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """tests/test_bca_contract.py — BCA 工具包契约层测试：context / registry / cli / 工具面。
 
-第 5 场工具治理后的契约门禁（质量优先，数量只作参考线）：
-- 模型面工具预算 ≈20 是「防无限扩张」的参考线，不是硬性 DoD；当前 22 个，
+第 5 场工具治理 + 2026-11-01 工具合并（35→30）后的契约门禁（质量优先，数量只作参考线）：
+- 模型面工具预算 ≈20 是「防无限扩张」的参考线，不是硬性 DoD；当前 30 个，
   其中 diagnose/verify、check_format_consistency/compare_epub_text 因语义不同保持独立；
-- 旧工具名必须从注册表移除（调用返回"未知工具"）；
+- 旧工具名必须从注册表移除（调用返回"未知工具"）；2026-11-01 合并批：
+  backup→snapshot(action=create)、pdf_text→pdf_read(mode=page|search|vlm)、
+  extract_facts→page_dossier(mode=facts)、endnote_pair→footnote_candidates(mode=endnote)、
+  popo_insert_image→popo_insert(mode=image)；
 - 合并工具的分派参数（mode/action/op/checks/formats）与跨参数拒绝仍在；
 - 未知参数依旧被 registry 拒绝；
-- CLI list 输出 count=22，且 Windows GBK 控制台不再 UnicodeEncodeError
+- CLI list 输出 count=30，且 Windows GBK 控制台不再 UnicodeEncodeError
   （第 5 场实测修复：stdout 统一 UTF-8 reconfigure + 兜底）。
 
 不依赖真实书；全部用 tempfile 合成最小产物。
@@ -63,19 +66,17 @@ def _make_book(root, name="book"):
 
 
 #: 第 5 场治理后 22 个 + 阶段 A1 新增 4 个 = 26；阶段1（图片资产/表格兜底）再新增 4 个 = 30；
-#: 脚注映射工具面（第 6 场）新增 5 个 = 35：
-#:   footnote_inventory / footnote_candidates / footnote_bind / footnote_audit / endnote_pair
-#: A1 新增：pdf_read（VLM OCR 兜底）/ structure_rebuild（整树重建）/
-#:           popo_insert_text（插 Stage1 不存在的合成块）/ structure_popo_nav_audit（四方一致性审计）
-#: 阶段1 新增：pdf_crop_image / popo_insert_image / table_fallback_mark / table_complexity_scan
+#: 脚注映射工具面（第 6 场）新增 5 个 = 35；2026-11-01 工具合并（M1–M5）35→30：
+#:   backup → snapshot(action=create)
+#:   pdf_text → pdf_read(mode=page|search|vlm)
+#:   extract_facts → page_dossier(mode=facts)
+#:   endnote_pair → footnote_candidates(mode=endnote)
+#:   popo_insert_image → popo_insert(mode=image)
 EXPECTED_TOOL_NAMES = (
-    "backup",
     "check_format_consistency",
     "compare_epub_text",
     "diagnose",
-    "endnote_pair",
     "epub_inspect",
-    "extract_facts",
     "footnote_audit",
     "footnote_bind",
     "footnote_candidates",
@@ -83,10 +84,8 @@ EXPECTED_TOOL_NAMES = (
     "page_dossier",
     "pdf_crop_image",
     "pdf_read",
-    "pdf_text",
     "popo_diff_stage1",
     "popo_insert",
-    "popo_insert_image",
     "popo_insert_text",
     "popo_list",
     "popo_remove",
@@ -125,6 +124,12 @@ LEGACY_TOOL_NAMES = (
     "quote_scan",            # -> readability_scan(checks=[quote])
     "readability_sample",    # -> readability_scan(checks=[readability_sample])
     "popo_unescape",         # -> popo_update(op=unescape)
+    # 2026-11-01 工具合并（M1–M5）
+    "backup",                # -> snapshot(action=create)
+    "pdf_text",              # -> pdf_read(mode=page|search)
+    "extract_facts",         # -> page_dossier(mode=facts)
+    "endnote_pair",          # -> footnote_candidates(mode=endnote)
+    "popo_insert_image",     # -> popo_insert(mode=image)
 )
 
 #: 保持独立（第 5 场审计：语义/输入/返回不同，不合并）；它们是合法工具名
@@ -133,13 +138,16 @@ INDEPENDENT_AFTER_AUDIT = ("diagnose", "verify", "check_format_consistency",
 
 #: 合并工具的分派参数（name -> (param, enum 值集合)）
 DISPATCH_PARAMS = {
-    "snapshot": ("action", {"diff", "rollback", "list"}),
-    "pdf_text": ("mode", {"page", "search"}),
+    "snapshot": ("action", {"create", "diff", "rollback", "list"}),
+    "pdf_read": ("mode", {"page", "search", "vlm"}),
     "stage1": ("mode", {"list", "search"}),
     "render_outputs": ("formats", None),
     "epub_inspect": ("mode", {"nav", "validate", "locate"}),
     "readability_scan": ("checks", None),
     "popo_update": ("op", {"update", "unescape"}),
+    "page_dossier": ("mode", {"page", "facts"}),
+    "footnote_candidates": ("mode", {"candidates", "endnote"}),
+    "popo_insert": ("mode", {"stage1", "image"}),
 }
 
 
@@ -208,7 +216,7 @@ class ToolSurfaceContractTest(unittest.TestCase):
     def test_tool_surface_matches_budgeted_list(self):
         names = sorted(spec.name for spec in list_tools())
         self.assertEqual(tuple(names), EXPECTED_TOOL_NAMES)
-        self.assertEqual(len(TOOLS), 35)
+        self.assertEqual(len(TOOLS), 30)
         self.assertEqual([spec.name for spec in list_tools()],
                          list(EXPECTED_TOOL_NAMES))
 
@@ -257,14 +265,29 @@ class ToolSurfaceContractTest(unittest.TestCase):
                     self.assertIsInstance(meta.get("enum"), list, name)
                     self.assertEqual(set(meta["enum"]), allowed, name)
 
+    def test_merged_tool_mode_defaults(self):
+        """2026-11-01 合并后各 mode/action 分派参数：非必填 + 保留旧默认（旧调用不改也走原行为）。"""
+        expectations = {
+            ("pdf_read", "mode"): "page",
+            ("page_dossier", "mode"): "page",
+            ("footnote_candidates", "mode"): "candidates",
+            ("popo_insert", "mode"): "stage1",
+            ("snapshot", "action"): "diff",
+        }
+        for (name, param), default in expectations.items():
+            with self.subTest(tool=name, param=param):
+                meta = get_tool(name).params[param]
+                self.assertFalse(meta.get("required", False), name)
+                self.assertEqual(meta["default"], default, name)
+
     def test_write_tools_have_write_tag_and_dry_run(self):
         write_tools = {spec.name for spec in list_tools()
                        if "write" in spec.tags}
         self.assertEqual(write_tools, {
-            "backup", "snapshot", "popo_update", "popo_insert", "popo_remove",
+            "snapshot", "popo_update", "popo_insert", "popo_remove",
             "structure_set", "render_outputs",
             "structure_rebuild", "popo_insert_text",
-            "pdf_crop_image", "popo_insert_image", "table_fallback_mark",
+            "pdf_crop_image", "table_fallback_mark",
             "footnote_bind",
         })
         for spec in list_tools():
@@ -273,11 +296,12 @@ class ToolSurfaceContractTest(unittest.TestCase):
 
     def test_unknown_param_still_rejected(self):
         cases = (
-            ("pdf_text", {"mode": "page", "pages": [1], "bogus": 1}),
+            ("pdf_read", {"mode": "page", "pages": [1], "bogus": 1}),
             ("stage1", {"mode": "list", "bogus": 1}),
             ("diagnose", {"bogus": 1}),
             ("verify", {"bogus": 1}),
             ("snapshot", {"action": "list", "bogus": 1}),
+            ("snapshot", {"action": "create", "bogus": 1}),
             ("popo_update", {"op": "update", "edits": [], "bogus": 1}),
             ("readability_scan", {"checks": ["quote"], "bogus": 1}),
             ("epub_inspect", {"mode": "nav", "bogus": 1}),
@@ -289,6 +313,10 @@ class ToolSurfaceContractTest(unittest.TestCase):
             ("structure_rebuild", {"bogus": 1}),
             ("popo_insert_text", {"items": [], "evidence": "x", "bogus": 1}),
             ("structure_popo_nav_audit", {"bogus": 1}),
+            ("page_dossier", {"mode": "facts", "pages": [1], "bogus": 1}),
+            ("footnote_candidates", {"mode": "endnote", "bogus": 1}),
+            ("popo_insert", {"mode": "image", "items": [], "evidence": "x",
+                             "bogus": 1}),
         )
         for name, params in cases:
             with self.subTest(tool=name):
@@ -298,7 +326,8 @@ class ToolSurfaceContractTest(unittest.TestCase):
                 self.assertIn("bogus", result["error"])
 
     def test_missing_required_dispatch_param(self):
-        for name in ("pdf_text", "stage1", "render_outputs", "readability_scan"):
+        for name in ("pdf_read", "stage1", "render_outputs", "readability_scan",
+                     "popo_insert"):
             with self.subTest(tool=name):
                 result = call_tool(name, {}, None)
                 self.assertFalse(result["ok"])
@@ -306,14 +335,23 @@ class ToolSurfaceContractTest(unittest.TestCase):
 
     def test_mode_cross_param_rejected(self):
         cases = (
-            ("pdf_text", {"mode": "page", "pages": [1], "query": "x"}),
-            ("pdf_text", {"mode": "search", "query": "x", "max_chars_per_page": 1}),
+            ("pdf_read", {"mode": "page", "pages": [1], "query": "x"}),
+            ("pdf_read", {"mode": "search", "query": "x", "max_chars_per_page": 1}),
+            ("pdf_read", {"mode": "vlm", "pages": [1], "vlm": True}),
             ("stage1", {"mode": "list", "query": "x"}),
             ("stage1", {"mode": "search", "query": "x", "types": ["text"]}),
             ("epub_inspect", {"mode": "nav", "pages": [1]}),
             ("readability_scan", {"checks": ["quote"], "count": 3}),
             ("popo_update", {"op": "update", "ids": [1], "reason": "x"}),
             ("snapshot", {"action": "diff", "dry_run": True}),
+            ("snapshot", {"action": "create", "snapshot": "x"}),
+            ("snapshot", {"action": "list", "label": "x"}),
+            ("page_dossier", {"mode": "page", "page": 1, "pages": [1]}),
+            ("page_dossier", {"mode": "facts", "pages": [1], "max_chars": 10}),
+            ("footnote_candidates", {"mode": "candidates",
+                                     "include_text_notes": True}),
+            ("footnote_candidates", {"mode": "endnote",
+                                     "marker_block_ids": [1]}),
         )
         for name, params in cases:
             with self.subTest(tool=name):
@@ -335,9 +373,13 @@ class ToolSurfaceContractTest(unittest.TestCase):
         pdf_read = get_tool("pdf_read")
         self.assertEqual(tuple(pdf_read.tags), ("pdf", "read"))
         self.assertNotIn("write", pdf_read.tags)
-        self.assertTrue(pdf_read.params["pages"]["required"])
+        # 2026-11-01 合并 pdf_text：pages 由必填变"page/vlm 必填、search 可选"
+        self.assertFalse(pdf_read.params["pages"]["required"])
         self.assertEqual(pdf_read.params["pages"]["type"], "list[int]")
+        self.assertEqual(set(pdf_read.params["mode"]["enum"]),
+                         {"page", "search", "vlm"})
         self.assertIs(pdf_read.params["vlm"]["default"], False)
+        self.assertEqual(pdf_read.params["query"]["type"], "str")
 
         audit = get_tool("structure_popo_nav_audit")
         self.assertIn("read", audit.tags)
@@ -396,7 +438,7 @@ class RegistryTest(unittest.TestCase):
 
     def test_list_and_describe(self):
         names = [spec.name for spec in list_tools()]
-        self.assertIn("pdf_text", names)
+        self.assertIn("pdf_read", names)
         self.assertIn(_UNIT_TOOL_NAME, names)
         spec = get_tool(_UNIT_TOOL_NAME)
         self.assertIsInstance(spec, ToolSpec)
@@ -447,7 +489,7 @@ class CliTest(unittest.TestCase):
         code, payload = _cli_json(["list"])
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["count"], 35)
+        self.assertEqual(payload["count"], 30)
         names = [item["name"] for item in payload["tools"]]
         self.assertEqual(tuple(sorted(names)), EXPECTED_TOOL_NAMES)
         for name in LEGACY_TOOL_NAMES:
@@ -485,7 +527,7 @@ class CliTest(unittest.TestCase):
             sys.stdout = old_stdout
         self.assertEqual(code, 0)
         payload = json.loads(raw.getvalue().decode("utf-8"))
-        self.assertEqual(payload["count"], 35)
+        self.assertEqual(payload["count"], 30)
         text = json.dumps(payload, ensure_ascii=False)
         # 证明本用例真的覆盖旧 bug：输出里含 GBK 不能编码的字符（⑳）
         with self.assertRaises(UnicodeEncodeError):

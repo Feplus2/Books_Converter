@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 # 键 = --translate 目标语言码；未收录语言直接用语言码本身
 LANG_SUFFIX = {"zh": "cn", "ja": "jp", "en": "en"}
 
+#: TeX 图片统一尺寸约束：宽度占满版心 + 高度不超 0.92 版心高（keepaspectratio 取满足者）。
+#: 只给 width 时，旋转页/整页表格兜底图（jixie p409，1041×2081）高度超页会被 PDF 页边界
+#: 裁掉约 5%（jixie 实战发现，FIXLOG 118）；普通宽图行为不变（width 先满足）。
+_TEX_IMG_OPTIONS = "width=\\linewidth,height=0.92\\textheight,keepaspectratio"
+
 # ---------------------------------------------------------------------------
 # 单元构建（复用 stage3 全部语义判定）
 # ---------------------------------------------------------------------------
@@ -81,9 +86,95 @@ def _resolve_images_dir(work_dir: Path, structure: dict) -> str:
     return ""
 
 
+def _select_engine_cache(work_dir: Path, structure: dict, popo_blocks,
+                          prefer_engine: str | None = None) -> tuple:
+    """按 popo image 块 source_id 的"图片路径 + 页码"映射质量选择 Stage1 缓存。
+
+    FIXLOG 121：双缓存书（民法总论/高等数学）的 popo 块来自 paddleocr，但导出层
+    原先按硬编码顺序优先 mineru，image source_id 映射错位导致 md/TeX 图片大量丢失
+    （EPUB 路径用流水线本次 engine，正常）。双缓存下"能映射到图片"可能同时成立，
+    单看命中率会在 mineru/paddleocr 间选错（gaoshu 两缓存都接近 100%）——因此同时
+    核对 content_list[item].page_idx 与 popo 块 page 是否一致（页码对得上才是同一份
+    Stage1 来源）。得分 = (图片命中率, 页码一致率)，取字典序最大；全 0 或没有 image
+    块时保持原顺序第一个（失败方向=旧行为不变）。
+    返回 (content_list, images_dir, engine)。
+    """
+    order = [structure.get("engine") or "", "vlm", "mineru", "paddleocr"]
+    popo_all = popo_blocks if isinstance(popo_blocks, list) else []
+    image_blocks = [b for b in popo_all
+                    if isinstance(b, dict) and b.get("type") == "image"]
+
+    def _score(cache):
+        cl = cache.get("content_list") or []
+        if not cl or not image_blocks:
+            return (-1.0, -1.0)
+        hit = 0
+        page_ok = 0
+        for b in image_blocks:
+            try:
+                idx = int(str(b.get("source_id", "")).rsplit(":", 1)[1])
+                src = cl[idx]
+            except (ValueError, IndexError, TypeError):
+                continue
+            if src.get("img_path") or src.get("image_path"):
+                hit += 1
+                page = b.get("page")
+                page_idx = src.get("page_idx")
+                if (isinstance(page_idx, int) and not isinstance(page_idx, bool)
+                        and isinstance(page, int) and not isinstance(page, bool)
+                        and page_idx + 1 == page):
+                    page_ok += 1
+        n = float(len(image_blocks))
+        return (hit / n, page_ok / n)
+
+    candidates = []
+    seen = set()
+    for eng in order:
+        if not eng or eng in seen:
+            continue
+        seen.add(eng)
+        if not (work_dir / eng).is_dir():
+            continue
+        cache = _load_cache(work_dir, eng)
+        if not cache["content_list"] and not cache["markdown"]:
+            continue
+        candidates.append((eng, cache, _score(cache)))
+    if not candidates:
+        return [], "", ""
+    # 优先本次运行引擎（pipeline 显式传入）或 workdir 里记录的 stage1_engine.json；
+    # 双缓存且两缓存都能映射时，只有"本次运行用哪个引擎"是唯一权威（gaoshu 实测）。
+    _prefer = prefer_engine
+    if not _prefer:
+        _stamp = work_dir / "stage1_engine.json"
+        if _stamp.is_file():
+            try:
+                _data = json.loads(_stamp.read_text(encoding="utf-8"))
+                _prefer = _data.get("engine")
+            except (OSError, ValueError):
+                _prefer = None
+    if _prefer:
+        for _eng, _cache, _sc in candidates:
+            if _eng == _prefer:
+                logger.info("  缓存引擎选择: %s（显式 engine / stage1_engine.json；候选 %s）" % (
+                    _eng, ", ".join(c[0] for c in candidates)))
+                return _cache["content_list"], _cache["images_dir"], _eng
+    best_i = 0
+    for i, item in enumerate(candidates):
+        if item[2] > candidates[best_i][2]:
+            best_i = i
+    chosen = candidates[best_i] if candidates[best_i][2][0] > 0 else candidates[0]
+    if len(candidates) > 1 and chosen[2][0] > 0:
+        logger.info("  缓存引擎选择: %s（image 命中率 %.0f%% / 页码一致率 %.0f%%；候选 %s）" % (
+            chosen[0], chosen[2][0] * 100, chosen[2][1] * 100,
+            ", ".join("%s=(%.0f%%,%.0f%%)" % (c[0], c[2][0] * 100, c[2][1] * 100)
+                      for c in candidates)))
+    return chosen[1]["content_list"], chosen[1]["images_dir"], chosen[0]
+
+
 def build_units(work_dir: str | Path, use_translations: bool = True,
                 zh_override: bool | None = None,
-                footnote_bindings: dict | None = None) -> list:
+                footnote_bindings: dict | None = None,
+                engine: str | None = None) -> list:
     """从工作目录缓存重建 stage3 单元（HTML parts 已含全部结构判定）。
 
     zh_override：强制中文标点转换开关（译文按目标语言定，与原文语言无关）；
@@ -97,18 +188,8 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
     structure = json.loads((work_dir / "structure.json").read_text(encoding="utf-8"))
     blocks_file = structure.get("popo_blocks_file")
     popo_blocks = json.loads((work_dir / blocks_file).read_text(encoding="utf-8")) if blocks_file else []
-    content_list = []
-    images_dir = ""
-    for eng in (structure.get("engine") or "", "vlm", "mineru", "paddleocr"):
-        if eng and (work_dir / eng).is_dir():
-            cache = _load_cache(work_dir, eng)
-            # 空壳引擎目录（如只余 vlm_state.db 的旧实验残留）不算缓存：
-            # 失败方向=跳过它继续找，绝不用空 content_list 渲染正文
-            # （054 病例：body_range 塌成空 → md/tex 只剩前后页）
-            if not cache["content_list"] and not cache["markdown"]:
-                continue
-            content_list, images_dir = cache["content_list"], cache["images_dir"]
-            break
+    content_list, images_dir, _chosen_engine = _select_engine_cache(
+        work_dir, structure, popo_blocks, prefer_engine=engine)
     translations = None
     tfile = work_dir / "translations.json"
     if use_translations and tfile.is_file():
@@ -1070,6 +1151,35 @@ def _referenced_fids(events):
     return used
 
 
+def _squash_plain(html_text):
+    """HTML 片段 → 压白纯文本（仅用于图题重复判定，不改输出）。"""
+    if not isinstance(html_text, str):
+        return ""
+    text = re.sub(r"<[^>]+>", " ", html_text)
+    text = _html.unescape(text)
+    return re.sub(r"\s+", "", text)
+
+
+def _drop_duplicate_img_captions(events):
+    """TeX 专用（FIXLOG 122）：图 alt 与紧随其后的图注段同文时，去掉 \caption*。
+
+    现状：popo image 块同时发射 <img alt=cap> 与 <p><small>cap</small></p>。
+    EPUB alt 不可见无重复；TeX 的 \caption* 与图注段都会显示 → 图题重复两行。
+    失败方向=不变：alt 为空 / 下一事件不是段 / 文本不同 → 原样保留。
+    """
+    out = []
+    for i, ev in enumerate(events):
+        if (ev[0] == "img" and i + 1 < len(events)
+                and events[i + 1][0] == "p"):
+            alt = _squash_plain(ev[2]) if len(ev) > 2 else ""
+            caption = _squash_plain(events[i + 1][1])
+            if alt and alt == caption:
+                out.append(("img", ev[1], ""))
+                continue
+        out.append(ev)
+    return out
+
+
 def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     """一个单元 → TeX 片段。脚注直接用 \footnote{…} 内联。
 
@@ -1088,6 +1198,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     if not events:
         for el in soup.contents:
             _walk(el, events)
+    events = _drop_duplicate_img_captions(events)
     for ev in events:
         if ev[0] == "fndef":
             fns[ev[1]] = ev[2]
@@ -1185,7 +1296,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             # [H] 精确就位 + \caption*（书自带图号"图 1-7"，自动编号叠加成
             # "图 11: 图 1-7" 实测；caption 宏包提供星号形式）
             out.append("\\begin{figure}[H]\n\\centering\n"
-                       f"\\includegraphics[width=\\linewidth]{{{src}}}\n{cap}\n\\end{{figure}}\n")
+                       f"\\includegraphics[{_TEX_IMG_OPTIONS}]{{{src}}}\n{cap}\n\\end{{figure}}\n")
         elif ev[0] == "table":
             rows = ev[1]
             ncol = max(len(r) for r in rows)
@@ -1216,7 +1327,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                 _cap = (f"\\caption*{{{_tex_escape(_alt, quotes=True)}}}\n"
                         if _alt else "")
                 out.append("\\begin{figure}[H]\n\\centering\n"
-                           f"\\includegraphics[width=\\linewidth]{{{_src}}}\n"
+                           f"\\includegraphics[{_TEX_IMG_OPTIONS}]{{{_src}}}\n"
                            + _cap + "\\end{figure}\n")
     # 未锚定尾注 + 未被引用的 fndef：章末显式注释列表（内容不丢）
     used_fids = _referenced_fids(events)
@@ -1444,7 +1555,8 @@ def export_tex(units: list, out_dir: Path, book_name: str, title: str,
 def export_book(work_dir: str | Path, formats: set[str], *,
                 md_split: bool = False, md_dialect: str = "gfm",
                 tex_full: bool = True, export_lang: str = "auto",
-                trans_lang: str = "zh", progress=None) -> dict:
+                trans_lang: str = "zh", progress=None,
+                engine: str | None = None) -> dict:
     """导出编排：按语言选项构建单元（原文/译文/双出），按形态写产物。
 
     命名口径（病例 062 用户裁定）：原文产物恒为原名直出，译文产物恒带
@@ -1454,6 +1566,11 @@ def export_book(work_dir: str | Path, formats: set[str], *,
     _report = progress or (lambda *a, **kw: None)
     work_dir = Path(work_dir)
     structure = json.loads((work_dir / "structure.json").read_text(encoding="utf-8"))
+    _blocks_file = structure.get("popo_blocks_file")
+    _popo_blocks = (json.loads((work_dir / _blocks_file).read_text(encoding="utf-8"))
+                    if _blocks_file else [])
+    _cl, _selected_images_dir, _selected_engine = _select_engine_cache(
+        work_dir, structure, _popo_blocks, prefer_engine=engine)
     meta = structure.get("metadata", {})
     author = ", ".join(meta.get("authors", []) or [])
     book_lang = meta.get("language", "zh") or "zh"
@@ -1474,13 +1591,15 @@ def export_book(work_dir: str | Path, formats: set[str], *,
         is_trans = lang == "trans"
         units = build_units(
             work_dir, use_translations=is_trans,
-            zh_override=(trans_lang == "zh") if is_trans else None)
+            zh_override=(trans_lang == "zh") if is_trans else None,
+            engine=engine)
         name = _safe_stem(f"{title_orig}_{suf}" if is_trans else title_orig)
         disp = title_disp if is_trans else title_orig
         unit_lang = trans_lang if is_trans else book_lang
-        # 与 build_units 同口径选 Stage1 images 目录（task-19 E1：旧实现只看
-        # 第一个存在的引擎目录，mineru 无 images/ 时图片漏拷）
-        images_dir = _resolve_images_dir(work_dir, structure)
+        # 与 build_units 同口径选 Stage1 images 目录（FIXLOG 121：按 image 映射
+        # 命中率选缓存；_select_engine_cache 同时服务 units 与图片拷贝，避免
+        # "units 引用 paddleocr 图名、拷贝却用 mineru 目录" 的错位）
+        images_dir = _selected_images_dir
         # 阶段1 popo 图片资产（image 块 block.asset / 表格图片兜底）：
         # 交付产物 images/ 需要这些文件，md/tex 的链接才不悬空。
         assets_dir = work_dir / "assets"

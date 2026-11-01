@@ -3031,3 +3031,171 @@
 - **修复**（stage3_epub.py，窄）：前/后页渲染新增“整页图优先”——popo 同页存在可渲染 image 块（bbox 归一化面积 ≥90%）时，过滤 content_list 同页 text/image/title/table 中与整页图 bbox 覆盖 ≥50% 的重复项/碎片，并补回整页图 bbox 之外的真实 popo 文字；page_footnote 不参与过滤（内容不丢）。无整页图/asset 不可用/bbox 非法/无 workdir → 完全保持旧行为（失败方向=不动作）。
 - **验证**：新增 tests/test_stage3_front_page_filter.py 9 例（正反例/90% 边界/失败方向）；圣殿仅 front_03 变化（重复文字与碎片清除、两整页图在、其余 13 xhtml 逐字不变、nav 41、validate 0 issues）；hanyu/liuqing/izuno 回归 xhtml/图片/nav 不变（字节差为 EPUB 生成器非确定性）。
 - **状态**：完成（未提交源码前 Lead 已亲验 front_03 无重复标题/碎片；另行安排独立复核）。
+
+## 病例 117｜工具面合并 35→30（M1–M5，工具治理，2026-11-01）
+
+- **背景**：用户指出"工具从 22 涨到 35，增加工具不是免费的"，要求审计后合并入口（不是删能力）。
+  依据 `docs/BCA-工具面审计-2026-11-01.md` §2.2；原则：只合并入口、行为语义不变、失败方向不变；
+  旧名从注册表移除（不做别名）；合并后工具面 **35→30**。
+- **合并（文件：函数）**：
+  - M1 `pdf_text` → `pdf_read(mode=page|search|vlm)`（bca/pdf_tools.py：pdf_read；search 实现并入；
+    page 保留 vlm 布尔兜底并加 quality，vlm=强制逐页 OCR）；
+  - M2 `backup` → `snapshot(action=create)`（bca/safety_tools.py：_snapshot_create_impl；审计记
+    tool=snapshot/params.action=create；bca_agent/loop.py 同步）；
+  - M3 `extract_facts` → `page_dossier(mode=facts)`（bca/read_tools.py：page_dossier 分派）；
+  - M4 `endnote_pair` → `footnote_candidates(mode=endnote)`（bca/footnote_tools.py：_endnote_impl；
+    only_unbound 两 mode 共用）；
+  - M5 `popo_insert_image` → `popo_insert(mode=image)`（bca/mutate_tools.py：popo_insert 分派→
+    bca/image_asset_tools.py:insert_image_impl 懒加载，避免循环 import）。
+- **契约门禁**（tests/test_bca_contract.py）：EXPECTED_TOOL_NAMES 30；LEGACY_TOOL_NAMES 增 5 个旧名；
+  DISPATCH_PARAMS 增 5 个 mode/action 分派（含枚举）；write 工具集合去 backup/popo_insert_image；
+  新增各合并工具 mode/action 默认值断言；CLI list count=30。
+- **验证**：**62 个测试文件全 exit=0**（bca 30 个测试文件，本批相关：pdf_read 56 / read_tools 67 /
+  mutate 68 / image 21 / agent 11 / contract 29 / footnote 36 tests）；真书只读冒烟：
+  pdf_read search 检索、page_dossier facts、footnote_candidates endnote 数字与旧
+  _regress/agent-runs/bca-fn-001/tools-smoke/REPORT.md §2 逐项一致（baci/defend/hanyu/liuqing/izuno）、
+  popo_insert(mode=image) dry_run、snapshot create→list→rollback 链路。
+- **文档**：bca/README.md（清单 30 + 2026-11-01 合并映射 + 合并参数设计）、bca_agent/README.md、
+  docs/BCA-工具台-v0.md §20。
+- **状态**：完成（2026-11-01；按 AGENTS 未 commit）。工具面 30 冻结于此轮；观察项不变：
+  search_everywhere（下里程碑 <5 次实际调用则退休）、table_fallback_mark（jixie 兜底批处理给第 2 次真实使用）。
+
+## 病例 118｜TeX 图片过大越过页面被裁切（jixie 表格图片兜底实战发现，2026-11-01）
+
+- **现象**：jixie 表格图片兜底后，TeX→PDF 有 **18 处图片越过页面边界、7 张高于页高**；典型 p409（旋转 90° 印刷的密封圈表，资产 1041×2081）PDF 底部约 45.5pt（~5%）被页边界裁掉，页底图注看不到；EPUB/MD/源图完整。
+- **根因**：`stage3_export.py` 的图片发射只给 `width=\\linewidth`（img 事件与表内嵌图两处）。超高图宽度满足版心后高度超出版心，LaTeX 本身不裁，但 PDF 页边界把超出部分截断显示。
+- **修补**（stage3_export.py）：新增 `_TEX_IMG_OPTIONS = "width=\\linewidth,height=0.92\\textheight,keepaspectratio"`，两处图片发射统一使用（宽/高双上限，LaTeX 取满足者缩放；普通宽图行为不变=宽度先满足）；封面独立路径（0.8\\linewidth）不动。
+- **验证**：
+  - 单测 5 文件全绿（test_stage3_export 65 / table_images 6 / export_fixes 12 / image_render 9 / render_consistency 18；断言同步新选项）。
+  - jixie 真书：PDF **1675→1665 页**、越界图 **18→0**、高于页高 **7→0**、xelatex 错误 8 条同因同数、Missing character 0；703 处图片全部在页内，702/702 正文图带高度约束。
+  - 真书回归：izuno 233→231 页、越界图 2→0、54/54 正文图带约束、错误 0/缺字 0；liuqing 298 页不变、2/2 图引用正常、错误 0/缺字 0。
+  - 亲读：p409 修复前 PDF 物理页 1416（表体被切断、无图注）→ 修复后 1406（整表完整+图注在）；对照图 output/BCA验收-jixie-机械设计手册-2026-11-01/evidence/页图对比{,_高度约束后}/。
+  - 证据：output/BCA验收-jixie-机械设计手册-2026-11-01/evidence/检查JSON/{tex-image-height-fix-regression.json,pdf-image-overflow-compare.json,pdf_fallback_page_map_v2.json}。
+- **状态**：完成（2026-11-01，未 commit）；jixie 验收包 PDF 已替换为修复后版本，00-验收说明 §8 记录。
+
+## 病例 119｜OCR 伪文字清理能力（readability_scan check=pseudo_text + 圣殿测试集清理，2026-11-01）
+
+- **背景**：用户 2026-11-01 批准"生成失败伪文字清理"能力方向；政策已写入 docs/BCA-修复边界与责任分层.md §4.1（图片内文字被 OCR 成正文 / 幻觉循环 / 乱码串 → 归档式删除 + 裁图兜底；失败方向=不动作，证据不足不删）。
+- **能力**（bca/scan_tools.py）：`readability_scan(check=pseudo_text)`（13→14 项，只读、只报候选、失败方向=少报）——六信号：image_overlap（text bbox 被同页 image 覆盖≥80% 且长文本/可疑）、ngram_loop（n-gram 循环）、char_run（同字符长串/U+FFFD/控制符/CJK 低唯一字符率）、kana_noise（中文书里平假名噪声；日文书跳过）、mojibake、pdf_text_mismatch（给 PDF 时 8-gram 命中<50% 且块在图片区域内）；参数 max_candidates/min_len/pages/use_pdf_text；无 PDF/无块表软失败。
+- **防误报（本轮最重要回归）**：初版 CJK 低唯一字符率对英文整本误报（defend 860 / born 929 / qft 1593 条）→ 改 CJK-only + 阈值 0.15 + 同字符长串限非拉丁 + kana 需平假名 + ngram 加严；补英文/日文/电话号/目录点线/片假名专名负例。11 本只读普扫：hanyu 2/izuno 1/gaoshu 4/jixie 1 经页图复核均为正常内容（表格/公式/文学重复/点线），未误报。
+- **清理链路**（复用现有工具、不新增工具）：`pdf_crop_image` 裁图 + `popo_insert(mode=image)` 兜底照片 + `popo_remove` 归档删除。
+- **圣殿测试集**（暂存副本，live 只读）：round3 8 候选 → 删 4（P40/289、P40/290、P253/2414、P116/1020，其中两条先补图再删）、留 4（P63/P87 真实印刷省略号、P15 摄影署名、P371 ISBN，失败方向=不动作）；另经 Lead 批准扩展同页同照片区 P40 283/284/285/287/288 五块一并清理 → 共删 9 块 + 插入 2 图。popo 3576→3569（保留 3565 块逐字节一致）、structure sha256 不变、归档 3 个 jsonl 9/9 可找回、4 快照可回滚；重渲染后 pseudo_text 7→2（保留项 low）、14 项巡检/diagnose 42 findings 与基线一致、EPUB validate valid、三格式被删片段清零、compare_epub_text real_loss=8 全归因被删伪文字。
+- **准入**：普遍性扫描 11 本 → 真实信号仅圣殿 1 本 → **检查项准入未达 ≥2 本，按观察项/待定处理**（bca/README.md 已标注；全库回归继续积累第 2 本证据前不视作已固化）。
+- **测试/证据**：tests/test_bca_pseudo_text.py 30 例 + scan_extra 57 + scan_tools 67（计数 13→14 同步）+ contract 29 全绿；docs/BCA-OCR伪文字清理-2026-11-01.md；_regress/agent-runs/bca-ocr-clean-001/{REPORT.md, evidence/00-14}。
+- **状态**：完成（2026-11-01，未 commit）；能力可用、清理链路已验证，检查项观察项。
+
+## 病例 120｜compare_epub_text 把 MathML annotation 当正文（数学书假差，2026-11-01）
+
+- **现象**：全库回归批 1 发现：gaoshu（高等数学）旧/新 EPUB 对比报 chars 265,543→605,575（+128%）、
+  real_loss 2,998 条、missing_5grams 27,914——但逐字符复核显示正文几乎完全一致。
+- **根因**：EPUB 数学章含 `<annotation encoding="application/x-tex">LaTeX 源码</annotation>`（FIXLOG 044 有意为之，
+  阅读器不显示，供复制公式）。`bca/epub_read_tools.py::_read_epub` 存 raw 后由 `_clean_fragment` 去标签，
+  annotation 里的 LaTeX 文本被当正文参与段落/5-gram 对比 → 新产物多出的 annotation 被算成新增内容。
+- **修补**（bca/epub_read_tools.py）：`_read_epub` 读入即剔除 `<annotation …>…</annotation>`（正则大小写/跨行容忍），
+  texts/flat/段落/nav 同口径；`_COMPARE_NOTE` 增口径说明。
+- **验证**：新增 `tests/test_bca_epub_tools.py::test_mathml_annotation_ignored_in_compare`（只差 annotation 的两版判零差）；
+  test_bca_epub_tools 30 例 + test_bca_contract 29 例全绿；真实 gaoshu 复核：
+  chars 265,543→265,840、real_loss **2,998→13**、missing_5grams **27,914→1,339**（残余为旧产物全半角标点/省略号
+  归一化，已按 F3/F7 分类为观察项）。
+- **状态**：完成（2026-11-01）。全库回归证据：_regress/agent-runs/bca-lib-regress-001/evidence/gaoshu/compare_epub_postfix.json。
+
+## 病例 121｜md/TeX 导出双缓存书丢图（导出层引擎选择错位，2026-11-01）
+
+- **现象**：全库回归批 1 亲读抽检发现：民法总论（minfa）产品 PDF 只剩图题「图 1-1 抗辩的分类」、图本身消失；
+  md/TeX 图片引用 91→4（EPUB 正常 91）。高等数学（gaoshu）md/TeX 图片引用 111，少于正文应有量。
+- **根因链**：stage3_export.build_units 选 Stage1 缓存按硬编码顺序（structure.engine=hybrid → vlm → mineru
+  → paddleocr），双缓存书永远先命中 mineru；而这两本的 popo_blocks source_id 来自 paddleocr（minfa
+  90/90 图片+页码对上；gaoshu 来自 mineru，195/195）→ units 里 image source_id 映射错位，md/TeX 丢图。
+  EPUB 路径用流水线本次 engine，故正常。另有第二处同类问题：export_book 的 _copy_images 仍用
+  _resolve_images_dir（同一硬编码顺序），会出现「units 引用 paddleocr 图名、拷贝却用 mineru 目录」的悬空。
+- **修补**（stage3_export.py / pipeline.py）：
+  - 新增 _select_engine_cache()：候选缓存按「popo image 块 source_id → content_list 图片路径命中率 + 页码一致率」评分；
+    显式 engine（pipeline 传入）或 workdir 的 stage1_engine.json 优先（双缓存都能映射时唯一权威）；全 0 时保持旧顺序（不动作）；
+  - build_units / export_book 共用该选择（units 与图片拷贝同源，绝不错位）；pipeline 传本次 engine 并写
+    <workdir>/stage1_engine.json；
+  - 失败方向：无 image 块/无缓存/命中率全 0 → 旧行为不变。
+- **验证**：新增 tests/test_stage3_export_engine_select.py 7 例（命中率选择/页码 tiebreak/显式 engine/stage1_engine.json/
+  单缓存旧行为/无 image 块不崩/md·tex 共用）；test_stage3_export 65 + table_images 6 + export_fixes 12 + image_render 9 全绿。
+  真书：minfa md/tex 图片引用 4→91、TeX 图片文件 93（92+封面）、xelatex 0 错误、PDF 594 页；亲读产品 PDF p25
+  图 1-1 图形恢复（仅图题重复=既有显示口径，观察项）。gaoshu 按 popo 真值源选 mineru：EPUB 196 图/refs、md/tex 111、
+  xelatex 0 错误、672 页；旧产物图片 214 文件但仅 37 refs（历史混合来源），新产物 196 refs 属改善，作为 delta 观察记录。
+- **状态**：完成（2026-11-01；批 1 矩阵已按修正后重算，23/23 PASS_WITH_OBS）。证据：_regress/agent-runs/bca-lib-regress-001/。
+
+## 病例 122｜TeX 图题重复（图 alt 与图注段同文双份，2026-11-01）
+
+- **现象**：全库回归批 1 亲读 minfa 产品 PDF：图 1-1 下方出现两行完全相同的图题。
+- **根因**：stage3_epub._render_popo_body 的 image 块同时发射 <img alt=图题> 与 <p><small>图题</small></p>。
+  EPUB 中 alt 不可见无重复；md 中 alt 是替文本不显形；TeX 发射器把 alt 转成 \caption*{…}，
+  与图注段同时可见 → 图题重复两行（凡有 image_caption 块的书都会中）。
+- **修补**（stage3_export.py）：新增 _drop_duplicate_img_captions(events)，TeX 渲染前若 img 的 alt 与紧随其后
+  的图注段归一文本相同 → 该 img 不再发射 \caption*（保留图注段，可见文本只一份）；
+  失败方向=不动：alt 空/下一事件非段/文本不同 → 原样保留；md/EPUB 不改（md 的 alt 是替换文本）。
+- **验证**：tests/test_stage3_export_table_images.py 新增 3 例（去重/异文保留/md 不改）+ 原 6 例全绿；
+  真书 minfa：交付 tex 图题出现次数 2→1、\caption* 消失；重编译 PDF 584 页（原 594）、xelatex 0 错误、缺字 0；
+  md/tex 图片引用 91/91、EPUB 92 图不变。
+- **状态**：完成（2026-11-01；批 1 矩阵按重渲产物更新）。
+
+## 病例 123｜未传 --translate 时三格式译语不一致（EPUB 原文 / MD·TeX 译文，2026-11-01）
+
+- **现象**（全库回归批 1 findings F1）：born/callme/feeling 三本书缓存目录里有 stage4 落盘的
+  translations.json（旧版中文译本），重跑流水线不带 --translate 时：EPUB 输出英文原文，而 md/TeX
+  导出层按磁盘 translations.json 输出中文译文 → 同一次运行三格式语言不一致；文件命名也缺 _cn 后缀。
+- **根因**：EPUB 的 translations 只在本次运行 Stage4 时得到（局部变量），未跑翻译时为 None；
+  md/tex 的 stage3_export.build_units 则始终读磁盘 translations.json。两处口径分裂。
+- **修补**（pipeline.py，用户 2026-11-01 拍板「三格式统一译文」）：
+  - 新增 _load_existing_translations(work_dir)：未传 --translate 时读取磁盘 translations.json
+    （只认 {"translations": {...}} 内层；空/损坏/平铺旧档 → None 不动作）；
+  - 新增 _epub_langs(export_lang, has_trans)：EPUB 语言决策与 stage3_export.export_book 完全同口径
+    （auto/trans→trans；orig→orig；both→orig+trans）；
+  - Stage4 else 分支加载已有译文，log 明示；trans_lang 归一为 "zh"（与 md/tex 的默认一致），
+    译语文件统一 _cn 后缀、译文元数据 language=目标语言。
+  失败方向：无 translations.json / 坏档 → 仍原文输出（旧行为不变）。
+- **验证**：新增 tests/test_pipeline_translation_reuse.py 10 例（加载/坏档/空/平铺/auto/orig/both 决策）全绿；
+  真书回归 born/callme/feeling（--skip-mineru --skip-deepseek，不带 --translate）：三格式均输出
+  *_cn.epub / *_cn.md / *_cn.tex，md 正文 CJK 占比 0.978/0.988/0.672（feeling 含英文引文），EPUB nav 中文；
+  三格式语言一致。矩阵中这 3 本的旧基线为不同语言，内容对比改标注 N/A（见 findings F1 处置）。
+- **状态**：完成（2026-11-01）。
+
+## 病例 124｜Stage2 章首标题丢失（章号 banner 版式，D1；2026-11-01）
+
+- **发现**：冷启动验收《城市与国家财富》（user 2026-11-01 批准的 3 本门禁书之一，teammate coldstart-chengshi 独立发现）：
+  该书 14 个章首标题全丢、nav 23 条错位（批注页章题被当章边界、第十四章丢失），只能靠 BCA 数据修复（恢复 14 章题 + 重渲）救回。
+  同族信号也出现在批 1b（Stage2 重跑 25 本中 7 本 toc 归零/结构漂移）。
+- **根因**（popo/convert.py 页眉分类 + popo.filter_title 候选）：「第X章」章号在装饰 banner 里被引擎标 header、章名是独立
+  text 块（无 text_level）→ 两者都不是 title 类型，filter_title 候选集为空，Stage2 从未见过章首标题；
+  另一种版式是完整章题（「第X章 章名」）作为页眉每页重复 → R2 规则整类当运行头丢弃。
+- **修补**（popo/convert.py，窄守卫；失败方向=不动作）：
+  - **R3**：页顶唯一「第X章」章号 banner（y2≤0.22）+ 同页章名（任意上下位置、gap≤0.30、短、无句末标点）→ 合并成
+    完整章题升 title；章名里的脚注上标工件（$^{1}$）剔除；
+  - **R3b**：完整章题页眉每页重复时，**第一次出现**（章首页）晋升 title，其余仍按运行头跳过；
+  - **章题去重**：同一章号只保留最先恢复的章题，防页眉 OCR 变体（蠲材/蠸材）制造重复章题；
+  - 完整章题 banner 不直接全量晋升（页眉常是完整章题，OCR 变体逐页不同）；找不到章名/不成形状 → 维持旧行为。
+- **验证**：tests/test_convert_rules.py 25 例全绿（新增 R3/R3b 12 例：合并/远距/跨页/重复 banner/重复完整章题首现/
+  章号去重/脚注工件/正文位旧行为等）；真书 chengshi 重跑（缓存复用，18s）：14 个章首标题全部恢复、
+  **nav 20 条**（与 BCA 人工修复后的 20 条一致，不再需要手工恢复章题）；saint/baci/izuno 冒烟 nav 53/52/9（旧 54/51/9，±1 观察）。
+  全量 65 个测试文件回归通过（见 _regress/final_tests_round8.log）。
+- **遗留**（下一步）：①批注/评语节标题仍被 Stage2 当章题（产生重复 nav，需 D6/后页范围口径）；
+  ②D6 印刷目录页单块 OCR（c03）的目录条目本地回退尚未实现；③批 1b 7 本 toc 归零需在 R3 后重跑复评。
+- **状态**：代码修复完成（2026-11-01）；产品数据未动；D6 挂在下一步。
+
+## 病例 125｜印刷目录页被 OCR 合并成整页单块 → toc_entries=0（D6；2026-11-01）
+
+- **发现**：批 3 findings H1（c03《中国改革年代的政治斗争》）：PaddleOCR 把目录页 p29-31 输出成整页单块 text，
+  无独立行块；Stage2 轻量兜底按目录页行提取 → toc_entries=0、nav 层深退化（qc 红「检测到目录页但无目录条目」）。
+  同类：批 1b 中 zhongdang/chengshi 等书 Stage2 重跑后 toc 归零（旧结构 toc 来自旧管线遗留）。
+- **根因**：_find_toc_page 只认独立「目录/Contents」标题行；PaddleOCR 整页合并块里标题行可能缺失/被并入，
+  目录页探测失败 → 规则兜底不启动；另外伪造目录判定用 toc_pages（只保留 ≤25 页）为空时会把合法 LLM
+  toc_entries 全丢弃。
+- **修补**（stage2_common.py，窄守卫；失败方向=不动作）：
+  - _find_toc_page 增加第二判据：前 60 页内点线引导行密度（≥4 行且占非空行 ≥50%）→ 识别为目录页；
+  - 新增 _TOC_DOT_LEADER_RE：点线紧贴页码（如「阴影……1」）形态优先提取（旧条目尾正则要求点线与页码间有空格）；
+  - 规则兜底与伪造目录判定共用同一个本地探测结果：探测到目录页即视为「目录页存在」（即使 >25 页，如 c03 P29），
+    避免合法 toc_entries 被伪造判定整批丢弃；降格标题仍只用 ≤25 页集合（防 mini-TOC 误伤）；
+  - _rule_toc_level 补「第X节」→ 3 级。
+- **验证**：tests/test_stage2_toc.py 新增 3 例（点线密度检测/负例/无空格点线条目提取），67/67 通过；全量 65 测试文件 0 失败。
+  真书：c03 重跑 toc_entries 0→54、EPUB nav 层深 2→3（批次 3 原产出 nav 76/层深 2）；
+  批 1b 重评 7 本 TOC 归零书：zhongdang 0→114（与旧结构 114 一致）、chengshi 0→16（与旧结构 16 一致）、deu-en 0→5；
+  nav 条目：naissance 18→25、chengshi 10→19、deu-en 50→76、zhongdang 103→131、izuno 9→11。
+- **覆盖边界**（不动作，记录）：callme/izuno 目录页在 Stage1 缓存里无文字（图片型目录），无法规则提取；
+  naissance/quanqiu 旧结构 toc 来自 PDF outline（病例 028 已弃用 outline），当前管线不再采用——属设计取舍，不是回归。
+- **状态**：完成（2026-11-01）；下一步：用修复后代码重跑批 1b 全量、复核 exam 金标与冻结门禁。

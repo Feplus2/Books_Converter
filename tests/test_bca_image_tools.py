@@ -1,10 +1,10 @@
-"""tests/test_bca_image_tools.py — 图片资产工具单测（pdf_crop_image / popo_insert_image）。
+"""tests/test_bca_image_tools.py — 图片资产工具单测（pdf_crop_image / popo_insert(mode=image)）。
 
 覆盖：
 - pdf_crop_image：单页裁图成功（PNG/像素/审计）、默认 dry_run 不落盘、bbox clamp、
   非法 bbox/页号/dpi 拒绝且不动作、多页纵向 stitch（高度=各页高+gap）、
   跨页宽度不同 -> 拒绝、重名自动加后缀、out_name 校验、裁切小于 1px 拒绝；
-- popo_insert_image：dry_run/真写（快照+审计+image/caption 块/id 分配/插入顺序）、
+- popo_insert(mode=image)（原 popo_insert_image，2026-11-01 工具合并）：dry_run/真写（快照+审计+image/caption 块/id 分配/插入顺序）、
   asset 越界（../、绝对路径、目录、非图片、不存在）拒绝、bbox/页码/锚点校验、
   all-or-nothing、同页同 asset 同 bbox 去重、crop -> insert 集成。
 
@@ -335,9 +335,9 @@ class PdfCropImageTest(BcaImageTestCase):
         self.assertIn("过小", result["error"])
 
 
-# ── popo_insert_image ─────────────────────────────────────────
+# ── popo_insert(mode=image)（原 popo_insert_image，2026-11-01 合并）────
 
-class PopoInsertImageTest(BcaImageTestCase):
+class PopoInsertImageModeTest(BcaImageTestCase):
     def setUp(self):
         super().setUp()
         _write_png(self.workdir / "assets" / "fig.png", size=(120, 80))
@@ -345,7 +345,7 @@ class PopoInsertImageTest(BcaImageTestCase):
 
     def test_insert_image_dry_run_no_write(self):
         before = self.popo_bytes()
-        result = self.ok("popo_insert_image", {
+        result = self.ok("popo_insert", {"mode": "image", 
             "items": [{"page": 2, "asset": "assets/fig.png",
                        "bbox": [0.1, 0.6, 0.5, 0.9], "caption": "图 1",
                        "after_id": 2}],
@@ -368,7 +368,7 @@ class PopoInsertImageTest(BcaImageTestCase):
         self.assertEqual(self.action_log(), "")
 
     def test_insert_image_write_creates_blocks_backup_audit(self):
-        result = self.ok("popo_insert_image", {
+        result = self.ok("popo_insert", {"mode": "image", 
             "items": [{"page": 2, "asset": "assets/fig.png",
                        "bbox": [0.1, 0.6, 0.5, 0.9], "caption": "图 1 测试",
                        "after_id": 2}],
@@ -405,7 +405,8 @@ class PopoInsertImageTest(BcaImageTestCase):
         self.assertIsNone(caption_block["bbox"])
 
         log = self.action_log()
-        self.assertIn("popo_insert_image", log)
+        self.assertIn('"tool": "popo_insert"', log)
+        self.assertIn('"mode": "image"', log)
         self.assertIn("恢复 OCR 丢失的图片块", log)
         self.assertIn("assets/fig.png", log)
 
@@ -420,7 +421,7 @@ class PopoInsertImageTest(BcaImageTestCase):
             "evidence": "页图证据",
             "dry_run": False,
         }
-        result = self.ok("popo_insert_image", params)
+        result = self.ok("popo_insert", dict(params, mode="image"))
         self.assertTrue(result["written"])
         blocks = self.read_popo()
         # page2 的块从下标 1 开始 -> before 插在 id=1 之后；page3 end -> 追加在 id=4 后
@@ -436,14 +437,14 @@ class PopoInsertImageTest(BcaImageTestCase):
                  "assets/missing.png", "assets")
         for asset in cases:
             with self.subTest(asset=asset):
-                self.bad("popo_insert_image", {
+                self.bad("popo_insert", {"mode": "image", 
                     "items": [{"page": 2, "asset": asset,
                                "bbox": [0, 0, 0.5, 0.5]}],
                     "evidence": "x",
                 })
         notes = self.workdir / "notes.txt"
         notes.write_text("not an image", encoding="utf-8")
-        result = self.bad("popo_insert_image", {
+        result = self.bad("popo_insert", {"mode": "image", 
             "items": [{"page": 2, "asset": "notes.txt",
                        "bbox": [0, 0, 0.5, 0.5]}],
             "evidence": "x",
@@ -453,7 +454,7 @@ class PopoInsertImageTest(BcaImageTestCase):
 
     def test_insert_image_all_or_nothing_on_bad_item(self):
         before = self.popo_bytes()
-        result = self.bad("popo_insert_image", {
+        result = self.bad("popo_insert", {"mode": "image", 
             "items": [
                 {"page": 2, "asset": "assets/fig.png",
                  "bbox": [0.1, 0.6, 0.5, 0.9]},
@@ -485,10 +486,10 @@ class PopoInsertImageTest(BcaImageTestCase):
         ]
         for items in cases:
             with self.subTest(items=items):
-                self.bad("popo_insert_image", {
+                self.bad("popo_insert", {"mode": "image", 
                     "items": items, "evidence": "x",
                 })
-        self.bad("popo_insert_image", {"items": [good_item]})  # 缺 evidence
+        self.bad("popo_insert", {"mode": "image", "items": [good_item]})  # 缺 evidence
         self.assertEqual([block["id"] for block in self.read_popo()],
                          [1, 2, 3, 4])
         self.assert_no_writes()
@@ -504,7 +505,7 @@ class PopoInsertImageTest(BcaImageTestCase):
             "evidence": "页图证据",
             "dry_run": False,
         }
-        result = self.ok("popo_insert_image", params)
+        result = self.ok("popo_insert", dict(params, mode="image"))
         self.assertTrue(result["written"])
         self.assertEqual(len(result["inserted"]), 1)
         self.assertEqual(len(result["skipped"]), 1)
@@ -513,7 +514,7 @@ class PopoInsertImageTest(BcaImageTestCase):
         count_after_first = len(self.snapshot_dirs())
         self.assertEqual(count_after_first, 1)
 
-        again = self.ok("popo_insert_image", params)
+        again = self.ok("popo_insert", dict(params, mode="image"))
         self.assertFalse(again["written"])
         self.assertEqual(again["inserted"], [])
         self.assertIn("去重", again["note"])
@@ -521,7 +522,7 @@ class PopoInsertImageTest(BcaImageTestCase):
                          "全部去重跳过时不应再拍快照")
 
     def test_insert_image_same_asset_different_bbox_allowed(self):
-        result = self.ok("popo_insert_image", {
+        result = self.ok("popo_insert", {"mode": "image", 
             "items": [
                 {"page": 2, "asset": "assets/fig.png",
                  "bbox": [0.1, 0.6, 0.5, 0.9]},
@@ -539,7 +540,7 @@ class PopoInsertImageTest(BcaImageTestCase):
             "page": 2, "bbox": [0.05, 0.55, 0.95, 0.95], "dpi": 150,
             "out_name": "izuno_p2_portrait.png", "dry_run": False,
         })
-        inserted = self.ok("popo_insert_image", {
+        inserted = self.ok("popo_insert", {"mode": "image", 
             "items": [{"page": 2, "asset": cropped["asset"],
                        "bbox": [0.05, 0.55, 0.95, 0.95],
                        "caption": "伊豆の踊子 肖像", "position": "start"}],
@@ -554,6 +555,32 @@ class PopoInsertImageTest(BcaImageTestCase):
         self.assertEqual(image_block["asset"], cropped["asset"])
         self.assertEqual(image_block["page"], 2)
         self.assertTrue(self.asset_path(image_block["asset"]).is_file())
+
+    def test_legacy_name_removed_and_mode_default_is_stage1(self):
+        """2026-11-01 合并：popo_insert_image 旧名消失；不传 mode 默认 stage1。"""
+        result = self.bad("popo_insert_image", {
+            "items": [{"page": 2, "asset": "assets/fig.png",
+                       "bbox": [0.1, 0.6, 0.5, 0.9]}],
+            "evidence": "x",
+        })
+        self.assertIn("未知工具", result["error"])
+        # image 形态的 items 在默认 stage1 模式下不合法（缺 stage1_idx）；
+        # stage1 分支仍按旧契约必填 reason（registry 层 required=False 是为了兼容 image 模式）。
+        default_mode = self.bad("popo_insert", {
+            "items": [{"page": 2, "asset": "assets/fig.png",
+                       "bbox": [0.1, 0.6, 0.5, 0.9]}],
+            "evidence": "x",
+        })
+        self.assertIn("缺少必填参数: reason", default_mode["error"])
+        default_mode = self.bad("popo_insert", {
+            "items": [{"page": 2, "asset": "assets/fig.png",
+                       "bbox": [0.1, 0.6, 0.5, 0.9]}],
+            "evidence": "x", "reason": "x",
+        })
+        self.assertIn("stage1_idx", default_mode["error"])
+        self.bad("popo_insert", {"mode": "bogus", "items": [], "evidence": "x"})
+        self.assertEqual([block["id"] for block in self.read_popo()],
+                         [1, 2, 3, 4])
 
 
 if __name__ == "__main__":

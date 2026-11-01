@@ -1,4 +1,4 @@
-# bca/ — BCA 工具台 v0.4（第 6 场脚注映射工具面后）
+# bca/ — BCA 工具台 v0.5（2026-11-01 工具合并 35→30 后）
 
 把"修一本书最后一公里"的动作封装成稳定 JSON 工具。本包不绑定任何 Agent 框架：
 内置 BCA 可直接调 Python 函数，外部 Agent 可经 CLI（将来 MCP）调用同一套工具。
@@ -13,9 +13,11 @@
 4. **每个工具必须有**：一句话语义、参数/返回契约、失败方向（不动作）、dry_run/备份/
    审计（写工具）、测试、README 条目；
 5. **模型面工具预算 ≈20 是参考线（防无限扩张），不是硬性 DoD**：质量（语义清晰、参数契约
-   自然、安全护栏、可测试、可发现）优先于数字。当前 **35 个**（第 6 场新增 5 个脚注映射工具：`footnote_inventory` / `footnote_candidates` / `footnote_bind` / `footnote_audit` / `endnote_pair`；阶段 A1 新增 4 个：
-   `pdf_read` / `structure_rebuild` / `popo_insert_text` / `structure_popo_nav_audit`；阶段1 新增 4 个图片资产/
-   表格兜底：`pdf_crop_image` / `popo_insert_image` / `table_fallback_mark` / `table_complexity_scan`）——其中 `diagnose`/`verify`、
+   自然、安全护栏、可测试、可发现）优先于数字。当前 **30 个**（2026-11-01 工具合并 35→30：
+   `backup` / `pdf_text` / `extract_facts` / `endnote_pair` / `popo_insert_image` 五个入口分别并入
+   `snapshot(action=create)` / `pdf_read(mode=…)` / `page_dossier(mode=facts)` /
+   `footnote_candidates(mode=endnote)` / `popo_insert(mode=image)`，行为语义不变、能力零丢失；
+   依据 `docs/BCA-工具面审计-2026-11-01.md` §2.2）——其中 `diagnose`/`verify`、
    `check_format_consistency`/`compare_epub_text` 因语义/输入/返回不同而**保持独立**：
    硬塞 union 参数只会让契约变糊（详见 `_regress/agent-runs/bca-live-005/toolsmith/REPORT.md`）；
 6. **每场收尾审计**：`python -m bca list` 一遍，新增/合并/降级/删除都登记；工具目录牌
@@ -29,35 +31,36 @@
 | `policy.py` | source_text_policy 三档解析（param > env > session > 默认 conservative）+ 三档说明；diagnose / popo_update 共用 |
 | `registry.py` | @tool 注册器 + JSON 契约 + 参数校验（必填/未知参数）+ 统一错误包装 |
 | `cli.py` / `__main__.py` | `python -m bca list|describe|call`（stdout 统一 UTF-8） |
-| `pdf_tools.py` | 真值层：`pdf_text(mode=page|search)`、`pdf_read`（页级文字 + 可选 VLM OCR）+ 跨模块共享的压白/折叠/校验助手 |
+| `pdf_tools.py` | 真值层：`pdf_read(mode=page|search|vlm)`（文字层页读 + VLM OCR 兜底 + 全文搜索）+ 跨模块共享的压白/折叠/校验助手 |
 | `stage1_tools.py` | Stage1 原始 OCR 层：`stage1(mode=list|search)` |
 | `popo_tools.py` | Stage2 块层：`popo_list` / `popo_diff_stage1` |
-| `read_tools.py` | 跨层检索 `search_everywhere`、单页全景 `page_dossier`、书内事实 `extract_facts` |
+| `read_tools.py` | 跨层检索 `search_everywhere`、一页多源取证 `page_dossier(mode=page|facts)`（facts 吸收旧 extract_facts） |
 | `structure_tools.py` | `structure_get` / `structure_set`（结构树/目录/前后页）/ `structure_rebuild`（整树确定性重建） |
-| `safety_tools.py` | `backup` + `snapshot(action=diff|rollback|list)`（写前快照、可回滚、可审计） |
-| `mutate_tools.py` | `popo_update(op=update|unescape)`（含 style 白名单）/ `popo_remove` / `popo_insert` / `popo_insert_text`（合成块） |
+| `safety_tools.py` | `snapshot(action=create|diff|rollback|list)`（create 吸收旧 backup：写前快照、可回滚、可审计） |
+| `mutate_tools.py` | `popo_update(op=update|unescape)`（含 style 白名单）/ `popo_remove` / `popo_insert(mode=stage1|image)` / `popo_insert_text`（合成块） |
 | `render_tools.py` | `render_outputs(formats=[epub|md|tex])`、`render_page`（页图）；nav/validate 实现 |
-| `image_asset_tools.py` | `pdf_crop_image`（页+bbox → assets/*.png，可多页 stitch）/ `popo_insert_image`（插 image 块）/ `table_fallback_mark`（表格图片兜底标记）/ `table_complexity_scan`（只读复杂度评估） |
+| `image_asset_tools.py` | `pdf_crop_image`（页+bbox → assets/*.png，可多页 stitch）/ `insert_image_impl`（popo_insert(mode=image) 的实现）/ `table_fallback_mark`（表格图片兜底标记）/ `table_complexity_scan`（只读复杂度评估） |
 | `export_tools.py` | md/tex 导出内部实现（由 `render_outputs` 调用） |
 | `epub_read_tools.py` | `epub_inspect(mode=nav|validate|locate)`、`compare_epub_text`（两版正文对比） |
 | `format_tools.py` | `check_format_consistency`（EPUB/md/tex 三格式一致性体检；封面全缺=不一致；keep=false 页不参与比对） |
 | `diagnose_tools.py` | `diagnose`（判卷器体检）/ `verify`（改前改后验收） |
-| `scan_tools.py` | `readability_scan(checks=[...])`（13 项巡检：运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读/标题覆盖/TeX 缺字/封面守卫/日文校对/表格结构） |
+| `scan_tools.py` | `readability_scan(checks=[...])`（14 项巡检：运行头/边界/注文/独立编号/延续断段/引号配对/引号方向/抽读/标题覆盖/TeX 缺字/封面守卫/日文校对/表格结构/伪文字清理） |
 | `audit_tools.py` | `structure_popo_nav_audit`（tree↔popo↔toc↔nav 四方一致性只读审计） |
-| `footnote_tools.py` | 脚注映射数据层：`footnote_inventory` / `footnote_candidates` / `footnote_bind` / `footnote_audit` / `endnote_pair`（marker↔注文 binding，写 `footnote_bindings.json`） |
+| `footnote_tools.py` | 脚注映射数据层：`footnote_inventory` / `footnote_candidates(mode=candidates|endnote)` / `footnote_bind` / `footnote_audit`（marker↔注文 binding，写 `footnote_bindings.json`） |
 
 ## 统一契约
 
 ```python
 @tool(
-    name="pdf_text",
-    summary="读真值 PDF 文字层：mode=page 读指定页 / mode=search 全文搜索",
-    params={"mode": {"type": "str", "required": True, "enum": ["page", "search"]},
+    name="pdf_read",
+    summary="读真值 PDF：mode=page 页级文字 / search 全文搜索 / vlm 强制 OCR",
+    params={"mode": {"type": "str", "required": False, "default": "page",
+                     "enum": ["page", "search", "vlm"]},
             "pages": {"type": "list[int]", "required": False, "desc": "..."}},
     returns={"mode": "str", "pages": "list[...]"},
     tags=("pdf", "read"),
 )
-def pdf_text(ctx, params):
+def pdf_read(ctx, params):
     ...
     return {"pages": [...]}
 ```
@@ -68,51 +71,49 @@ def pdf_text(ctx, params):
 - 所有输出必须 JSON-able、小、带证据定位（page / block_id / file / snippet）。
 - **失败方向 = 不动作**：拿不准就 ok=false / needs_human=true，绝不乱写、绝不丢内容。
 
-## 工具清单（35 个；预算 ≈20 参考线，质量优先）
+## 工具清单（30 个；预算 ≈20 参考线，质量优先）
+
+> 2026-11-01 工具合并（35→30）后清单；旧名与新入口的对应见下一节迁移映射。
 
 | # | 工具 | 作用 | 关键参数 → 返回 |
 |---|---|---|---|
-| 1 | `backup` | 给当前产物拍快照 | label/files → snapshot/dir/files |
-| 2 | `snapshot` | 快照三用：diff 对比 / rollback 恢复 / list 列出 | action=diff·rollback·list、snapshot、dry_run → changes/restored/snapshots |
-| 3 | `popo_list` | 列 Stage2 块（至少给一个过滤条件） | pages/ids/query/types → blocks |
-| 4 | `popo_diff_stage1` | 同页对照 Stage1 vs Stage2 | pages、include_level → pages[stage1_only/popo_only/type_changes/level_changes] |
-| 5 | `popo_update` | 受控改块 or 机械反转义 or 源字更正（闸门） | op=update(edits)/unescape(ids/fields)、reason、evidence、dry_run；源字更正另需 source_text_correction=true、source_text_policy、edits 逐条 evidence → changes/skipped/policy_source |
-| 6 | `popo_insert` | 从 Stage1 原样插回被丢块 | items[{stage1_idx,position,set}]、reason、evidence → inserted |
-| 7 | `popo_remove` | 归档后移除幻影块 | ids、reason、evidence → removed/archive_path |
-| 8 | `structure_get` | 读 structure.json | keys/toc_range → 结构键 |
-| 9 | `structure_set` | 受控改 structure.json | updates[{path,value}]、reason、dry_run → changes |
-| 10 | `pdf_text` | 读 PDF 文字层 / 全文搜索 | mode=page(pages)/search(query,limit,context_chars) → pages / hits |
-| 11 | `stage1` | 列 Stage1 原始块 / 搜索 | mode=list(pages,types,limit,max_chars)/search(query,…) → blocks / hits |
-| 12 | `page_dossier` | 一页全景（PDF+Stage1+Stage2+目录） | page → pdf/stage1_blocks/popo_blocks/toc_entries |
-| 13 | `extract_facts` | 指定页的"书内事实"候选 | pages → pdf_lines/candidate_headings/part_titles/printed_page_numbers |
-| 14 | `search_everywhere` | 四层跨层检索 | query、layers、limit → hits[{layer,ref}] |
-| 15 | `diagnose` | 判卷器体检（产物 findings+全局摘要） | source_text_policy、include_global → findings/counts/global/source_text_policy/policy_source/policy_note |
-| 16 | `verify` | 改前/改后两份 exam 报告验收 | before/after/require_fixed → accepted/verdict/*_fixed |
-| 17 | `render_outputs` | 一次产出交付格式（先 EPUB 后 md/tex） | formats=[epub|md|tex]、dry_run、stem/md_*/tex_*/export_lang → epub/exports/produced |
-| 18 | `epub_inspect` | 只读检查/定位 EPUB | mode=nav(pages 无)/validate/locate(pages,block_ids,query,max_hits) → nav/valid+issues/blocks+summary |
-| 19 | `check_format_consistency` | 三格式一致性体检（封面必须三格式全 present；keep=false/noise 页不参与比对） | formats/include_titles/include_footnotes/include_cover/min_block_chars/max_samples → formats/cover/footnotes/excluded/consistent |
-| 20 | `compare_epub_text` | 两版 EPUB 正文对比 | before/after/max_samples → real_loss/boundary/display_changes/content_preserved |
-| 21 | `readability_scan` | 可读性巡检（13 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample·heading_coverage·latex_glyph·cover_guard·jp_proofread·table_structure]、各 check 参数 → candidates/counts/results |
-| 22 | `render_page` | 真值 PDF 页 → PNG（多模态读版式） | pages、dpi、bbox、mode=page·stitch·contact、cols、binarize、out_dir → images[{path,width,height,page_px}] |
-| 23 | `pdf_read` | 页级文字读取：文字层优先，扫描页可选 VLM OCR 兜底（只读） | pages、vlm、dpi、max_chars_per_page、min_text_chars → pdf/page_count/vlm/dpi/pages[{page,has_text,has_text_layer,chars,text,truncated,source,error?}]/notes |
-| 24 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（层级主源按信息量选 title_level/level；只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts{primary_source,…}/backup/notes |
-| 25 | `popo_insert_text` | 插入 Stage1 不存在的合成块（如「一」「三」区切标题） | items[{page,content,type,level,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
-| 26 | `structure_popo_nav_audit` | 四方一致性只读审计（tree↔popo↔toc↔nav） | sources、epub_path、max_findings → sources/findings/counts/truncated/note |
-| 27 | `pdf_crop_image` | 真值 PDF 页+页内归一化 bbox → `assets/*.png` 资产（可多页纵向 stitch） | page 或 pages、bbox、dpi、out_name、gap、dry_run → asset/asset_path/width/height/page_px |
-| 28 | `popo_insert_image` | 插入 image 块（可选 caption 生成 image_caption 块） | items[{page,asset,bbox,caption,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
-| 29 | `table_fallback_mark` | table 块裁图 + 写 render_as_image 标记（可跨页 stitch） | ids、evidence、reason、out_name、dpi、gap、padding、dry_run → asset/render_as_image/marked/backup |
-| 30 | `table_complexity_scan` | 只读表格复杂度评估（兜底候选） | ids、max_candidates → fallback_candidates/counts/verdict_counts/scope/note |
-| 31 | `footnote_inventory` | 只读清点全书 marker（形态/块/页/上下文）与 page_footnote/注释节，报告旧规则同页链接估算 | max_markers、max_notes、max_sections、include_text_notes → markers/notes/note_sections/counts/bindings_file |
-| 32 | `footnote_candidates` | 只读为 marker 生成候选注文（同页/编号连续/章末书末注节），给 high·medium·low + 证据 | marker_block_ids、max_candidates、max_markers、only_unbound、max_section_distance → markers[{candidates}]/counts |
-| 33 | `footnote_bind` | 全量校验后写 `workdir/footnote_bindings.json`（dry_run 默认 true、旧文件快照、审计；失败整批不写） | bindings[{marker_block_id,marker,note_block_id,confidence?,evidence?,page?}]、dry_run、replace、reason、evidence → dry_run/written/bindings/unbound/notes_unreferenced/backup |
-| 34 | `footnote_audit` | 只读脚注链接图审计：悬空 marker/注文、一 marker 多目标、未绑定 marker、未引用注文；可选出产物统计 | report_unbound、report_notes_unreferenced、mode=data·products、epub_path、md_path、max_findings → findings/counts/products |
-| 35 | `endnote_pair` | 只读章末/书末注释节与正文 marker 按编号配对（候选 binding + 证据，不写盘） | max_sections、max_pairs、max_distance、only_unbound、include_text_notes、include_page_sections → sections/candidates/counts |
+| 1 | `snapshot` | 快照四用：create 拍快照（原 backup）/ diff 对比 / rollback 恢复 / list 列出 | action=create·diff·rollback·list、snapshot、dry_run、label、files → snapshot/dir/files/changes/restored/snapshots |
+| 2 | `popo_list` | 列 Stage2 块（至少给一个过滤条件） | pages/ids/query/types → blocks |
+| 3 | `popo_diff_stage1` | 同页对照 Stage1 vs Stage2 | pages、include_level → pages[stage1_only/popo_only/type_changes/level_changes] |
+| 4 | `popo_update` | 受控改块 or 机械反转义 or 源字更正（闸门） | op=update(edits)/unescape(ids/fields)、reason、evidence、dry_run；源字更正另需 source_text_correction=true、source_text_policy、edits 逐条 evidence → changes/skipped/policy_source |
+| 5 | `popo_insert` | 插入 popo 块：stage1 从 Stage1 原样插回（原 popo_insert）/ image 插入 image 块（原 popo_insert_image） | mode=stage1·image、items、reason（stage1 必填）、evidence、dry_run → inserted/skipped/backup/mode |
+| 6 | `popo_remove` | 归档后移除幻影块 | ids、reason、evidence → removed/archive_path |
+| 7 | `structure_get` | 读 structure.json | keys/toc_range → 结构键 |
+| 8 | `structure_set` | 受控改 structure.json | updates[{path,value}]、reason、dry_run → changes |
+| 9 | `pdf_read` | 读 PDF：page 页级文字层（可选 VLM 兜底）/ search 全文搜索（原 pdf_text）/ vlm 强制 VLM OCR | mode=page·search·vlm、pages、query、vlm、dpi、max_chars_per_page、min_text_chars、limit、context_chars → pages/hits/notes/mode |
+| 10 | `stage1` | 列 Stage1 原始块 / 搜索 | mode=list(pages,types,limit,max_chars)/search(query,…) → blocks / hits |
+| 11 | `page_dossier` | 一页多源取证：page 一页全景 / facts 书内事实候选（原 extract_facts） | mode=page·facts、page、max_chars、pages → pdf/stage1_blocks/popo_blocks/toc_entries 或 pages/note |
+| 12 | `search_everywhere` | 四层跨层检索 | query、layers、limit → hits[{layer,ref}] |
+| 13 | `diagnose` | 判卷器体检（产物 findings+全局摘要） | source_text_policy、include_global → findings/counts/global/source_text_policy/policy_source/policy_note |
+| 14 | `verify` | 改前/改后两份 exam 报告验收 | before/after/require_fixed → accepted/verdict/*_fixed |
+| 15 | `render_outputs` | 一次产出交付格式（先 EPUB 后 md/tex） | formats=[epub|md|tex]、dry_run、stem/md_*/tex_*/export_lang → epub/exports/produced |
+| 16 | `epub_inspect` | 只读检查/定位 EPUB | mode=nav(pages 无)/validate/locate(pages,block_ids,query,max_hits) → nav/valid+issues/blocks+summary |
+| 17 | `check_format_consistency` | 三格式一致性体检（封面必须三格式全 present；keep=false/noise 页不参与比对） | formats/include_titles/include_footnotes/include_cover/min_block_chars/max_samples → formats/cover/footnotes/excluded/consistent |
+| 18 | `compare_epub_text` | 两版 EPUB 正文对比 | before/after/max_samples → real_loss/boundary/display_changes/content_preserved |
+| 19 | `readability_scan` | 可读性巡检（14 项 checks，单 check 平铺/多 check 分组） | checks=[running_head·chapter_boundary·note_block·section_number_body·paragraph_continuation·quote_pair·quote·readability_sample·heading_coverage·latex_glyph·cover_guard·jp_proofread·table_structure·pseudo_text]、各 check 参数 → candidates/counts/results |
+| 20 | `render_page` | 真值 PDF 页 → PNG（多模态读版式） | pages、dpi、bbox、mode=page·stitch·contact、cols、binarize、out_dir → images[{path,width,height,page_px}] |
+| 21 | `structure_rebuild` | 从 popo title + toc 确定性重建 structure.tree（层级主源按信息量选 title_level/level；只改 tree；失败方向=不动作） | dry_run、use_toc → dry_run/written/changes/preview/source_counts{primary_source,…}/backup/notes |
+| 22 | `popo_insert_text` | 插入 Stage1 不存在的合成块（如「一」「三」区切标题） | items[{page,content,type,level,before_id/after_id/position}]、evidence、reason、dry_run → inserted/skipped/backup |
+| 23 | `structure_popo_nav_audit` | 四方一致性只读审计（tree↔popo↔toc↔nav） | sources、epub_path、max_findings → sources/findings/counts/truncated/note |
+| 24 | `pdf_crop_image` | 真值 PDF 页+页内归一化 bbox → `assets/*.png` 资产（可多页纵向 stitch） | page 或 pages、bbox、dpi、out_name、gap、dry_run → asset/asset_path/width/height/page_px |
+| 25 | `table_fallback_mark` | table 块裁图 + 写 render_as_image 标记（可跨页 stitch） | ids、evidence、reason、out_name、dpi、gap、padding、dry_run → asset/render_as_image/marked/backup |
+| 26 | `table_complexity_scan` | 只读表格复杂度评估（兜底候选） | ids、max_candidates → fallback_candidates/counts/verdict_counts/scope/note |
+| 27 | `footnote_inventory` | 只读清点全书 marker（形态/块/页/上下文）与 page_footnote/注释节，报告旧规则同页链接估算 | max_markers、max_notes、max_sections、include_text_notes → markers/notes/note_sections/counts/bindings_file |
+| 28 | `footnote_candidates` | 只读：candidates（默认）为 marker 生成候选注文 / endnote 章末·书末注节与 marker 按编号配对（原 endnote_pair） | mode=candidates·endnote、marker_block_ids、max_candidates、max_markers、only_unbound、max_section_distance / max_sections、max_pairs、max_distance、include_text_notes、include_page_sections → markers 或 sections/candidates |
+| 29 | `footnote_bind` | 全量校验后写 `workdir/footnote_bindings.json`（dry_run 默认 true、旧文件快照、审计；失败整批不写） | bindings[{marker_block_id,marker,note_block_id,confidence?,evidence?,page?}]、dry_run、replace、reason、evidence → dry_run/written/bindings/unbound/notes_unreferenced/backup |
+| 30 | `footnote_audit` | 只读脚注链接图审计：悬空 marker/注文、一 marker 多目标、未绑定 marker、未引用注文；可选出产物统计 | report_unbound、report_notes_unreferenced、mode=data·products、epub_path、md_path、max_findings → findings/counts/products |
 
 ## 旧工具 → 新工具迁移映射（第 5 场 32→22）
 
 > 阶段 A1（2026-10-31）22→26：新增 `pdf_read` / `structure_rebuild` / `popo_insert_text` /
 > `structure_popo_nav_audit` 四个**新能力**（不是旧工具合并/改名），准入依据见
 > `docs/BCA-研发闭环.md` 与 `docs/BCA-工具台-v0.md` §17；各自去重说明见下文「阶段 A1 新增工具」。
+> （历史映射表里的 `pdf_text` 已于 2026-11-01 再并入 `pdf_read`，最终入口见「工具合并 2026-11-01」节。）
 
 | 旧工具（第 4 场） | 新工具与参数 | 能力保留说明 |
 |---|---|---|
@@ -138,18 +139,43 @@ def pdf_text(ctx, params):
 | `readability_sample(pages,page_start,page_end,count)` | `readability_scan(checks=["readability_sample"], …)` | 全保留 |
 | `popo_unescape(ids,fields,reason,evidence,dry_run)` | `popo_update(op="unescape", …)` | 反转义规则/skipped 摘要/快照/审计全保留（text_tools.py 并入 mutate_tools.py） |
 
+## 工具合并 2026-11-01（35→30，用户指定；只合并入口）
+
+> 依据 `docs/BCA-工具面审计-2026-11-01.md` §2.2；**行为语义不变、能力零丢失**；旧名一律从
+> 注册表移除（不做别名，调用返回"未知工具"）；工具面门禁见 `tests/test_bca_contract.py`。
+
+| 旧工具 | 新入口 | 能力保留说明 |
+|---|---|---|
+| `backup(label,files)` | `snapshot(action="create", label, files)` | 快照/manifest/审计/rollback 全保留；审计记 tool=snapshot、params.action=create |
+| `pdf_text(mode=page|search)` | `pdf_read(mode="page"|"search"|"vlm", …)` | page 返回加 quality；search 全行为原样；新增 vlm=强制 OCR（mode=page 的 vlm 布尔兜底保留） |
+| `extract_facts(pages)` | `page_dossier(mode="facts", pages)` | 输出契约原样 + mode 回显；mode=page 行为不变 |
+| `endnote_pair(…)` | `footnote_candidates(mode="endnote", …)` | 参数/返回原样 + mode 回显；默认 mode=candidates 行为不变 |
+| `popo_insert_image(items,evidence,reason,dry_run)` | `popo_insert(mode="image", …)` | 图片插入校验/去重/快照/审计全保留；默认 mode=stage1 行为不变（实现懒加载 `image_asset_tools.insert_image_impl`） |
+
 ## 合并工具的参数设计（一个工具做一件事的不同侧面）
 
-- `snapshot(action=diff|rollback|list)`：都围绕"快照"这一对象；diff/list 只读、rollback 写。
-  `dry_run` 只属于 rollback；diff/list 传 `dry_run` 会被拒绝（不静默忽略）。
-- `pdf_text(mode=page|search)` / `stage1(mode=list|search)`：同一数据层（PDF 文字层 / Stage1
-  原始层）的两种读法；page/list 是读取、search 是检索，共享层定位与匹配口径。
-  `mode=page` 拒收 query/limit/context_chars；`mode=search` 拒收 max_chars_per_page（stage1 同理）。
+- `snapshot(action=create|diff|rollback|list)`：都围绕"快照"这一对象；create 写快照，
+  diff/list 只读、rollback 写。`dry_run` 只属于 rollback；create 不接受 snapshot/dry_run，
+  diff/list 不接受 label/files（不静默忽略）。
+- `pdf_read(mode=page|search|vlm)`：同一真值层（PDF）的三种读法；page=页级读文字层（+可选
+  VLM 兜底）、search=文字层检索、vlm=强制 OCR。page 拒收 query/limit/context_chars，
+  search 拒收 max_chars_per_page/vlm/dpi/min_text_chars，vlm 拒收 query/limit/context_chars/vlm/min_text_chars。
+- `stage1(mode=list|search)`：同一 Stage1 原始层的两种读法；list 是读取、search 是检索，
+  共享层定位与匹配口径；`mode=list` 拒收 query，`mode=search` 拒收 types 等跨 mode 参数。
+- `page_dossier(mode=page|facts)`：同一页的多源取证；page=一页全景、facts=书内事实候选。
+  page 必填 page、拒收 pages；facts 必填 pages、拒收 page/max_chars。
+- `footnote_candidates(mode=candidates|endnote)`：同一份"marker↔注文候选"数据；candidates=逐 marker
+  多候选、endnote=章末/书末注节配对。endnote 专有 max_sections/max_pairs/max_distance/
+  include_text_notes/include_page_sections 在 candidates 下拒绝，candidates 专有
+  marker_block_ids/max_candidates/max_markers/max_section_distance 在 endnote 下拒绝；only_unbound 共用。
+- `popo_insert(mode=stage1|image)`：同一个 popo_blocks 写通道（dry_run 默认 true + 真写前快照 +
+  审计 + all-or-nothing）；stage1 从 Stage1 原样插回（reason 必填），image 插图片块（asset+bbox，
+  可选 caption）。
 - `epub_inspect(mode=nav|validate|locate)`：都只读一个 EPUB（解析 nav / 校验合法性 / 定位块与词）；
   nav/validate 拒收 locate 的过滤参数。
 - `render_outputs(formats=[epub|md|tex])`：同一批交付格式、同一份 structure/popo 输入；
   顺序固定"先 EPUB 后 md/tex"，一次调用让三格式同口径（防 md/tex 过期）。旧产物归档、可回滚。
-- `readability_scan(checks=[...])`：十三项只读巡检共用"产物 + 证据定位 + 少报"口径；
+- `readability_scan(checks=[...])`：十四项只读巡检共用"产物 + 证据定位 + 少报"口径；
   **单 check 返回平铺旧契约**（向后兼容），多 check 返回 `results` 按 check 分组。
 - `popo_update(op=update|unescape)`：同一个写通道（popo_blocks.json + evidence + dry_run + 快照 + 审计）；
   op 决定字段改写 or 机械反转义。
@@ -181,9 +207,10 @@ def pdf_text(ctx, params):
 > 准入：docs/BCA-研发闭环.md（重复动作 ≥2 次 + 现有工具覆盖不了 + 契约稳定 + 沙盒内可执行 + 测试）；
 > 逐项准入证据与真实数据验证见 docs/BCA-工具台-v0.md §17 与 _regress/agent-runs/bca-a1-001/。
 
-- **pdf_read**：扫描书（izuno 全书无文字层）需要"页级重读后与成品 diff"，pdf_text 做不到
-  （只读文字层）、stage1 只读管线缓存；与 pdf_text 分工：pdf_text=文字层检索/比对，
-  pdf_read=页级读取 + 可选 VLM OCR 兜底。VLM 未配置/失败 → 该页 error + note，不编文字。
+- **pdf_read**：扫描书（izuno 全书无文字层）需要"页级重读后与成品 diff"，stage1 只读管线缓存；
+  页级读取 + 可选 VLM OCR 兜底。VLM 未配置/失败 → 该页 error + note，不编文字。
+  （2026-11-01 工具合并：原 pdf_text 的文字层 page/search 读取已并入本工具 mode=page|search；
+  mode=vlm = 强制逐页 OCR。）
 - **structure_rebuild**：tree 旧化（审计 H3）需要"从 popo title + toc 整树重建"；与
   structure_set 分工：structure_set=受控改单点（path 白名单），本工具=确定性整树重建
   （无 path、不接受人工节点），契约不同保持独立。
@@ -246,10 +273,10 @@ GUI「高级设置 → 文字更正力度」后置到产品化。
   非源字错 findings 不变/写闸门各分支）；真实书只读 smoke 见
   `_regress/agent-runs/bca-fn-001/source-policy-smoke/REPORT.md`。
 
-## 可读性巡检（readability_scan，12 项 check）
+## 可读性巡检（readability_scan，14 项 check）
 
 判卷器（exam）覆盖"目录题/召回/残留"，但覆盖不了"读起来是否像一本正常的书"。
-`readability_scan(checks=[...])` 十二项只读巡检，全部确定性、小输出（列表 cap + 总数），
+`readability_scan(checks=[...])` 十四项只读巡检，全部确定性、小输出（列表 cap + 总数），
 候选带 page / block_id / 文件 / 行号 / snippet 证据；**只报候选，绝不改盘**：
 
 | check | 对应旧工具 | 作用 |
@@ -266,11 +293,12 @@ GUI「高级设置 → 文字更正力度」后置到产品化。
 | `latex_glyph` | 新增（阶段 A1） | TeX 缺字形（tex/*.log `Missing character` 按字符聚合）+ tex/md/epub 文本 U+FFFD/U+FFFF/NUL → high；无产物软失败 |
 | `cover_guard` | 新增（阶段 A1） | 封面三格式 + 源图守卫：cover_missing_epub/md/tex（全缺=3×high，对应 check_format 旧假绿）、cover_inconsistent、cover_missing_source、cover_not_in_nav（L3 时序 bug 信号） |
 | `jp_proofread` | 新增（阶段 A1） | 日文 OCR 校对：年号年份越界 / 3 位漢数字年掉首「一」/ 拉丁 O 代替〇 / 汉字年里的阿拉伯 0 / close-only 引号（low）；只报候选，高严重度优先 |
+| `pseudo_text` | 新增（2026-11-01，用户批准能力；**观察项/准入待定**：真实信号目前仅圣殿 1 本，第 2 本真书出现前不视作已固化） | 生成失败伪文字候选（修复边界 §4.1）：image_overlap（text bbox 被同页 image 覆盖 ≥80% 且长文本/文字可疑）/ ngram_loop（n-gram 循环，给单元·次数·覆盖率）/ char_run（同字符长串 / U+FFFD·控制符 / 低唯一字符率）/ kana_noise（中文书里的假名噪声；日文书不误伤）/ mojibake / pdf_text_mismatch（给真值 PDF 时文字层找不到 + 位于图片区域内，high）；只读、只报候选、失败方向=少报，删除须页图复核后走 popo_remove 归档 |
 
 **cap 口径（阶段 A1 修复）**：默认 cap 提到"常见书全书不截断"水平——running_head /
 chapter_boundary / section_number_body / quote_pair / heading_coverage / latex_glyph /
-jp_proofread 200、note_block 100、cover_guard 50、paragraph_continuation 400、quote
-max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matter 有代表），`total`
+jp_proofread / pseudo_text 200、note_block 100、cover_guard 50、
+paragraph_continuation 400、quote max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matter 有代表），`total`
 与 `counts` 仍是全量语义。修复前 cap 60 曾让 p308 年譜永远看不到（审计病例）。
 
 设计纪律（docs/BCA-工具台-v0.md §9.2）：只读、只报候选、失败方向=少报；
@@ -288,8 +316,9 @@ max_items 100；候选超 cap 时按全量顺序均匀抽样（首尾/back matte
   `<workdir>/assets/`（自动建目录）。多页按给定顺序**纵向 stitch**（`gap` 页间白缝 0..64px）；
   只允许同宽拼接（宽不同 -> BcaError 不动作，符合"失败方向=不动作"）。重名自动加 `-2/-3`
   后缀，**绝不覆盖**既有资产；新增资产无需 backup，但逐条写审计。`dry_run` 默认 true。
-- **popo_insert_image**：插入 `type=image` 块：`asset`（workdir 内相对 posix 路径，禁绝对
-  路径/禁 `..` 逃逸，必须存在且可解码）+ `page`（1..全书页范围）+ `bbox`（归一化，0..1）；
+- **popo_insert(mode="image")**（原 popo_insert_image，2026-11-01 并入 popo_insert）：插入
+  `type=image` 块：`asset`（workdir 内相对 posix 路径，禁绝对路径/禁 `..` 逃逸，必须存在且可解码）
+  + `page`（1..全书页范围）+ `bbox`（归一化，0..1）；
   可选 `caption` 会紧跟插入一个 `type=image_caption` 块（`image=新图片块 id`，与 Stage1 转换口径
   一致）；`before_id/after_id`（必须同页）或 `position=start|end` 定位。新块 id = 现有最大 id+1、
   `source_label=bca_insert_image`；同页同 asset 同 bbox 去重 skip；全量校验 all-or-nothing；
@@ -328,7 +357,8 @@ dry_run + 旧文件快照 + 审计，任一条非法整批不写。
 
   `kind ∈ same_page|numbering|endnote|page_image`；一个 marker（同块同 marker 串）只能一个目标，
   多 marker 可指向同一注文；未引用注文保留、不删不隐藏。
-- 使用顺序：`footnote_inventory`（清点）→ `footnote_candidates` / `endnote_pair`（候选+证据）→
+- 使用顺序：`footnote_inventory`（清点）→ `footnote_candidates`（默认 mode=candidates 生成
+  候选；章末/书末注节配对用 mode=endnote，原 endnote_pair）→
   人工/页图复核 → `footnote_bind`（dry_run 预览）→ 真写 → `footnote_audit`（链接图验收，可
   `mode="products"` 统计 EPUB/md 的 noteref/脚注锚点覆盖率）。
 - 口径/限制：marker 形态识别是"清单级"的（inventory 会列出裸圈码/方括号等弱形态；candidates
@@ -341,7 +371,7 @@ dry_run + 旧文件快照 + 审计，任一条非法整批不写。
 ## 安全纪律
 
 1. 写工具一律支持 `dry_run`（默认 true），返回 diff；`render_outputs`/`render_page` 同样安全默认；
-2. 真写前自动 `backup` 快照，`snapshot(action="rollback")` 可恢复；
+2. 真写前自动 `snapshot(action="create")` 快照（原 backup），`snapshot(action="rollback")` 可恢复；
 3. 移除块必须先归档（`archive/removed_blocks_*.jsonl`），并写 reason + evidence；
 4. 只读工具不改盘；写工具只碰 `structure.json` / `popo_blocks.json` / `epub/` / `md/` / `tex/` /
    `footnote_bindings.json`（`render_page` 只写预览图；`pdf_crop_image`/`table_fallback_mark` 只写
@@ -366,9 +396,9 @@ dry_run + 旧文件快照 + 审计，任一条非法整批不写。
 ## CLI 示例
 
 ```bash
-.venv/Scripts/python.exe -m bca list                 # 35 个工具（count=35）
+.venv/Scripts/python.exe -m bca list                 # 30 个工具（count=30）
 .venv/Scripts/python.exe -m bca describe popo_update
-.venv/Scripts/python.exe -m bca call pdf_text \
+.venv/Scripts/python.exe -m bca call pdf_read \
     --workdir _regress/agent-runs/bca-live-001/baci \
     --args '{"mode": "page", "pages": [251, 254]}'
 .venv/Scripts/python.exe -m bca call render_page \

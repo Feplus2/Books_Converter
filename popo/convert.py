@@ -32,6 +32,43 @@ _PART_HEADER = re.compile(
     re.I,
 )
 
+# 章/回 形状的分隔页文本（R3，病例：冷启动 chengshi；章号在装饰 banner 里被标
+# header、章名单独一个无 text_level 的 text 块 → 章首标题从候选里消失）
+_CHAPTER_HEADER = re.compile(
+    r"^第[一二三四五六七八九十百零〇0-9]+[章节回]"
+    r"|^(chapter|kapitel|chapitre)\s+[0-9IVXLC]+\b",
+    re.I,
+)
+# 只有章号、没有章名（如 "第一章"）→ 章名在下方独立块
+_CHAPTER_NUMBER_ONLY = re.compile(
+    r"^\s*第[一二三四五六七八九十百零〇0-9]+[章节回]\s*$"
+    r"|^\s*(chapter|kapitel|chapitre)\s+[0-9IVXLC]+\s*$",
+    re.I,
+)
+#: 章名块的最大字符数（超过视为正文段落，不并入标题）
+_TITLE_NAME_MAX = 40
+
+#: 章号 token（用于 R3 章题去重：同一章只保留最先恢复的章题，防页眉 OCR 变体）
+_CHAPTER_TOKEN = re.compile(
+    r"(第[一二三四五六七八九十百零〇0-9]+[章节回])"
+    r"|((?:chapter|kapitel|chapitre)\s+[0-9IVXLC]+)",
+    re.I,
+)
+
+
+def _looks_like_title_name(text: str) -> bool:
+    """章名候选：短、无句末标点、不是纯页码。失败方向=不动作。"""
+    if not isinstance(text, str):
+        return False
+    t = text.strip()
+    if not t or len(t) > _TITLE_NAME_MAX or "\n" in t:
+        return False
+    if re.fullmatch(r"[0-9０-９]+", t):
+        return False
+    if re.search(r"[。！？!?；;：:，,、]$", t):
+        return False
+    return True
+
 
 def _norm_bbox(bbox) -> list[float] | None:
     """千分位 xyxy → 0..1 浮点 xyxy（越界截断）；非法返回 None。"""
@@ -85,14 +122,58 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
     page_map: dict[int, list[dict]] = {}
     n_skipped = 0
     seen_header_texts: set[str] = set()
+    promoted_chapters: set[str] = set()
     # R2：页眉文本全书出现次数。重复出现 = 运行头 → 整类丢弃；
     # 只出现一次 = 可能是章节首页的真实标题 → 保留首现为 text 交 stage2 裁决（旧行为）。
     header_counts: Counter = Counter()
-    for _b in content_list:
+    header_first_idx: dict = {}
+    for _bi, _b in enumerate(content_list):
         if isinstance(_b, dict) and str(_b.get("type", "")) == "header":
             _t = _b.get("text") or ""
             if isinstance(_t, str) and _t.strip():
-                header_counts[re.sub(r"\s+", "", _t)] += 1
+                _k = re.sub(r"\s+", "", _t)
+                header_counts[_k] += 1
+                header_first_idx.setdefault(_k, _bi)
+
+    # R3 预扫描：页顶唯一「第X章」banner（只有章号）+ 同页紧邻下方章名块
+    # → 记录配对，供主循环合并成完整章题（失败方向=不动作：任一条件不满足则无配对）。
+    follow_title_names: dict = {}
+    consumed_title_names: set = set()
+    _page_blocks: dict = {}
+    for _j, _nb in enumerate(content_list):
+        if isinstance(_nb, dict):
+            _page_blocks.setdefault(_nb.get("page_idx"), []).append((_j, _nb))
+    for _i, _blk in enumerate(content_list):
+        if not isinstance(_blk, dict) or str(_blk.get("type", "")) != "header":
+            continue
+        _h = (_blk.get("text") or "").strip()
+        if not _h or not _CHAPTER_HEADER.match(_h) or not _CHAPTER_NUMBER_ONLY.match(_h):
+            continue
+        if _PART_HEADER.match(_h):
+            continue
+        _hb = _norm_bbox(_blk.get("bbox"))
+        # 章号 banner 允许略低于页顶（chengshi 实测 y2≈0.164）；上限 0.22
+        if _hb is None or _hb[3] > 0.22:
+            continue
+        if header_counts.get(re.sub(r"\s+", "", _h), 1) >= 2:
+            continue
+        # 章名可能在 banner 上方/下方（各排版不同）：整页找"靠下最近"的短文本块
+        _cands = []
+        for _j, _nb in _page_blocks.get(_blk.get("page_idx"), []):
+            if str(_nb.get("type", "")) not in ("text", "list", "code"):
+                continue
+            _nt = (_nb.get("text") or "").strip()
+            _nbb = _norm_bbox(_nb.get("bbox"))
+            if _nbb is None or not _looks_like_title_name(_nt):
+                continue
+            _gap = _nbb[1] - _hb[3]
+            if _gap < -0.01 or _gap > 0.30:
+                continue
+            _cands.append((_nbb[1], _j, _nt, _nbb))
+        if _cands:
+            _cands.sort(key=lambda x: x[0])
+            _j, _nt, _nbb = _cands[0][1], _cands[0][2], _cands[0][3]
+            follow_title_names[_i] = (_j, _nt, _nbb)
 
     for idx, block in enumerate(content_list):
         bbox = _norm_bbox(block.get("bbox"))
@@ -104,6 +185,9 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
         page_no = int(page_idx) + 1
         src_type = str(block.get("type", ""))
         source_id = f"{doc_id}:{idx}"
+        if idx in consumed_title_names:
+            # R3：章名块已并入上方章号 banner 的完整章题（内容不丢，不重复）
+            continue
 
         def emit(btype, content, bbox_vals=None, sid=None, title_level=None):
             # image/table 允许空 content，其余类型空 content 跳过
@@ -195,6 +279,34 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
                     key = re.sub(r"\s+", "", htext)
                     y2 = bbox[3]
                     is_part = bool(_PART_HEADER.match(htext))
+                    # R3（病例：冷启动 chengshi）：页顶唯一「第X章」章号 banner
+                    # + 同页章名（可能在 banner 下方任意位置）→ 合并成完整章题。
+                    # 只处理"只有章号、章名独立成块"的版式（证据最强）；完整章题
+                    # banner 不直接晋升（页眉也常是完整章题，OCR 变体逐页不同）。
+                    # 失败方向=不动作：不成形状/找不到章名 → 维持旧行为。
+                    if _CHAPTER_NUMBER_ONLY.match(htext):
+                        follow = follow_title_names.get(idx)
+                        if follow is not None:
+                            j, ntext, nbbox = follow
+                            # 章名里的脚注上标工件（$^{1}$）不进标题（显示层）
+                            ntext_clean = re.sub(r"\$\^\{?\d+\}?\$", "", ntext).strip()
+                            if ntext_clean:
+                                ntext = ntext_clean
+                            merged = htext + " " + ntext
+                            _bbox = [min(bbox[0], nbbox[0]),
+                                     min(bbox[1], nbbox[1]),
+                                     max(bbox[2], nbbox[2]),
+                                     max(bbox[3], nbbox[3])]
+                            emit("title", merged, bbox_vals=_bbox,
+                                 title_level=2)
+                            consumed_title_names.add(j)
+                            seen_header_texts.add(key)
+                            _tok = _CHAPTER_TOKEN.search(htext)
+                            if _tok:
+                                promoted_chapters.add(
+                                    (_tok.group(1) or _tok.group(2)).lower())
+                            logger.info("R3 章首标题合并: %r + %r", htext, ntext)
+                            continue
                     if y2 > 0.10:
                         if is_part:
                             emit("title", htext)
@@ -206,6 +318,20 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
                         n_skipped += 1
                         continue
                     if header_counts.get(key, 1) >= 2:
+                        # R3b（chengshi 实测）：完整章题页眉每页重复；第一次出现
+                        # 通常是章首页 banner → 晋升 title，其余仍按运行头跳过。
+                        _tok = _CHAPTER_TOKEN.search(htext)
+                        _tok_key = (_tok.group(1) or _tok.group(2)).lower() if _tok else ""
+                        if (_CHAPTER_HEADER.match(htext)
+                                and not _CHAPTER_NUMBER_ONLY.match(htext)
+                                and not _PART_HEADER.match(htext)
+                                and _tok_key and _tok_key not in promoted_chapters
+                                and header_first_idx.get(key) == idx):
+                            emit("title", htext, title_level=2)
+                            seen_header_texts.add(key)
+                            promoted_chapters.add(_tok_key)
+                            logger.info("R3b 章首页眉晋升: %r", htext)
+                            continue
                         n_skipped += 1
                         continue
                     if key not in seen_header_texts:

@@ -1,10 +1,10 @@
-"""BCA 跨层只读工具：跨层检索 / 单页全景 / 书内事实候选。
+"""BCA 跨层只读工具：跨层检索 / 一页多源取证（全景 + 书内事实候选）。
 
-三个工具都是 BCA 核对一页/找证据时最常伸的手：
+两个工具都是 BCA 核对一页/找证据时最常伸的手：
 - search_everywhere：一次在 pdf / stage1 / popo / structure 四层里找同一句话；
-- page_dossier：一页全景（PDF 文字层 + Stage1 块 + Stage2 块 + 目录条目）；
-- extract_facts：把印刷目录页/篇首页上的书内事实（标题形状候选/孤立页码）原样罗列，
-  只罗列不做判断，供 BCA 自己核对。
+- page_dossier(mode=page)：一页全景（PDF 文字层 + Stage1 块 + Stage2 块 + 目录条目）；
+  page_dossier(mode=facts)：把印刷目录页/篇首页上的书内事实（标题形状候选/孤立页码）
+  原样罗列，只罗列不做判断，供 BCA 自己核对。
 
 只读：不写盘、不写审计日志；失败方向 = 不动作。
 """
@@ -15,6 +15,7 @@ import re
 
 from .context import BcaError
 from .pdf_tools import (
+    _reject_mode_params,
     find_offsets,
     fold_ascii,
     needle_of,
@@ -214,27 +215,35 @@ def search_everywhere(ctx, params):
 
 
 # ---------------------------------------------------------------------------
-# 工具 8：page_dossier
+# 工具 8：page_dossier（mode=page|facts；2026-11-01 合并旧 extract_facts）
+#
+# 两个 mode 都是"一页多源取证"，共用页定位与只读口径：
+# - page：一页全景（PDF 文字层 + Stage1 块 + Stage2 块 + 目录条目）；
+# - facts：指定页的"书内事实"候选（PDF 行/Stage1 文本、篇/章/节标题形状候选、
+#   篇标题形状、孤立页码），只罗列不改判。
 # ---------------------------------------------------------------------------
 
-@tool(
-    name="page_dossier",
-    summary="一页全景：PDF 文字层 + 该页 Stage1 原始块 + 该页 Stage2 块 + 指向该页的目录条目",
-    params={
-        "page": {"type": "int", "required": True, "desc": "1-based 页码"},
-        "max_chars": {"type": "int", "required": False, "default": 300,
-                      "desc": "各文本字段最多返回字符数，超出以 '…' 标记截断"},
-    },
-    returns={
-        "page": "int：页码",
-        "pdf": "{has_text, chars, text, truncated}；越界页为 {has_text, chars, text, error:'page_out_of_range'}",
-        "stage1_blocks": "list[{idx, type, text}]（该页 Stage1 原始块）",
-        "popo_blocks": "list[{id, type, level, title_level, source_label, content}]（该页 Stage2 块）",
-        "toc_entries": "list[{index, text, level, page}]（structure.toc_entries 里 page 等于该页的条目）",
-    },
-    tags=("read",),
-)
-def page_dossier(ctx, params):
+_PAGE_DOSSIER_MODES = ("page", "facts")
+#: 各 mode 专属参数（交叉传入 -> BcaError，不静默忽略）
+_PAGE_DOSSIER_FACTS_ONLY = ("pages",)
+_PAGE_DOSSIER_PAGE_ONLY = ("page", "max_chars")
+
+
+def _page_dossier_mode(params):
+    """解析 mode：缺省/None = page（旧 page_dossier 调用不传 mode 时行为完全不变）。"""
+    mode = params.get("mode", "page")
+    if mode is None:
+        mode = "page"
+    if not isinstance(mode, str) or not mode.strip():
+        raise BcaError("mode 必须是字符串（page/facts），收到 {!r}".format(mode))
+    mode = mode.strip()
+    if mode not in _PAGE_DOSSIER_MODES:
+        raise BcaError("mode 只允许 {}，收到 {!r}".format(
+            "/".join(_PAGE_DOSSIER_MODES), mode))
+    return mode
+
+
+def _page_dossier_page(ctx, params):
     page = required_int(params, "page")
     max_chars = optional_int(params, "max_chars", 300, minimum=1)
     pdf_path = ctx.ensure_pdf()
@@ -310,7 +319,7 @@ def page_dossier(ctx, params):
 
 
 # ---------------------------------------------------------------------------
-# 工具 9：extract_facts
+# page_dossier(mode=facts)：书内事实候选（旧 extract_facts 实现原样保留）
 # ---------------------------------------------------------------------------
 
 #: 篇/章/节标题形状候选（只罗列，命中即算候选，不做判断）
@@ -329,7 +338,7 @@ _NUMBER_RE = re.compile(r"^(?:[0-9]{1,4}|[IVXLC]{1,6})$")
 _EXTRACT_NOTE = (
     "只罗列不改判：candidate_headings 用篇/章/节标题形状的正则从 PDF 行与 Stage1 块文本里"
     "筛候选（source=pdf 时 line 是 pdf_lines 的 1-based 行号；source=stage1 时 line 是 "
-    "content_list 下标，可配合 stage1_list 取全文）；part_titles 是候选里匹配「第…部分/篇/编」"
+    "content_list 下标，可配合 stage1(mode=list) 取全文）；part_titles 是候选里匹配「第…部分/篇/编」"
     "的文本；printed_page_numbers 是行内孤立的阿拉伯/罗马数字行，只是候选线索，"
     "不是页码真值——页码仍需人工/多模态核对。"
 )
@@ -363,21 +372,7 @@ def _isolated_page_number(line):
     return None
 
 
-@tool(
-    name="extract_facts",
-    summary="读指定页的'书内事实'候选：PDF 行/Stage1 块文本、篇/章/节标题形状候选、孤立页码（只罗列不判断）",
-    params={
-        "pages": {"type": "list[int]", "required": True,
-                  "desc": "1-based 页码列表，例如印刷目录页或篇首页 [251, 254]"},
-    },
-    returns={
-        "pages": "list[{page, pdf_lines, stage1_texts, candidate_headings, part_titles, printed_page_numbers}]；"
-                 "candidate_headings=[{text, source, line}]",
-        "note": "str：候选口径说明（只罗列，孤立数字不等于页码真值）",
-    },
-    tags=("read",),
-)
-def extract_facts(ctx, params):
+def _page_dossier_facts(ctx, params):
     pages = required_int_list(params, "pages")
     info = ctx.discover_stage1()
     content_list = info.get("content_list") or []
@@ -449,3 +444,48 @@ def extract_facts(ctx, params):
     finally:
         doc.close()
     return {"pages": page_results, "note": _EXTRACT_NOTE}
+
+
+@tool(
+    name="page_dossier",
+    summary="一页多源取证：mode=page 一页全景（PDF 文字层 + Stage1 原始块 + Stage2 块 + "
+            "指向该页的目录条目）/ mode=facts 指定页的'书内事实'候选"
+            "（PDF 行/Stage1 文本、篇/章/节标题形状候选、孤立页码；只罗列不判断）",
+    params={
+        "mode": {"type": "str", "required": False, "default": "page",
+                 "enum": ["page", "facts"],
+                 "desc": "page=一页全景；facts=书内事实候选（只罗列不判断）"},
+        "page": {"type": "int", "required": False,
+                 "desc": "仅 page：必填，1-based 页码"},
+        "max_chars": {"type": "int", "required": False, "default": 300,
+                      "desc": "仅 page：各文本字段最多返回字符数，超出以 '…' 标记截断"},
+        "pages": {"type": "list[int]", "required": False,
+                  "desc": "仅 facts：必填，1-based 页码列表，例如印刷目录页或篇首页 [251, 254]"},
+    },
+    returns={
+        "mode": "str：page|facts（回显本次模式）",
+        "page": "int：页码（page）",
+        "pdf": "{has_text, chars, text, truncated}；越界页为 {has_text, chars, text, error:'page_out_of_range'}（page）",
+        "stage1_blocks": "list[{idx, type, text}]（该页 Stage1 原始块）（page）",
+        "popo_blocks": "list[{id, type, level, title_level, source_label, content}]（该页 Stage2 块）（page）",
+        "toc_entries": "list[{index, text, level, page}]（structure.toc_entries 里 page 等于该页的条目）（page）",
+        "pages": "list[{page, pdf_lines, stage1_texts, candidate_headings, part_titles, "
+                 "printed_page_numbers}]；candidate_headings=[{text, source, line}]（facts）",
+        "note": "str：候选口径说明（只罗列，孤立数字不等于页码真值）（facts）",
+    },
+    tags=("read",),
+)
+def page_dossier(ctx, params):
+    mode = _page_dossier_mode(params)
+    if mode == "page":
+        _reject_mode_params(params, _PAGE_DOSSIER_FACTS_ONLY, mode)
+        if params.get("page") is None:
+            raise BcaError("缺少必填参数: page（mode=page 需要 1-based 页码）")
+        payload = _page_dossier_page(ctx, params)
+    else:
+        _reject_mode_params(params, _PAGE_DOSSIER_PAGE_ONLY, mode)
+        if params.get("pages") is None:
+            raise BcaError("缺少必填参数: pages（mode=facts 需要 1-based 页码列表）")
+        payload = _page_dossier_facts(ctx, params)
+    payload["mode"] = mode
+    return payload

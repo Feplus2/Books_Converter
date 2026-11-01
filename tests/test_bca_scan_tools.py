@@ -375,9 +375,9 @@ class TestScanRegistryContract(ScanFixtureBase):
             self.assertGreaterEqual(len(payload["returns"]), 3, name)
 
     def test_all_twelve_checks_dispatch(self):
-        # 注册表/文档同步：13 项 check 都能一次跑通（多 check 返回 results 分组）
+        # 注册表/文档同步：14 项 check 都能一次跑通（多 check 返回 results 分组）
         from bca.scan_tools import _READABILITY_CHECKS
-        self.assertEqual(len(_READABILITY_CHECKS), 13)
+        self.assertEqual(len(_READABILITY_CHECKS), 14)
         result = self.call("readability_scan", {"checks": list(_READABILITY_CHECKS)})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(set(result["results"]), set(_READABILITY_CHECKS))
@@ -835,7 +835,7 @@ class StructuralBodyChecksTest(unittest.TestCase):
             self.assertIn(name, _READABILITY_CHECKS)
             self.assertIn(name, _CHECK_IMPLS)
             self.assertIn(name, _CHECK_PARAMS)
-        self.assertEqual(len(_READABILITY_CHECKS), 13)
+        self.assertEqual(len(_READABILITY_CHECKS), 14)
         # 新 check 的参数按契约注册（其余参数拒绝由 readability_scan 统一处理）
         self.assertEqual(tuple(_CHECK_PARAMS["heading_coverage"]),
                          ("max_candidates", "page_tolerance"))

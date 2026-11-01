@@ -386,6 +386,37 @@ class TestCompareEpubText(unittest.TestCase):
         self.assertEqual(result["added_paragraphs"][0]["reason"], "real_added")
         self.assertEqual(result["missing_paragraphs_total"], 0)
 
+    def test_mathml_annotation_ignored_in_compare(self):
+        """MathML <annotation>（LaTeX 源码副本，阅读器不显示）不参与正文比较（FIXLOG 120）。
+
+        旧口径会把 after 的 annotation 当新增正文，数学书出现假 missing/added；
+        修复后：只差 annotation 的两版应判内容完全一致。
+        """
+        ctx, book = self.make_ctx("annotation")
+        before = book / "before.epub"
+        after = book / "after.epub"
+        math_no_ann = (
+            '<math xmlns="http://www.w3.org/1998/Math/MathML">'
+            '<mrow><mi>x</mi><mo>=</mo><mn>1</mn></mrow></math>')
+        math_ann = (
+            '<math xmlns="http://www.w3.org/1998/Math/MathML">'
+            '<mrow><mi>x</mi><mo>=</mo><mn>1</mn></mrow>'
+            '<annotation encoding="application/x-tex">x = \\frac{1}{2}</annotation>'
+            '</math>')
+        build_epub(before, {"EPUB/chap1.xhtml": xhtml_page(
+            "<p>公式前正文{}</p><p>公式后正文</p>".format(math_no_ann))})
+        build_epub(after, {"EPUB/chap1.xhtml": xhtml_page(
+            "<p>公式前正文{}</p><p>公式后正文</p>".format(math_ann))})
+        result = self.call(ctx, {"before": str(before), "after": str(after)})
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result.get("real_loss"))
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["added_paragraphs_total"], 0)
+        self.assertEqual(result["missing_5grams"], 0)
+        self.assertEqual(result["added_5grams"], 0)
+        self.assertEqual(result["chars_before"], result["chars_after"])
+        self.assertIn("annotation", result["note"])
+
     def test_same_epub_zero_diff(self):
         ctx, book = self.make_ctx("same")
         epub = book / "same.epub"

@@ -166,8 +166,12 @@ _TOC_HEADING_WORDS = {"目录", "目錄", "contents", "content"}
 
 
 def _find_toc_page(pages: dict) -> int | None:
-    """本地探测目录页（1 起页码）：页内存在独立的目录标题短行即算。
-    只看前 60 页（目录几乎不可能更靠后；拿不准返回 None——不动作）。"""
+    """本地探测目录页（1 起页码）：页内有独立目录标题短行，或"点线引导"密度高。
+
+    D6（病例：批 3 c03）：PaddleOCR 会把整页目录合成少量大 text 块，目录标题行
+    （"目录"）可能不在块文本里，但行内点线 + 页码形态清晰 → 第二条判据按点线行
+    密度兜底（前 60 页内 ≥4 行且占非空行 ≥50% 才算；拿不准返回 None，不动作）。
+    """
     for p in sorted(pages):
         if p > 60:
             break
@@ -177,6 +181,17 @@ def _find_toc_page(pages: dict) -> int | None:
             norm = re.sub(r"[\s　]+", "", line).strip().casefold()
             if norm in _TOC_HEADING_WORDS:
                 return p
+    for p in sorted(pages):
+        if p > 60:
+            break
+        if p < 3:
+            continue
+        lines = [ln.strip() for ln in pages[p].split("\n") if ln.strip()]
+        if len(lines) < 5:
+            continue
+        dot_lines = sum(1 for ln in lines if _TOC_DOT_LEADER_RE.match(ln))
+        if dot_lines >= 4 and dot_lines >= 0.5 * len(lines):
+            return p
     return None
 
 
@@ -188,7 +203,10 @@ def _find_toc_page(pages: dict) -> int | None:
 # （提取为空则维持现状，与无目录书同路径）。
 
 # 条目尾：文字 + 点线/空白 + 1-4 位页码（'推荐序 001'、'一、从外资… 010'）
+# D6：点线引导行常无空格（'…阴影……1'），单独允许"点线>=2 + 紧贴页码"形态。
 _TOC_ENTRY_TAIL_RE = re.compile(r"^(.+?)[\s.·…．]*\s(\d{1,4})\s*$")
+#: 点线引导行（目录页判据 D6，供 _find_toc_page 密度检测用）
+_TOC_DOT_LEADER_RE = re.compile(r"^(.+?)[.…·⋯．]{2,}\s*(\d{1,4})\s*$")
 # 作者行形态：'裴宜理 (Elizabeth J. Perry) 13'——页码属上一行条目（中國36問）
 _TOC_AUTHOR_TAIL_RE = re.compile(r"^[一-鿿·]{2,5}\s*[(（][A-Za-z]")
 # 行内作者剥除：'导论 宋怡明 (Michael Szonyi) 3' → '导论'
@@ -208,6 +226,8 @@ def _rule_toc_level(text: str, has_chap: bool) -> int:
         return 2
     if re.match(r"^(推荐序|自序|序言|前言|序|导论|导言|引言|后记|跋|附录)", t):
         return 1
+    if re.match(r"^第[一二三四五六七八九十百零〇0-9]+节", t):
+        return 3
     if re.match(r"^\d{1,2}[.、．]", t):
         return 3 if has_chap else 2
     if re.match(r"^[一二三四五六七八九十]+、", t):
@@ -259,14 +279,20 @@ def _rule_toc_extract(pages: dict, toc_page: int) -> list:
             norm = re.sub(r"[\s　]+", "", line).casefold()
             if norm in _TOC_HEADING_WORDS or re.fullmatch(r"[0-9ivxlcdm]+", norm):
                 continue  # 目录标题行/页码行
-            m = _TOC_ENTRY_TAIL_RE.match(line)
-            if m and _TOC_AUTHOR_TAIL_RE.match(m.group(1)) and pending:
-                _emit(pending, int(m.group(2)))   # 作者行带页码：归上一行条目
+            m = _TOC_DOT_LEADER_RE.match(line)   # D6：点线紧贴页码优先
+            if m:
+                _head, _pno = m.group(1), m.group(2)
+            else:
+                m = _TOC_ENTRY_TAIL_RE.match(line)
+                if m:
+                    _head, _pno = m.group(1), m.group(2)
+            if m and _TOC_AUTHOR_TAIL_RE.match(_head) and pending:
+                _emit(pending, int(_pno))         # 作者行带页码：归上一行条目
                 pending = None
             elif m:
                 if pending and _struct_word.match(pending):
                     _emit(pending, None)          # 结构词条目无页码也收
-                _emit(m.group(1), int(m.group(2)))
+                _emit(_head, int(_pno))
                 pending = None
             elif _TOC_PENDING_RE.match(line):
                 if pending and _struct_word.match(pending):
@@ -2810,12 +2836,15 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
                     f"（取代 LLM toc_entries）")
         light["toc_entries"] = pdf_toc
 
+    # 目录页本地探测（D6）：供规则兜底 + 伪造目录判定共用（PaddleOCR 整页
+    # 合并块/无"目录"标题行时由点线密度判据识别；探不到=None 不动作）
+    _pages_map = _page_texts(content_list)
+    _toc_p = _find_toc_page(_pages_map)
+
     # ── 规则目录兜底（病例 029/030）：LLM 交付 0 条但本地探到目录页 →
     # 从目录页规则提取（采样未覆盖的残余漏网 + 端点内容过滤拒答的最后一道网；
     # 只在"LLM 空手"时启动，失败方向=不动作，与无目录书同路径） ──
     if not light.get("toc_entries"):
-        _pages_map = _page_texts(content_list)
-        _toc_p = _find_toc_page(_pages_map)
         if _toc_p is not None:
             rule_entries = _rule_toc_extract(_pages_map, _toc_p)
             if rule_entries:
@@ -2829,12 +2858,19 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
     # 目录页识别补集：blob 合并块/简目等无独立数字块的形态按条目行命中识别
     toc_pages |= _detect_toc_pages_by_entries(
         light.get("toc_entries", []), content_list)
+    # D6：本地探测到的目录页也算"目录页存在"，否则伪造目录判定会把
+    # 整页合并块目录页（c03）的合法 toc_entries 全丢掉。
+    if _toc_p is not None:
+        toc_pages.add(_toc_p)
     # 章首 mini-TOC 误伤防护：目录页降格只作用于书首全局目录页（≤25 页）。
     # 章首 mini-TOC 与全局目录共享条目形态（≥3 条目行+页码数字块），
     # 会被识别器一并标为目录页，真章题随降格消失、运行头被救援顶替
     # （病例 QFT ch4：p98 被标为目录页 → 真章题变正文，
     # 下一页运行头晋升顶替——"电影播了十分钟才标开头"）
     toc_pages = {p for p in toc_pages if p <= 25}
+    # D6：本地探测到的目录页可能晚于 25 页（c03 在 P29）；它为"目录页存在"
+    # 提供独立证据，用于伪造目录判定（降格仍只用 <=25 的集合防 mini-TOC 误伤）
+    _has_local_toc_page = _toc_p is not None
 
     # ── 伪造目录硬兜底 ──
     # 书里没有目录页时，LLM 不会返回空 toc_entries，而是拿附带的"全书标题
@@ -2845,7 +2881,7 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
     # （真目录给印刷页，与扫描页通常有非零偏移；全等=抄了标题列表页码）。
     # PDF outline 先验是确定性元数据，不参与伪造判定。
     if light["toc_entries"] and not pdf_toc:
-        if not toc_pages:
+        if not toc_pages and not _has_local_toc_page:
             logger.warning(
                 f"  未检测到目录页，丢弃 LLM toc_entries"
                 f"（{len(light['toc_entries'])} 条，可能为伪造），"

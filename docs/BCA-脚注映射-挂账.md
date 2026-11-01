@@ -48,7 +48,7 @@ marker 出现处（text/title block id, 页, 字符位置）
 | `footnote_candidates` | 为每个 marker 生成候选注文（同页/同章/文末 + 编号/形状证据），给 confidence |
 | `footnote_bind` | dry-run 显示 binding 计划与风险；真写只改「渲染映射/链接数据」，不动正文内容；带备份/回滚 |
 | `footnote_audit` | 链接图检查：每个 marker 是否有目标、目标是否存在、是否重复、是否有未引用注文、内容是否丢 |
-| `endnote_pair` | 书末注专用（defend 的 26 类）：按编号+注释节文本配对，跨页允许 |
+| `endnote_pair`（2026-11-01 并入 `footnote_candidates(mode=endnote)`） | 书末注专用（defend 的 26 类）：按编号+注释节文本配对，跨页允许 |
 | `page_image_check` | 拿不准时裁页图给 VLM 核对 marker/编号（成本可控，只对低置信项） |
 
 ## 4. 实现形态建议（不破坏现有管线）
@@ -108,7 +108,7 @@ JSON 结构（version/bindings/unbound/notes_unreferenced）：
 | footnote_candidates | 为 marker 生成候选注文：同页 + 编号连续 + 注文开头编号 + 上下文/页图证据；给 confidence；只读 |
 | footnote_bind | 校验 binding 批次（marker 存在、注文存在、id 合法、无重复/冲突）→ dry_run 展示 → 真写 footnote_bindings.json（备份旧文件 + 审计） |
 | footnote_audit | 检查链接图：marker 无目标 / 目标不存在 / 重复绑定冲突 / 未引用注文 / 渲染产物链接覆盖（可选） |
-| endnote_pair | 章末/书末注专用：按编号 + 注释节文本配对，跨页允许 |
+| footnote_candidates(mode=endnote) | 章末/书末注专用：按编号 + 注释节文本配对，跨页允许（原 endnote_pair，2026-11-01 工具合并） |
 
 ### 8.3 渲染层
 

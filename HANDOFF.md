@@ -1,13 +1,110 @@
-# HANDOFF — 入口（更新于 2026-11-01 工具合并/收敛交接；阶段 C/E 已完成，B/A 见下）
+- **批 1b 已完成（2026-11-01 04:2x）**：25/25 重跑成功、TeX 全编译；发现结构漂移 F13（7 本 TOC 归零、
+  defend -6%/condensed -5% 源回召下降）→ 不自动替换批 1 成品；矩阵/证据在 matrix_batch1b/，说明
+  output/BCA验收-全库回归-2026-11-01/01-批1b-结果说明.md。材料热力学 z-lib vs MIT 差异已记录（F15）。
+  批 3 由 batch3-ocr 执行中；冷启动 2 本（城市与国家财富/中國36問）已开跑、第 3 本排队。
+- **批 3 完成（2026-11-01 04:22）**：9/9 本、4,636 页、Stage1 混合引擎；verdict 5 PASS_WITH_OBS + 4 REVIEW(qc_red)；
+  token 约 182 万；矩阵/证据在 _regress/agent-runs/bca-regress-c-001/matrix/。硬问题均为新书无基线口径（qc 红/TeX 缺字等）。
+- **冷启动 1 号书 ACCEPT（04:30）**：城市与国家财富，高 0/中 0/低 4 挂账；修复前高 2（章首标题全丢+空白页幻觉）+中 6 类，
+  用现有 30 工具修复；新增工具=0/检查项=0/规则=0；独立 verifier 进行中。发现 **D1 高·系统性**：Stage2 标题晋升只认
+  MinerU text_level（章号在装饰 banner 的扫描书会丢章首标题）→ 与批 1b TOC 归零/结构漂移同源，建议 F14 修 D1+D6。
+- 冷启动 2/3 号书（中國36問/秦汉史讲义）仍在跑。
+- **冷启动 3/3 ACCEPT（04:30 前）**：城市与国家财富（高2→0）、中國36問（高7类+中3类→0）、秦汉史讲义（高0中0）；
+  全部只用现有 30 工具、零新增能力；独立 verifier（chengshi）进行中。系统缺陷 D1-D7 已登记。
+- **F14/D1 修复进行中（第 6 轮）**：popo/convert.py 新增 R3 窄守卫（页顶唯一「第X章」章号 banner + 同页章名
+  → 合并章题；失败方向=旧行为）；新增 9 例测试（tests/test_convert_rules.py 现 22 例全绿）；真书 chengshi 验证
+  章首标题从 0→8/14 恢复（仍有 6 章未恢复 + 批注节重复标题=Stage2 旧问题）；全量测试与更多书回归进行中。
+- **FIXLOG 124（D1 章首标题丢失）已修**：popo/convert.py R3/R3b 窄守卫 + 章号去重；25 例测试全绿；
+  chengshi 真书重跑 nav 20（人工修复口径），圣殿/八次危机/伊豆冒烟 nav 53/52/9（旧 54/51/9，±1 观察）。
+  冷启动 chengshi 独立 verifier = AGREE（补 6 条低危口径差异）。下一步 D6（印刷目录单块回退）→ 批 1b 重评。
+- **FIXLOG 125（D6 目录提取）已完成**：点线目录页探测 + 无空格点线条目提取 + 伪造目录判定放行；
+  c03 toc 0→54、nav 层深 2→3；批 1b 重评 zhongdang 0→114、chengshi 0→16、deu-en 0→5，nav 普遍改善；
+  新增 3 例测试，全量 65 文件 0 失败。图片型目录/旧 outline 目录为设计边界（不恢复）。
+  **下一步：exam 金标门禁（进行中）→ 全库矩阵重跑 → 冻结/产品化**。
+- **exam 金标初步门禁（2026-11-01）**：born NO_CHANGE；baci/defend 目录题 3+1 修好、0 变坏、召回 0 下降，
+  但"嫌疑项新增"来自重跑结构 vs 旧缓存结构差异（F13，非本轮代码），**暂不作为冻结依据**；
+  正式门禁需在"同一结构基线 + BCA 修复后产物"上复跑（下一轮）。
+## 2026-11-01 收敛冻结（第 9 轮）
+- **四项计划全部完成 + 冻结验收包就绪**：output/BCA验收-收敛冻结-2026-11-01/00-冻结验收说明.md
+  （①工具合并 30 工具/contract 29 绿；②jixie+OCR 能力完成；③全库回归矩阵 v2 + FIXLOG 120-125 系统修复；④冷启动 3/3 ACCEPT + verifier AGREE）。
+- **冻结门禁**：全量测试 65/65（final_tests_freeze.log）；exam 金标 baci/defend/born **NO_CHANGE 3/3**
+  （用当前代码对既有 BCA 修复产物重渲后 exam 复核）；冷启动零新增能力 3/3 PASS；全库 v2 25/25 pipeline 成功、EPUB valid 25/25、TeX 25 全编译。
+- **观察项（不阻塞）**：qc 红 3 本（naissance 旧有；zhongdang/chengshi 各 1 条目录条目未锚，可由 BCA 修复恢复）；
+  结构漂移 F13 仍在（Stage2 重跑结构不自动替换存量成品）；D2/D4/非中文书 TeX CJK 缺字等低危遗留。
+- **下一步（产品化）**：Agent 架构/沙盒/协议/GUI 讨论（HANDOFF backlog），由开发者发起；本轮不启动。
 
-**新对话/接手请先读：docs/BCA-交接-2026-11-01-工具合并与下一阶段.md**（工具合并 35→30、圣殿低危收尾、P3、产品化门禁、开场白）。
+## 2026-11-01 收口决定（用户拍板）
+- **Stage2 的 DeepSeek 保留**：无害、有用且便宜（用户 2026-11-01 决定；它只是 Stage2 语义判断候选，
+  规则层仍收口；BCA 30 工具本身不调 LLM，存量修复可完全不碰）。
+- 代码已获用户明确授权提交（本轮 commit，未 push）；成品交付目录：output/BCA成品-2026-11-01/
+  （v2 全库 25 本 + 冷启动修复后 3 本 + 批 3 C 类 9 本，EPUB 与 TeX PDF 成对）。
+- 日期更正：此前部分文档误写 2026-11-02，已统一改为 2026-11-01（同日凌晨）。
+
+## 2026-11-01 用户批准与执行中（第 4 轮）
+
+- **用户 2026-11-01/02 拍板**：①DeepSeek token 大胆用（额度充足，千万级 OK）；②批 1b 开跑；
+  ③批 3 C 类 9 本 Stage1 按方案 A（混合引擎，免费页配额）开跑；④三格式统一译文（F1 已修 FIXLOG 123）；
+  ⑤冷启动按建议（候选 A：城市与国家财富 / 中國36問 / 秦汉史讲义）；⑥材料热力学 I：MIT 版质量更好、
+  z-lib 版更差，"正好压测"→ 两版都跑（MIT 版已暂存为 cailiao1-mit）。
+- **执行中**：批 1b（25 本 Stage2 重跑，含 A2 德文版 + MIT 版）后台并行 2 组；批 3（C 类 9 本）
+  由 teammate batch3-ocr 负责（_regress/agent-runs/bca-regress-c-001/）。
+- FIXLOG 123（译语一致）已修 + 10 例测试 + 真书回归 born/callme/feeling；批 1 产品已在重跑前备份
+  （_regress/agent-runs/bca-lib-regress-001/products_batch1/，25 本 495MB）。
+
+# HANDOFF — 入口（更新于 2026-11-01 阶段 2 完成：jixie 实战 + OCR 伪文字清理；下一步：全库回归（需拍板 4 项）→ 3 本冷启动）
+
+**新对话/接手请先读**：本页顶部 → docs/BCA-交接-2026-11-01-工具合并与下一阶段.md（§1/§2 已完成）
+→ 全库回归计划 **`_regress/agent-runs/bca-lib-regress-001/REGRESSION-PLAN.md`（§9 待用户拍板 Q1/Q2/Q3/Q7）**。
 历史页：docs/BCA-交接-2026-10-31-阶段C-实施.md（四项决策执行结果）。
 
-- 当前：阶段 C 四项决策（T2/C2-O1/C3/C5-G7）全部执行并验收；三本成品重渲染 + TeX 编译通过；58 个测试文件全绿。
-- 新增能力：表格图片兜底（4 工具，BCA 决策；jixie 593 表压测候选清单）；数学/物理书压测完成（FIXLOG 102/104）。
-- 验收包：output/BCA验收-阶段C-2026-10-31/（00-验收说明 §8 + C-决策执行报告 + C-收口检查表 §7 + evidence/C_run_metrics_v2.json）。
-- 残余：C3 残留 23 段断引（需追加预算/改字授权）、jixie 93 张兜底候选（待批）、QFT 12 处 Stage1 输入缺陷、C4 书签挂账。
-- 决策前状态页（历史）：docs/BCA-交接-2026-10-31-阶段C-收口.md。
+- 2026-11-01 已完成 **工具合并 35→30**（M1–M5：pdf_text→pdf_read(mode=page|search|vlm)、
+  backup→snapshot(action=create)、extract_facts→page_dossier(mode=facts)、
+  endnote_pair→footnote_candidates(mode=endnote)、popo_insert_image→popo_insert(mode=image)）；
+  旧名从注册表移除；FIXLOG 117、docs/BCA-工具台-v0.md §20、bca/README.md 同步。
+- 2026-11-01 已完成 **阶段 2（用户指定并行两轨）**：
+  - **jixie 机械设计手册实战 ACCEPT**：当前代码端到端重跑（Stage2 Hybrid 真实 DeepSeek 126 次 200、0 失败）+
+    **33 个书页表格图片兜底**（30 张预算内复杂表 + 3 张跨页续表补偿），EPUB/MD/TeX 全含图、TeX→PDF **1665 页**；
+    内容守恒 ≈100% 可归因（表内文字→图）、正文/标题/脚注/封面无新增缺失；残余 64 张 fallback 候选。
+    验收包 `output/BCA验收-jixie-机械设计手册-2026-11-01/`（00-验收说明；§8 = Lead 修订）。
+  - **OCR 伪文字清理能力**：readability_scan 新增只读 check **pseudo_text**（13→14 项，六信号，只报候选/少报）；
+    圣殿测试集 9 块伪文字归档清理 + 2 张裁图兜底（popo 3576→3569、归档 9/9 可找回、重渲染 14 项巡检无新增）；
+    **准入观察项**：真实信号仅圣殿 1 本（≥2 本才固化）。`docs/BCA-OCR伪文字清理-2026-11-01.md`；FIXLOG 119。
+  - 实战发现并修复 **FIXLOG 118**：TeX 图片高度约束（jixie PDF 越界图 18→0、1675→1665 页；
+    izuno 233→231 页/越界 2→0、liuqing 298 页不变；5 个导出测试文件全绿）。
+- 2026-11-01 **全库回归前置盘点完成**（只读侦察）：35 个书籍单元 / 14,928 页 / A·B·C·D=22·0·11·2；
+  23 本可零 API 重跑（批 1），9 本 4,636 页需 Stage1（免费配额内 ¥0，方案 A 墙钟约 2 天），2 本仅 EPUB。
+  三件产出：_regress/agent-runs/bca-lib-regress-001/{INVENTORY.md, inventory.json, REGRESSION-PLAN.md}。
+- 2026-11-01 深夜已执行 **全库回归 批 0（暂存准备）+ 批 1（零 API 重渲 + 统一检查链）**：
+  23 本有缓存书 → 暂存副本（书库只读已核：15,233 文件/1.734GB 复制前后一致）；逐本重渲 EPUB/MD/TeX +
+  epub_inspect(nav/validate) + readability_scan(14 项) + check_format + structure_popo_nav_audit + diagnose +
+  compare 旧→新 + qc_book + xelatex 两遍。结果：**23/23 PASS_WITH_OBS，硬问题 0**；EPUB validate 全 valid、
+  qc 0 红、pipeline 0 失败、TeX 23 本全编译；内容守恒（字符多重集 recall≥0.999；condensed/gaoshu 为数学
+  渲染归一化、逐字符人工核过；callme 旧产物=中文译文→跨语言 N/A）。矩阵/证据：
+  _regress/agent-runs/bca-lib-regress-001/matrix/{full.md,stats.json,findings.md,recall.json} +
+  evidence/<slug>/；亲读抽样 evidence/spotread/{SPOTREAD.md}（baci/saint/gaoshu 通过）。
+- 批 4（D 类 2 本仅 EPUB）已只读巡检：三十年河东（NCX nav 48）/牛津通识读本：福柯（NCX nav 14），
+  zip/OPF/xhtml/images 完整，noneed 转 PDF 管线（记录为"不在本轮范围"）。
+- 批 1b（24 本 Stage2 重跑）执行器已就绪：`run_one.py --all --stage2`（复用 Stage1、会调 DeepSeek 文本 API，
+  未经 Q1 批准不执行）；批 3（C 类 Stage1）计划与预算见 REGRESSION-PLAN §6。
+- 批 1 亲读抽检（产品 PDF）后追加修复：**FIXLOG 120** compare_epub_text 剔除 MathML annotation
+  （gaoshu real_loss 2,998→13）；**FIXLOG 121** md/TeX 双缓存书丢图（minfa 91→4 修复为 91、图 1-1 图形恢复；
+  gaoshu 按 popo 真值源选 mineru，EPUB 196/md·tex 111、xelatex 0 错误）；新增 tests/test_stage3_export_engine_select.py 7 例。
+  批 1 矩阵已按修复后重算（23/23 PASS_WITH_OBS、硬问题 0）。
+- 批 1 发现（详见 matrix/findings.md F1–F9）：F1 [系统性中] translations.json 存在但未传 --translate 时
+  EPUB 原文/MD·TeX 译文不一致（born/callme/feeling）；F2 compare_epub_text 未剔除 MathML annotation；
+  F6 重跑时 pipeline 输出目录避让 (1) 会造成"假回归"（已按清理旧产物重跑修正）；F8 双缓存书应按来源引擎
+  （minfa/gaoshu 已改 paddleocr，图片引用恢复 91/91、37/37）。
+- 2026-11-01 深夜（第 3 轮）追加：**FIXLOG 122**（TeX 图题重复 minfa 图示 2→1，真书复核 584 页 0 错误）；
+  批 1 矩阵重算 23/23 PASS_WITH_OBS；**批 1b/批 3 执行清单已就绪**（NEXT-BATCHES-READY.md；A2 德文版已补齐暂存），
+  3 本冷启动选书/预算前置已备（_regress/agent-runs/bca-coldstart-001/PREFLIGHT.md，候选 A/B 待确认）；
+  64 个测试文件全绿。
+- **下一步（需用户拍板，REGRESSION-PLAN §9）**：Q1 加做批 1b Stage2 重跑（24 本，推荐做）；Q2 材料热力学
+  Vol1 只跑 z-lib 331p；Q3 C 类 Stage1 方案（建议方案 A：MinerU+Paddle 混合，2 天墙钟 ¥0）；Q7 产物落点
+  （_regress 跑 + output 最终矩阵）。拍板后：批 0→1→1b→3→矩阵与分类修复 → 3 本冷启动（书目需确认）→ 冻结。
+- 收敛看板：docs/BCA-收敛看板-2026-11-01.md；工具审计：docs/BCA-工具面审计-2026-11-01.md。
+- 圣殿压轴：L1/L2/M1 已关闭（验收包 output/BCA验收-圣殿-压轴-2026-10-31/，AUDIT-SAINT）；
+  残余：QC archive-aware 口径挂账、源文本残迹 43、后记 nav 层级等既有挂账不变。
+- 阶段 C 历史状态（工具合并前）：四项决策执行并验收、三本成品重渲染 + TeX 编译通过；
+  验收包 output/BCA验收-阶段C-2026-10-31/；残余 C3 23 段断引、jixie 兜底候选（待 jixie 实战验证）等。
 
 
 **阶段 C 收口状态（2026-10-31）**：

@@ -4,20 +4,24 @@
 sup / 裸上标 / 方括号编号…）↔ 注文（page_footnote 块 / 章末书末注释节）"的绑定
 做成可验收的数据层，渲染层只消费 binding、不猜。
 
-5 个工具：
+4 个工具：
 
 - footnote_inventory  只读：清点全书 marker 与注文（块 id/页/形态/上下文/旧规则是否已链），
                       以及章末/书末注释节（连续编号注文块）；
-- footnote_candidates 只读：为每个 marker 生成候选注文（同页优先 / 编号连续 /
-                      注节编号匹配 / 近邻注节），给 high|medium|low + 证据；
+- footnote_candidates 只读，两个 mode（都不写盘，落盘用 footnote_bind）：
+                      mode=candidates（默认）=为每个 marker 生成候选注文（同页优先 /
+                      编号连续 / 注节编号匹配 / 近邻注节），给 high|medium|low + 证据；
+                      mode=endnote=只看章末/书末注释节（连续注文块 + 编号）与正文 marker
+                      按编号配对，输出候选 binding（原 endnote_pair，M4 合并入口，行为不变）；
 - footnote_bind       写：全量校验一批 binding → dry_run（默认 true）→ 真写
                       workdir/footnote_bindings.json（旧文件快照 + 审计日志）；任一条
                       非法则整批不写；
 - footnote_audit      只读：读 popo + footnote_bindings.json 查链接图（marker/注文
                       存在性、一 marker 多目标冲突、未绑定 marker、未引用注文），
-                      可选 mode=products 统计 EPUB/md 产物的 noteref/脚注锚点；
-- endnote_pair        只读：章末/书末注释节（连续注文块 + 编号）与正文 marker 按编号
-                      配对，输出候选 binding（不写盘，交给 footnote_bind 落盘）。
+                      可选 mode=products 统计 EPUB/md 产物的 noteref/脚注锚点。
+
+工具面合并（2026-11-01 M4）：原 endnote_pair 并入 footnote_candidates(mode=endnote)，
+旧工具名已从注册表移除（调用 = 未知工具）；两个 mode 的专有参数做跨参数拒绝。
 
 数据契约（§8.1，workdir/footnote_bindings.json，可选；无文件 = 旧行为）：
 
@@ -77,7 +81,7 @@ NOTE_SNIPPET_CHARS = 160
 NOTE_ITEM_MAX = 1200
 #: 章末/书末注连续块最少连数、相邻页差上限
 NOTE_RUN_MIN = 3
-#: endnote_pair 认作"注释节"的最少注文块数（单条 page_footnote 更像是丢了 marker 的页脚注）
+#: mode=endnote 认作"注释节"的最少注文块数（单条 page_footnote 更像是丢了 marker 的页脚注）
 ENDNOTE_SECTION_MIN_NOTES = 2
 NOTE_RUN_PAGE_GAP = 1
 #: 注释节内相邻注文允许的页差
@@ -635,7 +639,7 @@ def _build_note_sections(note_items, structure, markers_by_page):
     return sections
 
 
-# ── 全书分析（inventory / candidates / audit / endnote_pair 共用）──
+# ── 全书分析（inventory / candidates / audit 共用）──
 
 def _analyze(ctx):
     """读 popo 块表并产出：markers / notes / note_sections / 索引。
@@ -1424,7 +1428,32 @@ def footnote_inventory(ctx, params):
     }
 
 
-# ── 工具 2：footnote_candidates ────────────────────────────────
+# ── 工具 2：footnote_candidates（M4：原 endnote_pair 并入 mode=endnote）──
+
+#: mode 分派：candidates=为 marker 生成候选注文；endnote=章末/书末注释节按编号配对
+_CANDIDATES_MODES = ("candidates", "endnote")
+#: mode=candidates 不接受（属于 mode=endnote）的参数
+_CANDIDATES_ENDNOTE_ONLY = ("max_sections", "max_pairs", "max_distance",
+                            "include_text_notes", "include_page_sections")
+#: mode=endnote 不接受（属于 mode=candidates）的参数
+_CANDIDATES_MODE_ONLY = ("marker_block_ids", "max_candidates",
+                         "max_markers", "max_section_distance")
+
+
+def _candidates_mode(params):
+    """mode 缺省 = candidates（不传时行为与合并前完全一致）。"""
+    mode = params.get("mode", "candidates")
+    if mode not in _CANDIDATES_MODES:
+        raise BcaError("mode 只允许 candidates/endnote，收到 {!r}".format(mode))
+    return mode
+
+
+def _reject_mode_params(params, names, mode):
+    gave = [name for name in names if name in params]
+    if gave:
+        raise BcaError("mode={} 不接受参数 {}（属于另一种 mode；未知参数一律拒绝）".format(
+            mode, ", ".join(gave)))
+
 
 _CANDIDATES_NOTE = (
     "只读候选：对每个 marker slot（同一块内同一 marker 串只算一次）生成候选注文。"
@@ -1438,44 +1467,95 @@ _CANDIDATES_NOTE = (
 )
 
 _CANDIDATES_RETURNS = {
-    "markers": "list[{marker_block_id, page, block_type, marker, form, key, snippet,"
-               " bound, bound_note_block_id, candidates:[{note_block_id, note_page,"
-               " note_kind, note_marker, note_snippet, confidence, evidence:[{kind,"
-               " detail}], distance_pages, section_id}], note}]",
-    "counts": "dict：markers_total/markers_considered/markers_with_candidates/"
-              "markers_without_candidates/skipped_bound/skipped_list_numbering/"
-              "candidates_total/by_confidence/"
-              "markers_truncated",
-    "truncated": "bool markers 列表是否被 max_markers 截断",
-    "note": "str 口径说明",
+    "mode": "str：candidates|endnote（回显本次 mode）",
+    "markers": "mode=candidates：list[{marker_block_id, page, block_type, marker, form,"
+               " key, snippet, bound, bound_note_block_id, candidates:[{note_block_id,"
+               " note_page, note_kind, note_marker, note_snippet, confidence,"
+               " evidence:[{kind, detail}], distance_pages, section_id}], note}]",
+    "sections": "mode=endnote：list[{section_id, scope, matter_label, source,"
+                " start_page, end_page, pages, block_ids, note_count, markers}]"
+                "（cap 见 max_sections）",
+    "candidates": "mode=endnote：list[{marker_block_id, page, marker, marker_key,"
+                  " note_block_id, note_page, section_id, confidence, distance_pages,"
+                  " evidence:[{kind, detail}]}]（cap 见 max_pairs；每 marker 最多一条建议）",
+    "counts": "dict（两个 mode 都有，键随 mode 不同）：candidates=markers_total/"
+              "markers_considered/markers_with_candidates/markers_without_candidates/"
+              "skipped_bound/skipped_list_numbering/candidates_total/by_confidence/"
+              "markers_truncated；endnote=sections_total/sections_returned/markers_total/"
+              "markers_considered/markers_with_candidate/markers_without_candidate/"
+              "skipped_bound/skipped_same_page/skipped_list_numbering/by_confidence/"
+              "pairs_total/truncated",
+    "truncated": "bool（两个 mode 都有）：candidates=markers 列表是否被 max_markers 截断；"
+                 "endnote=candidates 列表是否被 max_pairs 截断",
+    "note": "str 口径说明（随 mode 不同）",
 }
 
 
 @tool(
     name="footnote_candidates",
-    summary="只读：为正文 marker 生成候选注文（同页/编号连续/章末书末注节配对），"
-            "给 high|medium|low 与证据；不写盘",
+    summary="只读为正文 marker 生成候选注文（不写盘）：mode=candidates（默认）"
+            "同页/编号连续/章末书末注节配对，给 high|medium|low 与证据；"
+            "mode=endnote 只看章末/书末注释节与正文 marker 按编号配对，"
+            "输出候选 binding 与证据（原 endnote_pair）",
     params={
+        "mode": {"type": "str", "required": False, "default": "candidates",
+                 "enum": ["candidates", "endnote"],
+                 "desc": "candidates=为每个 marker 生成候选注文（默认）；"
+                         "endnote=章末/书末注释节与正文 marker 按编号配对"
+                         "（吸收原 endnote_pair）"},
         "marker_block_ids": {"type": "list[int]", "required": False,
-                             "desc": "可选：只处理这些 marker 所在块 id（缺省=全书）"},
+                             "desc": "仅 mode=candidates：可选，只处理这些 marker 所在块 id"
+                                     "（缺省=全书）"},
         "max_candidates": {"type": "int", "required": False,
                            "default": CANDIDATE_MAX_DEFAULT,
-                           "desc": "可选：每个 marker 最多返回候选数（默认 5，上限 20）"},
+                           "desc": "仅 mode=candidates：可选，每个 marker 最多返回候选数"
+                                   "（默认 5，上限 20）"},
         "max_markers": {"type": "int", "required": False,
                         "default": MAX_MARKERS_DEFAULT,
-                        "desc": "可选：最多处理/返回多少个 marker slot（默认 300；按块序）"},
-        "only_unbound": {"type": "bool", "required": False, "default": True,
-                         "desc": "可选：跳过 footnote_bindings.json 里已有目标的 marker"
-                                 "（默认 true；false=全部生成）"},
+                        "desc": "仅 mode=candidates：可选，最多处理/返回多少个 marker slot"
+                                "（默认 300；按块序）"},
         "max_section_distance": {"type": "int", "required": False,
                                  "default": ENDNOTE_DISTANCE_DEFAULT,
-                                 "desc": "可选：章末/书末注节与 marker 的最大跨页距离"
-                                         "（默认 60 页；超出不配对）"},
+                                 "desc": "仅 mode=candidates：可选，章末/书末注节与 marker 的"
+                                         "最大跨页距离（默认 60 页；超出不配对）"},
+        "only_unbound": {"type": "bool", "required": False, "default": True,
+                         "desc": "两个 mode 共用：可选，跳过 footnote_bindings.json 里已有"
+                                 "目标的 marker（默认 true；false=全部生成）"},
+        "max_sections": {"type": "int", "required": False,
+                         "default": MAX_SECTIONS_DEFAULT,
+                         "desc": "仅 mode=endnote：可选，sections 列表最多返回条数"
+                                 "（默认 100；counts 全量）"},
+        "max_pairs": {"type": "int", "required": False,
+                      "default": MAX_PAIRS_DEFAULT,
+                      "desc": "仅 mode=endnote：可选，candidates 最多返回条数"
+                              "（默认 200；counts 全量）"},
+        "max_distance": {"type": "int", "required": False,
+                         "default": ENDNOTE_DISTANCE_DEFAULT,
+                         "desc": "仅 mode=endnote：可选，marker 与注节的最大跨页距离"
+                                 "（默认 60 页）"},
+        "include_text_notes": {"type": "bool", "required": False, "default": True,
+                               "desc": "仅 mode=endnote：可选，把连续编号的 text 型注释节"
+                                       "也算作注节（默认 true）"},
+        "include_page_sections": {"type": "bool", "required": False, "default": False,
+                                  "desc": "仅 mode=endnote：可选，是否也处理同页页脚注节"
+                                          "（scope=page；默认 false，交给 candidates 模式）"},
     },
     returns=_CANDIDATES_RETURNS,
     tags=("footnote", "popo", "read"),
 )
 def footnote_candidates(ctx, params):
+    mode = _candidates_mode(params)
+    if mode == "candidates":
+        _reject_mode_params(params, _CANDIDATES_ENDNOTE_ONLY, mode)
+        payload = _candidates_impl(ctx, params)
+    else:
+        _reject_mode_params(params, _CANDIDATES_MODE_ONLY, mode)
+        payload = _endnote_impl(ctx, params)
+    payload["mode"] = mode
+    return payload
+
+
+def _candidates_impl(ctx, params):
     requested = params.get("marker_block_ids")
     max_candidates = optional_int(
         params, "max_candidates", CANDIDATE_MAX_DEFAULT, minimum=1)
@@ -2361,7 +2441,7 @@ def footnote_audit(ctx, params):
     }
 
 
-# ── 工具 5：endnote_pair ──────────────────────────────────────
+# ── 工具 2（mode=endnote）：原 endnote_pair 的实现，已并入 footnote_candidates ──
 
 _ENDNOTE_NOTE = (
     "只读配对建议：把章末/书末注释节（连续注文块 + 编号，scope=chapter_end/"
@@ -2371,52 +2451,15 @@ _ENDNOTE_NOTE = (
     "输出只是建议，不写盘；确认后用 footnote_bind 落盘。"
 )
 
-_ENDNOTE_RETURNS = {
-    "sections": "list[{section_id, scope, matter_label, source, start_page, end_page,"
-                " pages, block_ids, note_count, markers}]（cap 见 max_sections）",
-    "candidates": "list[{marker_block_id, page, marker, marker_key, note_block_id,"
-                  " note_page, section_id, confidence, distance_pages, evidence:[{kind,"
-                  " detail}]}]（cap 见 max_pairs；每 marker 最多一条建议）",
-    "counts": "dict：sections_total/sections_returned/markers_total/markers_considered/"
-              "markers_with_candidate/markers_without_candidate/skipped_bound/"
-              "skipped_same_page/skipped_list_numbering/by_confidence/pairs_total/truncated",
-    "truncated": "bool candidates 是否被 max_pairs 截断",
-    "note": "str 口径说明",
-}
-
 
 def _section_sort_key(section):
     return (section.get("start_page") if _is_int(section.get("start_page")) else 10 ** 9,
             section.get("section_id") or "")
 
 
-@tool(
-    name="endnote_pair",
-    summary="只读：章末/书末注释节（连续注文块+编号）与正文 marker 按编号配对，"
-            "输出候选 binding 与证据（不写盘，交给 footnote_bind 落盘）",
-    params={
-        "max_sections": {"type": "int", "required": False,
-                         "default": MAX_SECTIONS_DEFAULT,
-                         "desc": "可选：sections 列表最多返回条数（默认 100；counts 全量）"},
-        "max_pairs": {"type": "int", "required": False,
-                      "default": MAX_PAIRS_DEFAULT,
-                      "desc": "可选：candidates 最多返回条数（默认 200；counts 全量）"},
-        "max_distance": {"type": "int", "required": False,
-                         "default": ENDNOTE_DISTANCE_DEFAULT,
-                         "desc": "可选：marker 与注节的最大跨页距离（默认 60 页）"},
-        "only_unbound": {"type": "bool", "required": False, "default": True,
-                         "desc": "可选：跳过已绑定 marker（默认 true）"},
-        "include_text_notes": {"type": "bool", "required": False, "default": True,
-                               "desc": "可选：把连续编号的 text 型注释节也算作注节"
-                                       "（默认 true）"},
-        "include_page_sections": {"type": "bool", "required": False, "default": False,
-                                  "desc": "可选：是否也处理同页页脚注节（scope=page；"
-                                          "默认 false，交给 footnote_candidates）"},
-    },
-    returns=_ENDNOTE_RETURNS,
-    tags=("footnote", "popo", "read"),
-)
-def endnote_pair(ctx, params):
+def _endnote_impl(ctx, params):
+    # 由 footnote_candidates(mode=endnote) 分派调用；参数/返回与旧 endnote_pair 等价
+    # （mode 回显由分派层统一补；跨 mode 参数由分派层拒绝）。
     max_sections = optional_int(params, "max_sections", MAX_SECTIONS_DEFAULT, minimum=1)
     max_pairs = optional_int(params, "max_pairs", MAX_PAIRS_DEFAULT, minimum=1)
     max_distance = optional_int(
@@ -2464,7 +2507,7 @@ def endnote_pair(ctx, params):
             # 块首圈码/方括号/紧邻圈码：列表编号，不参与章末书末配对（少报）
             skipped_list_numbering += 1
             continue
-        # 同页已有编号精确对应的 page_footnote → 归 footnote_candidates 管，
+        # 同页已有编号精确对应的 page_footnote → 归 candidates 模式管，
         # 不在章末/书末配对里重复建议（避免跨章误配）。
         if not include_page_sections and any(
                 note.get("key") == marker_key

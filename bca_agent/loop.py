@@ -226,8 +226,10 @@ def run_case(ctx, case, apply=False):
             result["budget"] = budget.snapshot()
             return _finish(journal, result)
 
-        backup = _call(ctx, journal, budget, "backup",
-                       {"label": "agent-{}-before".format(case_id)},
+        # 2026-11-01 工具合并（35→30）：backup 并入 snapshot(action="create")
+        backup = _call(ctx, journal, budget, "snapshot",
+                       {"action": "create",
+                        "label": "agent-{}-before".format(case_id)},
                        note="BCA loop 写前快照")
         if not backup.get("ok"):
             return _escalate(ctx, journal, result,
