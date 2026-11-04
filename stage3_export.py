@@ -717,6 +717,11 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
         events.append(("code", _text_of(node)))
     elif name in ("p", "blockquote", "li"):
         html_inner = "".join(str(c) for c in node.children)
+        # 图注/表注（EPUB 渲染层的 p.caption）→ 独立事件，md/TeX 用居中样式，
+        # 不再混作正文段落（用户验收 2026-11-04：图注要跟正文区分开）。
+        if name == "p" and "caption" in (node.get("class") or []):
+            events.append(("caption", html_inner))
+            return
         kind = {"p": "p", "blockquote": "quote", "li": "li"}[name]
         events.append((kind, html_inner))
     else:
@@ -948,6 +953,11 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
             t = inline(ev[2]).strip()
             if t:
                 out.append(f"\n{'#' * level} {t}\n")
+        elif ev[0] == "caption":
+            # 图注/表注：md 用斜体独占段（与正文区分；内容不丢）
+            t = inline(ev[1]).strip()
+            if t:
+                out.append("\n*" + t + "*\n")
         elif ev[0] == "p":
             t = inline(ev[1]).strip()
             if t:
@@ -1170,7 +1180,7 @@ def _drop_duplicate_img_captions(events):
     out = []
     for i, ev in enumerate(events):
         if (ev[0] == "img" and i + 1 < len(events)
-                and events[i + 1][0] == "p"):
+                and events[i + 1][0] in ("p", "caption")):
             alt = _squash_plain(ev[2]) if len(ev) > 2 else ""
             caption = _squash_plain(events[i + 1][1])
             if alt and alt == caption:
@@ -1243,6 +1253,12 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             if cmd in ("section", "subsection"):
                 line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"
             out.append(line)
+        elif ev[0] == "caption":
+            # 图注/表注：TeX 居中+小字号（\small），与正文段落区分；
+            # 失败方向=内容照常输出（不在渲染层吞图注）
+            t = inline(ev[1]).strip()
+            if t:
+                out.append("\\begin{center}\\small " + t + "\\end{center}\n")
         elif ev[0] == "p":
             t = inline(ev[1]).strip()
             if t:

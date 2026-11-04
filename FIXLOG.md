@@ -3199,3 +3199,29 @@
 - **覆盖边界**（不动作，记录）：callme/izuno 目录页在 Stage1 缓存里无文字（图片型目录），无法规则提取；
   naissance/quanqiu 旧结构 toc 来自 PDF outline（病例 028 已弃用 outline），当前管线不再采用——属设计取舍，不是回归。
 - **状态**：完成（2026-11-01）；下一步：用修复后代码重跑批 1b 全量、复核 exam 金标与冻结门禁。
+
+## 病例 126｜用户验收反馈：标点误伤人名 / 图注无样式 / Unicode 上标脚注不可绑（2026-11-04）
+
+- **来源**：用户检查 3 本冷启动最终成品（TeX PDF）后反馈：①《城市与国家财富》第一章标题脚注无链接；
+  英文人名里的点被转成中文句号（Robert H. Jacobs → Robert H。 Jacobs，另 St./Mrs./U. S./H. St. L. B. 等）；
+  ②《秦汉史讲义》古籍影印页 OCR 文本进正文、跨页断句失败、脚注映射仅部分、图注无独立样式；
+  ③《中國36問》小节开头作者署名行与多余编号无特殊处理（观察项）。
+- **修复 1（渲染层标点，stage3_epub._convert_punctuation）**：ASCII 句号不再无条件全角化；新增拉丁上下文保护
+  （常见缩写白名单 St./Mrs./Dr./etc./vs.…；点后紧跟字母；点后空格+大写；单大写首字母链；缩写中间点），
+  "4I.①" 这类编号后接圈码仍按旧口径转全角（不破坏旧产物）。旧成品 96 处单字母缩写内点误转 → 最终 0 处；
+  人名/缩写 ASCII 点 96 处全保留（三格式+PDF 文本层核实）。tests/test_stage3_punctuation.py 8 例。
+- **修复 2（图注样式，stage3_epub/stage3_export）**：图注/表注从正文 no_indent 段落改为独立 caption 通道：
+  EPUB p.caption（居中、0.88em、text-indent:0）、MD 斜体独占段、TeX \begin{center}\small；图注事件与 img alt 去重逻辑同步。
+  测试：test_stage3_export_table_images.py 新增 3 例；style 通道真实副本对拍仅对"有意标点/斜体变化"做归一化。
+- **修复 3（脚注工具 Unicode 上标，bca/footnote_tools.py）**：`_marker_key` 支持 ¹²³…（旧实现 isdigit()=True 但 int() 抛错），
+  `_marker_occurrences` 新增 unicode_sup 形态（并跳过 m² / 10³ 单位上标）；测试 4 例。
+- **真书结果**：
+  - chengshi：标题 ¹ 绑定 1/1（EPUB noteref 1=绑定数，MD [^1] ref=def=1，footnote_audit findings 0→0）；
+    旧 96 处误转点 → 0，四类缩写残留（St./Mrs./U. S./H. St. L. B.）修复后 0；三格式重渲，TeX 222 页 0 错 0 缺字。
+  - qinhan：16 块古籍影印 OCR 乱码归档（3,056 字可找回）+ 裁原图 9 张 + 图注，三格式图 56→65；
+    3 处跨页断句（两…千多年 / 根…两种学问 / p379）合并连续；脚注绑定 456（noteref/TeX footnote 456，244 未绑按口径挂账）；
+    图注三格式样式生效（PDF 10.9pt 居中）；TeX 518 页 0 错 0 缺字。
+  - 36問：作者署名行按正文排版未改（如需居中 byline 属新增样式能力，挂起）。
+- **交付**：output/BCA成品-BCA处理-2026-11-04/（chengshi/qinhan 复修版 + zhongwen36 冷启动版；EPUB+PDF）；
+  修复记录 _regress/agent-runs/bca-review-fix-001/{chengshi,qinhan}/REPORT.md。
+- **状态**：完成（2026-11-04）；全量 66 测试文件绿；独立 verifier **AGREE**（复核报告 _regress/agent-runs/bca-review-fix-001/verify/REPORT.md：两本成品维持验收、无高/中危未报告问题）。

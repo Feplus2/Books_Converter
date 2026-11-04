@@ -810,5 +810,37 @@ class FootnoteToolContractTest(unittest.TestCase):
                 self.assertIn("未知参数", result["error"])
 
 
+class UnicodeSuperscriptMarkerTest(unittest.TestCase):
+    """用户验收（2026-11-04）：Unicode 上标数字 ¹²³ 作为脚注 marker 的识别。
+
+    chengshi 标题「第一章 蠢材的天堂¹」的 marker 是裸 Unicode 上标；旧工具
+    markers_total=0 且 footnote_bind 传 ¹ 会因 int("¹") 抛 ValueError。
+    """
+
+    def test_marker_key_unicode_sup(self):
+        from bca.footnote_tools import _marker_key
+        self.assertEqual(_marker_key("¹"), ("number", 1))
+        self.assertEqual(_marker_key("²"), ("number", 2))
+        self.assertEqual(_marker_key("¹²"), ("number", 12))
+
+    def test_occurrences_detect_title_sup(self):
+        from bca.footnote_tools import _marker_occurrences
+        occ = _marker_occurrences("第一章 蠢材的天堂¹")
+        self.assertEqual(len(occ), 1)
+        self.assertEqual(occ[0]["marker"], "¹")
+        self.assertEqual(occ[0]["form"], "unicode_sup")
+        self.assertEqual(occ[0]["key"], ("number", 1))
+
+    def test_occurrences_skip_units(self):
+        from bca.footnote_tools import _marker_occurrences
+        self.assertEqual(_marker_occurrences("面积 10m²，体积 10³ 立方米"), [])
+        self.assertEqual(_marker_occurrences("m³ 是单位"), [])
+
+    def test_occurrences_detect_mid_sentence(self):
+        from bca.footnote_tools import _marker_occurrences
+        occ = _marker_occurrences("原文如此²，下一句。")
+        self.assertEqual([o["marker"] for o in occ], ["²"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -660,6 +660,12 @@ class RealCopiesNoStyleTest(unittest.TestCase):
                     # 拆成显式网格（本地副本的旧 md 仍是旧口径）——pipe 分隔符与
                     # 空单元格属结构记号不算内容；转义字面竖线 "\|" 仍是内容。
                     text = re.sub(r"(?<!\\)\|", "", text)
+                    # 2026-11-04 图注样式：md 图注改为斜体独占段（有意变更），
+                    # 本测试只守"style 通道不改变内容"，故忽略斜体星号差异。
+                    text = text.replace("*", "")
+                    # 2026-11-04 标点修复（拉丁人名点号）会改变个别标点；本测试只守
+                    # style 通道不改变内容，故比较前统一剔除标点符号。
+                    text = re.sub(r"[，,。.．：:；;！!？?（）()]", "", text)
                     return re.sub(r"\s+", "",
                                   re.sub(r"(?m)^#{1,6}[ \t]*", "", text))
                 self.assertEqual(

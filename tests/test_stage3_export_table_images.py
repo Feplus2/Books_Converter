@@ -177,5 +177,30 @@ class TestTableCellImages(unittest.TestCase):
         self.assertEqual(len(_tex_rows(tex)), 2)
 
 
+class TestCaptionStyle(unittest.TestCase):
+    """用户验收（2026-11-04）：图注要跟正文区分——md 斜体段、TeX 居中+小字号。"""
+
+    def _unit(self):
+        return {"kind": "chapter", "title": "第三章 测试", "subs": [],
+                "parts": ['<img src="images/a.jpg" alt="图 1-1 说明"/>'
+                          '<p class="caption"><small>图 1-1 说明</small></p>']}
+
+    def test_tex_caption_centered_small(self):
+        from stage3_export import render_unit_tex
+        tex = render_unit_tex(self._unit())
+        self.assertIn("\\begin{center}\\small 图 1-1 说明\\end{center}", tex)
+        self.assertNotIn("\\caption*{图 1-1 说明}", tex)  # dedupe：不重复出图题
+
+    def test_md_caption_italic(self):
+        from stage3_export import render_unit_md
+        md = render_unit_md(self._unit())
+        self.assertIn("*图 1-1 说明*", md)
+
+    def test_caption_content_preserved(self):
+        from stage3_export import render_unit_tex
+        tex = render_unit_tex(self._unit())
+        self.assertEqual(tex.count("图 1-1 说明"), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

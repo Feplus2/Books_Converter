@@ -706,10 +706,60 @@ def _convert_punctuation(text: str) -> str:
     text = _PUNCT_PROTECT_RE.sub(_mask, text)
     # 按公式段切分：偶数段为普通文本（做转换），奇数段为数学（原样保留）
     parts = _MATH_SPAN.split(text)
-    for i in range(0, len(parts), 2):
-        parts[i] = parts[i].translate(_PUNCT_MAP)
-        # 句号：避免误转数字中的点（如 3.14）
-        parts[i] = re.sub(r'(?<!\d)\.(?!\d)', '。', parts[i])
+    _LATIN_NEIGHBOR = re.compile(r"[(),:;!?]|(?<!\d)\.(?!\d)")
+
+    for _i in range(0, len(parts), 2):
+        seg = parts[_i]
+
+        def _repl(m, seg=seg):
+            ch = m.group(0)
+            left = seg[m.start() - 1] if m.start() > 0 else ""
+            right = seg[m.end()] if m.end() < len(seg) else ""
+            # 拉丁上下文保护（用户验收 F1）：英文人名/缩写里的点不能变中文句号，
+            # 如 Robert H. Jacobs / U.S. / e.g.；数字小数点也已由正则排除。
+            # 失败方向=不转换（保留 ASCII 标点，不制造内容损伤）。
+            if ch != ".":
+                # 非句号标点维持旧口径（全角化）；只有句号需要拉丁上下文保护
+                return _PUNCT_MAP.get(ord(ch), ch)
+            if ch == ".":
+                prev = seg[m.start() - 2] if m.start() >= 2 else ""
+                # 拉丁上下文保护（用户验收 2026-11-04）：
+                # 1) 常见缩写白名单（St./Mrs./Dr./etc./vs.…）；
+                # 2) 点后紧跟 ASCII 字母（U.S. / e.g. / H.Jacobs）；
+                # 3) 点后空格 + 大写字母（H. St. / L. B. Moss / A. Smith）；
+                # 4) 单个大写首字母后接空格/结尾且前面不是字母数字（U. S. 的第二个点）；
+                # 5) 缩写中间的第二个点（e.g. 的第二个点）。
+                # 像 "4I.①"/"IV.①"（编号后接圈码）仍按旧口径转全角。
+                _ABBREV = {"st", "mrs", "mr", "dr", "ms", "prof", "inc",
+                           "ltd", "co", "corp", "etc", "vs", "cf", "no",
+                           "pp", "vol", "ch", "fig", "ed", "eds", "jr",
+                           "sr", "hon", "rev", "gen", "col", "lt", "sgt",
+                           "capt", "dept", "univ", "assn"}
+                if right and right.isascii() and right.isalpha():
+                    return ch
+                if prev == ".":
+                    return ch
+                if left and left.isascii() and left.isalpha():
+                    k0 = m.start()
+                    while k0 > 0 and seg[k0 - 1].isascii() and seg[k0 - 1].isalpha():
+                        k0 -= 1
+                    word = seg[k0:m.start()].lower()
+                    if word in _ABBREV:
+                        return ch
+                    k = m.end()
+                    while k < len(seg) and seg[k] == " ":
+                        k += 1
+                    nxt = seg[k] if k < len(seg) else ""
+                    if nxt and nxt.isascii() and nxt.isupper():
+                        return ch
+                    if (left.isupper() and len(word) == 1
+                            and (m.end() == len(seg) or seg[m.end()] == " ")
+                            and (k0 == 0 or not (seg[k0 - 1].isascii() and seg[k0 - 1].isalnum()))):
+                        return ch
+                return "。"
+            return _PUNCT_MAP.get(ord(ch), ch)
+
+        parts[_i] = _LATIN_NEIGHBOR.sub(_repl, seg)
     result = ''.join(parts)
     for index, piece in enumerate(protected):
         result = result.replace("\x00U{}\x00".format(index), piece)
@@ -1491,6 +1541,18 @@ p {
 p.no_indent {
     text-indent: 0;
 }
+/* 图注/表注样式：居中、小字号、与正文区分（用户验收 2026-11-04） */
+p.caption {
+    text-indent: 0;
+    text-align: center;
+    font-size: 0.88em;
+    color: #333;
+    margin: 0.4em 1em 1.2em;
+    line-height: 1.5;
+}
+p.caption strong {
+    font-weight: 600;
+}
 img {
     max-width: 100%;
     height: auto;
@@ -1660,7 +1722,7 @@ def _render_block_to_html(block: dict, images_dir: str,
         if caption:
             if chinese_punct:
                 caption = _convert_punctuation(caption)
-            html += f'<p class="no_indent"><small>{_mathmlify(caption)}</small></p>'
+            html += f'<p class="caption"><small>{_mathmlify(caption)}</small></p>'
         return html
 
     elif btype == "table":
@@ -1677,7 +1739,7 @@ def _render_block_to_html(block: dict, images_dir: str,
                 if caption:
                     if chinese_punct:
                         caption = _convert_punctuation(caption)
-                    html += (f'<p class="no_indent"><strong>'
+                    html += (f'<p class="caption"><strong>'
                              f'{_mathmlify(caption)}</strong></p>')
                 img_name = Path(asset_path).name
                 html += (f'<img src="images/{img_name}" alt="{caption}"'
@@ -1688,7 +1750,7 @@ def _render_block_to_html(block: dict, images_dir: str,
         if caption:
             if chinese_punct:
                 caption = _convert_punctuation(caption)
-            html += f'<p class="no_indent"><strong>{_mathmlify(caption)}</strong></p>'
+            html += f'<p class="caption"><strong>{_mathmlify(caption)}</strong></p>'
         html += _mathmlify(body)
         return html
 
@@ -2961,7 +3023,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 html += (f'<img src="images/{img_name}" alt="{convert(alt)}"'
                          f'{_img_size_attr(size_dir, img_name)}/>')
             for cap in caption_map.get(b["id"], []):
-                html += f'<p class="no_indent"><small>{_mathmlify(convert(cap))}</small></p>'
+                html += f'<p class="caption"><small>{_mathmlify(convert(cap))}</small></p>'
             for fn in footnote_map.get(b["id"], []):
                 html += f'<p class="no_indent"><small>{_mathmlify(convert(fn))}</small></p>'
             if html:
@@ -2987,7 +3049,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                     html = ""
                     for target_id in target_ids:
                         for cap in caption_map.get(target_id, []):
-                            html += (f'<p class="no_indent"><strong>'
+                            html += (f'<p class="caption"><strong>'
                                      f'{_mathmlify(convert(cap))}</strong></p>')
                     img_name = Path(asset_path).name
                     alt = ""
@@ -3008,7 +3070,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 # 资产不可用 -> 回退 HTML 表（失败方向=内容不丢）
             html = ""
             for cap in caption_map.get(b["id"], []):
-                html += f'<p class="no_indent"><strong>{_mathmlify(convert(cap))}</strong></p>'
+                html += f'<p class="caption"><strong>{_mathmlify(convert(cap))}</strong></p>'
             # 表体 HTML 内的 $…$（MinerU 单元格公式）一并转 MathML
             html += _mathmlify(b.get("content", "") or "")
             for fn in footnote_map.get(b["id"], []):

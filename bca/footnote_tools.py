@@ -109,6 +109,17 @@ _LATEX_SUP_RE = re.compile(r"\$\^\{([^{}]{1,8})\}\$")
 _HTML_SUP_RE = re.compile(r"<sup>([^<]{1,12})</sup>", re.I)
 #: 裸上标：^{26} / ^{①}（是否在数学区外另判）
 _BARE_SUP_RE = re.compile(r"\^\{([^{}]{1,8})\}")
+
+#: Unicode 上标数字（¹²³…；用户验收 2026-11-04：chengshi 标题用 ¹ 做脚注 marker，
+#: 旧工具只认 LaTeX/<sup>/裸 ^{..}/方括号/圈码 → 识别不到，绑定不上）
+_UNICODE_SUP_TRANS = str.maketrans({
+    "¹": "1", "²": "2", "³": "3",
+    "⁰": "0", "⁴": "4", "⁵": "5", "⁶": "6",
+    "⁷": "7", "⁸": "8", "⁹": "9",
+})
+_UNICODE_SUP_RE = re.compile(r"(?<![A-Za-z0-9])(["
+                              "¹²³⁰⁴⁵⁶"
+                              "⁷⁸⁹]{1,3})(?![A-Za-z])")
 #: 数学区（用于裸上标/方括号判定：数学区内的 ^ 与 [ 不算 marker）
 _MATH_SPAN_RE = re.compile(r"\$[^$]{1,400}\$")
 #: 方括号编号：[1] / [26]
@@ -213,6 +224,8 @@ def _marker_key(raw):
     text = text.strip()
     if not text:
         return None
+    # Unicode 上标数字 → ASCII（¹→1）；否则 text.isdigit() 为 True 时 int() 会炸。
+    text = text.translate(_UNICODE_SUP_TRANS)
     if text in CIRCLED_INDEX:
         return ("circled", CIRCLED_INDEX[text])
     if text.isdigit():
@@ -286,6 +299,21 @@ def _marker_occurrences(content):
             occurrences.append({
                 "marker": match.group(1),
                 "form": "bare_sup",
+                "start": match.start(),
+                "key": key,
+            })
+        _mask_spans(chars, match.start(), match.end())
+
+    # 3b) 裸 Unicode 上标数字（¹²³…；数学区外；m² / 10³ 这类前后带字母数字的跳过）
+    base = "".join(chars)
+    for match in _UNICODE_SUP_RE.finditer(base):
+        if _in_math(match.start()):
+            continue
+        key = _marker_key(match.group(1))
+        if key is not None:
+            occurrences.append({
+                "marker": match.group(1),
+                "form": "unicode_sup",
                 "start": match.start(),
                 "key": key,
             })
