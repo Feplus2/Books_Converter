@@ -293,10 +293,15 @@ _EPUB_RESIDUE_REASONS = {
 }
 
 
+_MATHML_ANNOTATION_RE = re.compile(
+    r"<annotation\b[^>]*>(?:(?!</?annotation\b).)*?</annotation\s*>", re.S | re.I)
+
+
 def _epub_plain_text(raw):
-    """XHTML 原文 -> 纯文本：先去标签，再用标准库还原实体。"""
+    """XHTML -> 正文纯文本：排除 MathML 不可见 LaTeX 源码副本。"""
     from html import unescape
 
+    raw = _MATHML_ANNOTATION_RE.sub(" ", raw)
     return unescape(re.sub(r"<[^>]+>", "", raw))
 
 

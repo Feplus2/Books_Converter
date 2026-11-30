@@ -87,7 +87,7 @@ PADDLEOCR_TIMEOUT = int(_env("PADDLEOCR_TIMEOUT", "900"))
 # ============================================================
 # Unlimited-OCR 2 云 API 参数（百度智能云「文档解析（Unlimited-OCR）」）
 # 文档: https://cloud.baidu.com/doc/OCR/s/fmr1p39gb
-# AK/SK 从百度智能云控制台创建应用获取；限时免费（个人实名 200 页测试资源）
+# AK/SK 从百度智能云控制台创建应用获取；2026-11官方为新认证用户2000页/月，实际以控制台为准
 # ============================================================
 UNLIMITED_OCR_AK = _env("UNLIMITED_OCR_AK")
 UNLIMITED_OCR_SK = _env("UNLIMITED_OCR_SK")

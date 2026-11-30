@@ -1,0 +1,133 @@
+# Locked for DSH npm0.2.2-rc.1; only BCA MCP tools, cached OCR.
+- insert:
+    - id: mcp-bca
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: bca
+        transport: stdio
+        command: !!js process.env.BCA_RUNTIME_PYTHON
+        args:
+          - '-m'
+          - bca_runtime.adapter.server
+        cwd: !!js process.env.BCA_RUNTIME_ADAPTER_CWD
+        toolCallTimeoutMs: 300000
+        failOnStartupError: true
+        reconnect:
+          enabled: false
+        env:
+          SYSTEMROOT: !!js process.env.SYSTEMROOT
+          PATH: !!js process.env.PATH
+          TEMP: !!js process.env.TEMP
+          TMP: !!js process.env.TMP
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
+          PYTHONPATH: !!js process.env.BCA_RUNTIME_ADAPTER_PYTHONPATH
+          BCA_RUNTIME_WORK_ROOT: !!js process.env.BCA_RUNTIME_WORK_ROOT
+          BCA_RUNTIME_RUN_ROOT: !!js process.env.BCA_RUNTIME_RUN_ROOT
+          BCA_RUNTIME_PDF: !!js process.env.BCA_RUNTIME_PDF
+          BCA_RUNTIME_ALLOW_WRITE: 'false'
+          BCA_RUNTIME_TOOL_ALLOWLIST: !!js process.env.BCA_RUNTIME_TOOL_ALLOWLIST
+- id: session-log-deepseek
+  config:
+    enabled: false
+- id: session-telemetry-otel
+  config:
+    mode: DISABLED
+- id: sandbox-policy
+  config:
+    mode: read-only
+    workspaceRoot: !!js process.cwd()
+- id: approval
+  config:
+    policy: ask
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: web-fetch-http
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+- id: workspace-dependencies
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: ptc-runtime
+  disabled: true
+- id: workflow-ptc
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: spill-local
+  disabled: true
+- id: spill-policy
+  disabled: true
+- id: tool-skill
+  disabled: true
+- id: skill-filesystem
+  disabled: true
+- id: jobs
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: subagent
+  disabled: true
+- id: subagent-spawn-in-process
+  disabled: true
+- id: subagent-fork-in-process
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-subagent-list-agents
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: skill
+  disabled: true
+- id: permission
+  config:
+    defaultPreset: read-only
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+- id: agent-instructions
+  disabled: true
+- id: tool-working-directory
+  disabled: true
+- id: tool-todo
+  disabled: true
+- id: tool-goal
+  disabled: true
+- id: plan-mode
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: user-questions
+  disabled: true
+- id: schedule
+  disabled: true
+- id: tool-schedule
+  disabled: true
+- id: present
+  disabled: true
+- id: tool-ask-user
+  disabled: true

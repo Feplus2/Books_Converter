@@ -92,7 +92,8 @@ class RenderPageContractTest(RenderPageTestBase):
         for param in ("pages", "dpi", "bbox", "mode", "cols", "binarize",
                       "out_dir"):
             self.assertIn(param, spec.params)
-        self.assertEqual(spec.params["pages"].get("required"), True)
+        self.assertEqual(spec.params["pages"].get("required"), False)
+        self.assertIn('artifact',spec.params['mode']['enum'])
         self.assertEqual(spec.params["dpi"].get("default"), 150)
         self.assertEqual(spec.params["mode"].get("default"), "page")
 

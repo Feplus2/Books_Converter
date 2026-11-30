@@ -1,9 +1,10 @@
-"""BCA EPUB 层只读工具：epub_inspect（mode=nav|validate|locate）与两版全文对比实现。
+"""BCA EPUB 层只读工具：epub_inspect（mode=nav|validate|locate|read）与两版全文对比实现。
 
 工具面（第 5 场治理后只注册 1 个）：epub_inspect 按 mode 分派——
 - mode=nav：解析 nav.xhtml 输出扁平 nav 树（实现 _nav_dump_impl 在 render_tools）；
 - mode=validate：zip/nav/链接/锚点/opf-spine 检查（实现 _validate_epub_impl 在 render_tools）；
 - mode=locate：块/页/查询词 -> EPUB 文件定位（本模块 _locate_impl）。
+- mode=read：实际XHTML正文块分页读回，head/title单列，图片引用及SHA（epub_body_read）。
 
 另外两个独立工具（第 5 场治理后保持独立，语义不同不合并）：
 - compare_epub_text（本模块）：前后两版 EPUB 的段落多重集与 5-gram 差异，并把缺段归因
@@ -27,6 +28,7 @@ from __future__ import annotations
 import difflib
 import html
 import re
+import unicodedata
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -384,15 +386,21 @@ def _locate_impl(ctx, params):
 
 _COMPARE_NOTE = (
     "口径：段落=正文 xhtml（排除 nav.xhtml）里 <p>/<h1-6>/<li>/<td>/<th> 的归一文本多重集；"
-    "missing/added 段落按 max_samples 截断，总数见 *_total 字段。缺失段落归因："
-    "该段归一文本前 80 字仍出现在 after 正文全文里 -> boundary（段落合并/拆分/分章位移，"
-    "不算丢失）；否则与 added 段落做相似度匹配（difflib ratio≥0.90）-> display_change"
-    "（只改显示形态，如 ^{26}→<sup>26</sup>、标题富化，不算丢失，配对记入 display_changes）；"
-    "否则 real_loss。added 同理（出现在 before 正文里 -> boundary，否则 real_added，"
-    "合法恢复内容不判失败；与 missing 配成 display_change 的 added 段不再列出）。"
+    "missing/added 段落按 max_samples 截断，总数见 *_total 字段。"
+    "原段完整连续出现在 after 正文 -> boundary（这是整段存在事实，不是字符子序列）。"
+    "较长原段（≥20 字）以开头 10 字定位，在至多三个连续段中依次匹配尚未保留的原段后缀；"
+    "只有全部原文字符按序保留且最长连续匹配≥10 字才归 boundary。"
+    "续接块须从段首开始；若跳过段内前缀，只接受既有独立段、可回溯的原文前缀，"
+    "或仅在段内插入时接受≤12字且不含标点的短页眉，续接段段首不适用该短页眉兜底；"
+    "禁止借用无关段中部的旧词凑回原文。"
+    "display_change 仅限 opcode 非 equal 部分全为标点/空白/已知上标包装，"
+    "或与相邻保留字符完全相同的连续重复字符折叠；"
+    "相似度仅用于报告和候选定位，本身不放行。普通删改、标题重写均 real_loss，需逐条归因。"
+    "added 完整出现在 before 正文 -> boundary，否则 real_added；合法恢复不判失败，"
+    "与 display_change 配对的 added 不再列出。"
     "MathML annotation（<annotation encoding=\"application/x-tex\"> 的 LaTeX 源码副本，"
     "阅读器不显示）不计入正文文本；"
-    "5-gram 是压白正文字符的 5 字滑窗多重集差；"
+    "5-gram 是压白正文字符的 5 字滑窗多重集差，仅供归因，不作为放行依据；"
     "content_preserved 只看 real_loss 是否为零，added/display_change 不判失败。"
 )
 
@@ -442,27 +450,96 @@ def _gram_diff_samples(before_flat, after_flat, max_samples):
     return missing_total, added_total, missing_samples, added_samples
 
 
-# 显示层归一差异的相似度门槛：marker→<sup>/富化标题等只改显示形态时，
-# 段落文本相似度仍很高；低于它才当"真丢失"（失败方向=不误报丢失）。
-_DISPLAY_MATCH_MIN = 0.90
+_DISPLAY_WRAPPER_RE = re.compile(r"\$?\^\{([^{}]{1,12})\}\$?")
 
 
-def _best_display_match(norm, candidates):
-    """在候选段落里找与 norm 最相似的（difflib）；返回 (index, ratio) 或 (None, 0)。"""
-    if not norm or not candidates:
-        return None, 0.0
-    best_index, best_ratio = None, 0.0
-    # 只对候选做线性扫描；missing/added 通常是个位数，最多看前 200 个防极端
+def _without_display_wrappers(text):
+    return _DISPLAY_WRAPPER_RE.sub(lambda match: match.group(1), text)
+
+
+def _only_punctuation(text):
+    return all(unicodedata.category(char).startswith(("P", "Z")) for char in text)
+
+
+def _is_duplicate_deletion(before, tag, start, end):
+    if tag != "delete" or end <= start:
+        return False
+    deleted = before[start:end]
+    left = before[start - 1] if start > 0 else None
+    right = before[end] if end < len(before) else None
+    return (left is not None and all(char == left for char in deleted)) \
+        or (right is not None and all(char == right for char in deleted))
+
+
+def _is_display_only_change(before, after):
+    """只允许标点、上标包装或可证明的连续重复字符折叠。"""
+    if not before or not after:
+        return False
+    before = _without_display_wrappers(before)
+    after = _without_display_wrappers(after)
+    matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
+    return all(tag == "equal"
+               or (_only_punctuation(before[i1:i2])
+                   and _only_punctuation(after[j1:j2]))
+               or _is_duplicate_deletion(before, tag, i1, i2)
+               for tag, i1, i2, j1, j2 in matcher.get_opcodes())
+
+
+def _seam_prefix_allowed(prefix, known_paragraphs, known_flat="", allow_suffix=False,
+                         inline_insert=False):
+    if not prefix or prefix in known_paragraphs:
+        return True
+    if allow_suffix and prefix in known_flat:
+        return True
+    return inline_insert and len(prefix) <= 12 and all(
+        not unicodedata.category(char).startswith("P") for char in prefix)
+
+
+def _anchored_coverage(needle, candidates, known_paragraphs=(), known_flat=""):
+    """在至多三个连续段中逐字保留原段，接缝不得借用无关段的中部。"""
+    needle = _without_display_wrappers(needle)
+    candidates = [_without_display_wrappers(candidate) for candidate in candidates]
+    known = {_without_display_wrappers(text) for text in known_paragraphs}
+    known_flat = _without_display_wrappers(known_flat)
+    if len(needle) < 20:
+        return None
+    anchor = needle[:10]
+    for index, candidate in enumerate(candidates):
+        if not candidate or anchor not in candidate:
+            continue
+        position = 0
+        longest = 0
+        for other in candidates[index:index + 3]:
+            remaining = needle[position:]
+            matcher = difflib.SequenceMatcher(None, remaining, other, autojunk=False)
+            cursor = 0
+            consumed = 0
+            for block in matcher.get_matching_blocks():
+                if not block.size:
+                    continue
+                if block.a != consumed:
+                    break
+                prefix = other[cursor:block.b]
+                if not _seam_prefix_allowed(
+                        prefix, known, known_flat, allow_suffix=position == 0,
+                        inline_insert=cursor > 0):
+                    break
+                consumed += block.size
+                position += block.size
+                longest = max(longest, block.size)
+                cursor = block.b + block.size
+                if position == len(needle) and longest >= 10:
+                    return index
+    return None
+
+
+def _first_display_only_match(norm, candidates):
+    """只返回经 opcode 证明的显示差异候选及其相似度（相似度本身不放行）。"""
     for index, other in enumerate(candidates[:200]):
-        if not other:
-            continue
-        matcher = difflib.SequenceMatcher(None, norm, other)
-        if matcher.real_quick_ratio() < _DISPLAY_MATCH_MIN:
-            continue
-        ratio = matcher.ratio()
-        if ratio > best_ratio:
-            best_index, best_ratio = index, ratio
-    return best_index, best_ratio
+        if other and _is_display_only_change(norm, other):
+            ratio = difflib.SequenceMatcher(None, norm, other, autojunk=False).ratio()
+            return index, ratio
+    return None, 0.0
 
 
 def _compare_epubs(before_info, after_info, max_samples):
@@ -493,26 +570,30 @@ def _compare_epubs(before_info, after_info, max_samples):
     added_left = list(added_norm)
     for norm in missing_norm:
         snippet = _clip(before_display.get(norm, norm), 100)
-        if norm[:80] in after_flat:
+        if norm in after_flat:
             missing_paragraphs.append({"snippet": snippet, "reason": "boundary"})
             continue
-        # 显示层归一差异（如 ^{26} → <sup>26</sup>、标题富化/清洗）：
-        # 段落文本高度相似 → 不算丢失，记 display_change。
-        match_index, match_ratio = _best_display_match(norm, added_left)
-        if match_index is not None and match_ratio >= _DISPLAY_MATCH_MIN:
+        match_index, match_ratio = _first_display_only_match(norm, added_left)
+        if match_index is not None:
             matched = added_left.pop(match_index)
             display_changes.append({
                 "before_snippet": snippet,
                 "after_snippet": _clip(after_display.get(matched, matched), 100),
                 "ratio": round(match_ratio, 3),
+                "normalization": "punctuation_whitespace_wrapper_or_duplicate_fold",
             })
             missing_paragraphs.append({"snippet": snippet, "reason": "display_change"})
+            continue
+        if len(norm) >= 20 and _anchored_coverage(
+                norm, after_norm, known_paragraphs=before_norm + after_norm,
+                known_flat=before_flat) is not None:
+            missing_paragraphs.append({"snippet": snippet, "reason": "boundary"})
             continue
         missing_paragraphs.append({"snippet": snippet, "reason": "real_loss"})
         real_loss.append(snippet)
     added_paragraphs = []
     for norm in added_left:
-        reason = "boundary" if norm[:80] in before_flat else "real_added"
+        reason = "boundary" if norm in before_flat else "real_added"
         snippet = _clip(after_display.get(norm, norm), 100)
         added_paragraphs.append({"snippet": snippet, "reason": reason})
 
@@ -565,14 +646,15 @@ def _text_diff_impl(ctx, params):
 # 工具：epub_inspect（mode=nav|validate|locate；合并旧 nav_dump/validate_epub/epub_locate）
 # ---------------------------------------------------------------------------
 
-_EPUB_INSPECT_MODES = ("nav", "validate", "locate")
+_EPUB_INSPECT_MODES = ("nav", "validate", "locate", "read")
 _EPUB_LOCATE_ONLY_PARAMS = ("pages", "block_ids", "query", "max_hits")
+_EPUB_READ_ONLY_PARAMS = ('file', 'offset', 'limit')
 
 
 def _epub_inspect_mode(params):
     mode = params.get("mode")
     if not isinstance(mode, str) or not mode.strip():
-        raise BcaError("mode 必须是字符串（nav/validate/locate），收到 {!r}".format(mode))
+        raise BcaError("mode 必须是字符串（nav/validate/locate/read），收到 {!r}".format(mode))
     mode = mode.strip()
     if mode not in _EPUB_INSPECT_MODES:
         raise BcaError("mode 只允许 {}，收到 {!r}".format(
@@ -582,11 +664,10 @@ def _epub_inspect_mode(params):
 
 @tool(
     name="epub_inspect",
-    summary="只读检查/定位 EPUB：mode=nav 解析 nav 树 / mode=validate 查 zip·nav·链接·锚点·opf-spine "
-            "合法性 / mode=locate 把 popo 块/页/查询词定位到 xhtml（find=false 即产物真丢的取证点）",
+    summary="只读检查/定位 EPUB：nav目录 / validate链接 / locate块或查询定位 / read分页读实际XHTML正文块和图片引用，head标题单列",
     params={
-        "mode": {"type": "str", "required": True, "enum": ["nav", "validate", "locate"],
-                 "desc": "nav=解析 nav.xhtml；validate=合法性检查；locate=块/页/查询词定位"},
+        "mode": {"type": "str", "required": True, "enum": ["nav", "validate", "locate", "read"],
+                 "desc": "nav=目录；validate=合法性；locate=块/页/查询定位；read=实际正文DOM块及图片引用，区别head元数据"},
         "epub_path": {"type": "str", "required": False,
                       "desc": "EPUB 路径；缺省 workdir/epub 下唯一/最新 EPUB；locate 相对路径按 cwd/workdir 解析"},
         "pages": {"type": "list[int]", "required": False,
@@ -597,9 +678,12 @@ def _epub_inspect_mode(params):
                   "desc": "仅 locate：可选在全书 xhtml 纯文本里搜压白 query（如残留标记 '$^{①}$'）"},
         "max_hits": {"type": "int", "required": False, "default": 50,
                      "desc": "仅 locate：query 命中最多返回条数"},
+        'file': {'type': 'str', 'required': False, 'desc': '仅read且必填：ZIP内精确XHTML成员名，如EPUB/chapter_000.xhtml；可用locate获得实际成员名'},
+        'offset': {'type': 'int', 'required': False, 'desc': '仅read：从0开始的正文记录偏移；长段分片保留block_index/text_offset，按next_offset继续'},
+        'limit': {'type': 'int', 'required': False, 'desc': '仅read：默认50，最大200；另有文本预算，须看truncated/next_offset'},
     },
     returns={
-        "mode": "str：nav|validate|locate（回显本次模式）",
+        "mode": "str：nav|validate|locate|read（回显本次模式）",
         "epub": "str：实际读取的 EPUB 路径",
         # nav
         "nav": "list[{depth, title, href}]（nav）",
@@ -616,11 +700,23 @@ def _epub_inspect_mode(params):
         "pages": "list[{page, blocks_total, found, missing:[{block_id,type,content_snippet}], files}]（locate）",
         "query_hits": "list[{file, snippet}]（locate；snippet ≤120 字，压白文本坐标）",
         "summary": "{requested_blocks, found_blocks, missing_blocks, requested_pages}（locate）",
+        'body_blocks': 'read：有序[{index,block_index,tag,id,text,text_offset,text_total_chars,text_continues,images,image_refs_total,images_truncated}]；DOM正文不是CSS像素渲染，长段可分页读全',
+        'head_title': 'read：单列HTML head/title元数据，不能计作body重复；可能另报head_title_truncated',
+        'total': 'read：可分页记录总数；body_blocks_total为原始语义块数，truncated与next_offset表示仍有未读记录',
     },
     tags=("epub", "render", "read"),
 )
 def epub_inspect(ctx, params):
     mode = _epub_inspect_mode(params)
+    disallowed = _EPUB_LOCATE_ONLY_PARAMS if mode == 'read' else _EPUB_READ_ONLY_PARAMS
+    given = [name for name in disallowed if name in params]
+    if given:
+        raise BcaError('mode={} 不接受参数 {}'.format(mode, ', '.join(given)))
+    if mode == 'read':
+        from .epub_body_read import read_body
+        payload = read_body(_resolve_epub(ctx, optional_str(params, 'epub_path')), params)
+        payload['mode'] = mode
+        return payload
     if mode in ("nav", "validate"):
         given = [name for name in _EPUB_LOCATE_ONLY_PARAMS if name in params]
         if given:

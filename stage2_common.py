@@ -14,6 +14,7 @@ popo 与 hybrid 等结构引擎仅在"如何得到标注 blocks"上不同，此�
 
 import json
 import logging
+import math
 import re
 from collections import Counter
 from pathlib import Path
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 # DeepSeek 轻量兜底采样参数
 _FRONT_PAGES = 15   # 书首采样页数
 _BACK_PAGES = 5     # 书尾采样页数
+_TOC_RETRY_PAGE_GROUP = 4
 _PAGE_CHARS = 4000  # 每页最多采样字符（目录页常超 1000 字：病例 Feeling Great
                     # 两页目录 1263/953 字符被 800 截断 → 11-19 章条目丢失）
 
@@ -363,13 +365,20 @@ def _light_metadata_pass(content_list: list, book_name: str,
     front = sorted(p for p in pages if p <= _FRONT_PAGES)
     # 采样扩窗（病例 029）：推荐序/自序/概念提示把目录推出前 15 页时
     # （八次危机目录在 P23-31），LLM 按规则只能输出 []——本地探测到目录页
-    # 超出采样窗就扩窗覆盖（目录页及其后 8 页；目录可能跨页）。失败方向：
+    # 超出采样窗先按目录页后 8 页扩窗；连续点线目录页继续覆盖实际尾部。
     # 探测不到目录页则维持原窗，与旧行为一致。
     toc_page = _find_toc_page(pages)
     if toc_page is not None and toc_page + 8 > _FRONT_PAGES:
-        extended = sorted(p for p in pages if p <= toc_page + 8)
+        sample_end = toc_page + 8
+        local_toc_pages = {p + 1 for p in _detect_toc_pages_by_entries([], content_list)}
+        contiguous_end = toc_page
+        if toc_page in local_toc_pages:
+            while contiguous_end + 1 in local_toc_pages:
+                contiguous_end += 1
+        sample_end = max(sample_end, contiguous_end)
+        extended = sorted(p for p in pages if p <= sample_end)
         if len(extended) > len(front):
-            logger.info(f"  目录页在 P{toc_page}，采样窗扩至 {toc_page + 8} 页")
+            logger.info(f"  目录页在 P{toc_page}，采样窗扩至 {sample_end} 页")
             front = extended
     back = sorted(p for p in pages if p > max_page - _BACK_PAGES and p not in front)
 
@@ -423,7 +432,34 @@ def _light_metadata_pass(content_list: list, book_name: str,
             toc_entries = _parse_toc_array(
                 json.loads(_clean_json_array_response(raw_t)))
         except Exception as e2:
-            logger.warning(f"  目录紧凑重试失败: {e2}")
+            logger.warning(f"  目录紧凑整组重试失败: {e2}；按原始页段重试")
+            chunked_entries = []
+            detected_toc_pages = {p + 1 for p in _detect_toc_pages_by_entries([], content_list)}
+            retry_pages = []
+            if toc_page in detected_toc_pages:
+                retry_end = toc_page
+                while retry_end + 1 in detected_toc_pages:
+                    retry_end += 1
+                retry_pages = [p for p in front if toc_page <= p <= retry_end]
+            for start in range(0, len(retry_pages), _TOC_RETRY_PAGE_GROUP):
+                page_group = retry_pages[start:start + _TOC_RETRY_PAGE_GROUP]
+                group_sample = "\n\n".join(f"[P{p}]\n{pages[p]}" for p in page_group)
+                try:
+                    raw_group = _call(_LIGHT_TOC_PROMPT.format(sample=group_sample))
+                    chunked_entries.extend(_parse_toc_array(
+                        json.loads(_clean_json_array_response(raw_group))))
+                except Exception as group_error:
+                    logger.warning(
+                        f"  目录分段重试失败（{page_group}）：{group_error}；"
+                        "不采用部分分段结果")
+                    chunked_entries = []
+                    break
+            if chunked_entries and not _stabilize_chunked_toc_levels(
+                    chunked_entries, book_name):
+                chunked_entries = []
+            if chunked_entries:
+                toc_entries = chunked_entries
+                logger.info(f"    分段重试挽回目录条目 {len(toc_entries)} 条")
         if meta_part is None and not toc_entries:
             logger.warning("  轻量兜底全部失败，使用降级 metadata")
             return _fallback_metadata(book_name)
@@ -1082,6 +1118,34 @@ def _calibrate_levels(blocks: list, toc_entries: list,
     last_shape_level = {} # shape → 最近一次 level（出栈时兜底）
     hits = 0
 
+    exact_offsets = [
+        b["page"] - a[3]
+        for b in titled
+        for a in [_match_anchor((b.get("content") or "").strip(), anchors)]
+        if a is not None and a[3] is not None
+        and a[0] == _normalize_title(b.get("content") or "")
+    ]
+    enrichment_offset = round(_median(exact_offsets)) if len(exact_offsets) >= 3 else None
+
+    def _enrichment_allowed(block, anchor):
+        anchor_page = anchor[3]
+        if enrichment_offset is not None and anchor_page is not None \
+                and isinstance(block.get("page"), int) \
+                and abs(block["page"] - (anchor_page + enrichment_offset)) <= 8:
+            return True
+        anchor_key, block_key = anchor[0], _normalize_title(block.get("content") or "")
+        for other in blocks:
+            if other is block or other.get("type") != "title" \
+                    or other.get("page") != block.get("page"):
+                continue
+            other_key = _normalize_title(other.get("content") or "")
+            if other_key and other_key != block_key \
+                    and (other_key == anchor_key
+                         or anchor_key.startswith(other_key)
+                         or anchor_key.endswith(other_key)):
+                return True
+        return False
+
     for b in titled:
         text = (b.get("content") or "").strip()
         shape = _title_shape(text)
@@ -1090,10 +1154,10 @@ def _calibrate_levels(blocks: list, toc_entries: list,
         toc_level = m[1] if m else None
 
         if toc_level is not None:
-            # 富化：块只是锚点条目的前缀/尾部/子串（章名竖排被 OCR
-            # 拆块或截断）→ 用目录完整文字替换，保证渲染标题完整
+            # 富化须有多条精确标题的页码支持或同页互补碎片证据；
+            # 孤立的相似书名、注文短题不替换成另一个章题。
             bkey = _normalize_title(text)
-            if m[0] != bkey and bkey in m[0]:
+            if m[0] != bkey and bkey in m[0] and _enrichment_allowed(b, m):
                 b["content"] = m[2]
             # 锚点锁定，并把栈重置到该层级。
             # 压栈键用真实层级而非形状排名键：章名块与节标题可能同形状
@@ -1209,7 +1273,8 @@ def _calibrate_levels(blocks: list, toc_entries: list,
 _TOC_NUM_RE = re.compile(r"^(\d{1,4}|[ivxlcdmIVXLCDM]{1,8})$")
 # 点线引导行：'第二节 法人的分类 ..... 153'、'xxx …… 60'——几乎只出现在
 # 目录/索引页，是最强的目录页信号（与引擎无关，比条目文本匹配更本质）
-_LEADER_LINE_RE = re.compile(r"[.…·_—–]{2,}\s*(\d{1,4})\s*$")
+_LEADER_LINE_RE = re.compile(
+    r"[.…·_—–]{2,}\s*(?:[（(]\s*(\d{1,4})\s*[）)]|(\d{1,4}))\s*$")
 
 
 def _roman_to_int(s: str) -> int | None:
@@ -1350,7 +1415,7 @@ def _detect_toc_pages_by_entries(toc_entries: list, content_list: list) -> set:
     # ≥3 行以点线+页码结尾，且这些页码跨度 >5（章内小目录跨度小，安全）
     leader_pages = set()
     for p, lines in page_lines.items():
-        nums = [int(m.group(1)) for line in lines
+        nums = [int(m.group(1) or m.group(2)) for line in lines
                 if (m := _LEADER_LINE_RE.search(line))]
         if len(nums) >= 3 and max(nums) - min(nums) > 5:
             leader_pages.add(p)
@@ -1731,6 +1796,17 @@ def _note_marker(text: str):
     return None
 
 
+def _note_marker_family(text: str):
+    if not isinstance(text, str):
+        return None
+    s = text.lstrip()
+    for family, pattern in (("bracket", _NOTE_NUM_RE), ("dot", _NOTE_DOT_RE),
+                            ("paren", _NOTE_PAREN_RE), ("circled", _NOTE_CIRCLED_RE)):
+        if pattern.match(s):
+            return family
+    return None
+
+
 #: 注文块允许的最大长度（defend 实测最长注文 534 字；超过多半是正文段落恰以编号开头）
 _NOTE_BLOCK_MAX_LEN = 1200
 #: 注文连跑最短长度（<3 不动作，失败方向=不动作）
@@ -1847,12 +1923,16 @@ def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
             continue
         run = [b]
         expect = 2
+        start_family = _note_marker_family((b.get("content") or "").strip())
         j = i + 1
         while j < total:
             nb = blocks[j]
             if not _text_note_candidate(nb) or (nb.get("page") in toc_pages):
                 break
             marker = _note_marker((nb.get("content") or "").strip())
+            if (marker is not None
+                    and _note_marker_family((nb.get("content") or "").strip()) != start_family):
+                break
             page_prev = run[-1].get("page") or 0
             page_cur = nb.get("page") or 0
             if marker != expect:
@@ -1881,10 +1961,10 @@ def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
             run.append(nb)
             expect += 1
             j += 1
-        # 章末守卫 + 续扫：run 之后沿块流寻找下一个 level>0 标题（限 40 块），
-        # 期间允许：短续行/运行头/页码零碎块；跳号 <=1 时接受并继续（OCR 丢编号，
-        # defend p135 缺 11 号）；乱序编号块跳过不转换；遇到长正文（>1200 字）即
-        # 判定已离开注区。找到标题 = 章末注区成立；否则本序列不动作。
+        # 章末守卫 + 续扫：run 之后沿块流寻找下一个 level>0 标题（限 120 块）。
+        # 只有来源明确的版面杂项可以越过；普通正文段（无论长短）终止注区。
+        # 跳号 <=1 时接受并继续（OCR 丢编号）；乱序编号块跳过不转换。
+        # 找不到标题或遇到正文均不动作。
         tail_ok = False
         scan = j
         missing = 0
@@ -1902,10 +1982,11 @@ def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
                 continue
             marker = _note_marker(ntext)
             if marker is None:
-                if len(ntext) > _NOTE_BLOCK_MAX_LEN:
-                    break
-                scan += 1
-                continue
+                furniture = {"header", "footer", "page_number", "aside_text"}
+                if (ntype in furniture or nb.get("source_label") in furniture):
+                    scan += 1
+                    continue
+                break
             if marker == expect:
                 run.append(nb)
                 expect += 1
@@ -1917,6 +1998,8 @@ def _classify_text_note_runs(blocks: list, toc_pages=None) -> int:
                 run.append(nb)
                 scan += 1
                 continue
+            if nb.get("source_label") == "page_footnote" and marker != expect:
+                break
             if marker < expect:
                 scan += 1          # 乱序/重复块：跳过不转换，继续找后续编号
                 continue
@@ -1957,11 +2040,18 @@ def _fix_matter_boundaries_by_titles(blocks: list, front_matter, back_matter,
     A. **前页收窄**：若某个 front_matter 条目的页码区间内部出现 level>0 的正文标题，
        且该标题锚定到目录条目（锚点页码存在时须与块页相差 <=8），说明边界吞了正文章，
        把该条目 page_end 收窄到该标题页之前。只收窄、不扩大。
-    B. **后页对齐**：若 back_matter 条目标签（归一化）唯一地出现在某个正文标题里，
-       且该标题页早于条目 page_start，则把 page_start 对齐到标题页，并把前一条的
-       page_end 同步到标题页-1。只提前、不推后。
+    B. **后页对齐**：back_matter 标签必须与候选完整标题相同，或匹配冒号等
+       分隔符前的标题前缀，且全书命中必须唯一。标题早于 page_start 则对齐并
+       同步前一条 page_end；晚于整个声明区间也允许推后；落在区间内也校正 page_start。
+       同页多标题仅当每个标题都有精确 TOC 证据才允许，其他多标题不动作。
+       label 未命中时，notes/bibliography/index 可用结构类型对应的唯一完整
+       TOC 标题交叉取证；类型不符、目录证据不足或标题多义仍不动作。
+       任意子串、全书多义或输入区间不合法均整组不动。
+       对齐后，coverage=unassigned_nonempty 的兜底区间若被另一区间完整覆盖，
+       则仅对重复区间元数据去重；部分覆盖、非兜底及非法输入仍整组不动。
 
     返回 {"front": [...], "back": [...]} 变更清单；无证据时为空。
+    实际发生兜底去重时另含 removed_supplements=N，并记录可见日志。
     """
     changed = {"front": [], "back": []}
     if not isinstance(blocks, list):
@@ -2005,43 +2095,302 @@ def _fix_matter_boundaries_by_titles(blocks: list, front_matter, back_matter,
 
     # B. back_matter 对齐
     if isinstance(back_matter, list):
+        import copy
+        original = copy.deepcopy(back_matter)
+        try:
+            previous_end = 0
+            for item in original:
+                start, end = int(item["page_start"]), int(item["page_end"])
+                if start > end or start <= previous_end:
+                    raise ValueError("matter input interval invalid")
+                previous_end = end
+        except (KeyError, TypeError, ValueError):
+            return changed
+        planned = copy.deepcopy(back_matter)
         titles = [(b.get("page"), (b.get("content") or "").strip())
                   for b in blocks
                   if b.get("type") == "title"
                   and b.get("level", -1) > 0
                   and isinstance(b.get("page"), int)
                   and not isinstance(b.get("page"), bool)]
-        for idx, item in enumerate(back_matter):
+        title_counts = {}
+        titles_by_page = {}
+        for page, text in titles:
+            title_counts[page] = title_counts.get(page, 0) + 1
+            titles_by_page.setdefault(page, []).append(text)
+        toc_texts = {_normalize_title(entry.get("text"))
+                     for entry in toc_entries or [] if isinstance(entry, dict)}
+        matched = {}
+        for idx, item in enumerate(original):
             if not isinstance(item, dict):
                 continue
-            lk = _normalize_title(item.get("label") or "")
+            label = (item.get("label") or "").strip()
+            lk = _normalize_title(label)
             if not lk:
                 continue
-            hits = [pg for pg, txt in titles if lk in _normalize_title(txt)]
+            hits = []
+            for pg, txt in titles:
+                exact = lk == _normalize_title(txt)
+                prefix = txt[:len(label)]
+                suffix = txt[len(label):].lstrip()
+                subtitle = prefix.casefold() == label.casefold() \
+                    and suffix.startswith((":", "：", "—", "–"))
+                toc_multi = (title_counts[pg] > 1
+                             and all(_normalize_title(text) in toc_texts
+                                     for text in titles_by_page[pg]))
+                if (exact or subtitle) and (title_counts[pg] == 1 or toc_multi):
+                    hits.append(pg)
+            if not hits:
+                type_names = {
+                    "notes": {"notes"},
+                    "bibliography": {"bibliography", "references", "selectedbibliography"},
+                    "index": {"index"},
+                }.get(item.get("type"), set())
+                type_toc = type_names & toc_texts
+                if len(type_toc) == 1:
+                    hits = [pg for pg, txt in titles
+                            if _normalize_title(txt) in type_toc
+                            and (title_counts[pg] == 1
+                                 or (title_counts[pg] > 1
+                                     and all(_normalize_title(text) in toc_texts
+                                             for text in titles_by_page[pg])))]
             if len(hits) != 1:
-                continue            # 无匹配或多义 → 不动作
-            pg = hits[0]
+                continue            # 非完整标题、非唯一标题页或多义 → 不动作
+            matched[idx] = hits[0]
+        back_changes = []
+        for idx, pg in matched.items():
+            item = original[idx]
             try:
-                ps = int(item.get("page_start"))
-            except (TypeError, ValueError):
+                start, end = int(item["page_start"]), int(item["page_end"])
+            except (KeyError, TypeError, ValueError):
                 continue
-            if pg >= ps:
-                continue            # 只提前、不推后
-            changed["back"].append((item.get("label"), ps, pg))
-            item["page_start"] = pg
-            if idx > 0 and isinstance(back_matter[idx - 1], dict):
-                prev = back_matter[idx - 1]
-                try:
-                    prev_ps = int(prev.get("page_start"))
-                except (TypeError, ValueError):
-                    prev_ps = 1
-                if pg - 1 >= prev_ps:
-                    prev["page_end"] = pg - 1
+            if pg == start:
+                continue
+            planned[idx]["page_start"] = pg
+            if pg > end:
+                later = [page for other_idx, page in matched.items()
+                         if other_idx > idx and page > pg]
+                next_page = min(later) if later else max(
+                    (b["page"] + 1 for b in blocks
+                     if isinstance(b.get("page"), int)
+                     and not isinstance(b.get("page"), bool)),
+                    default=pg + 1)
+                planned[idx]["page_end"] = max(pg, next_page - 1)
+            back_changes.append((item.get("label"), start, pg))
 
-    if changed["front"] or changed["back"]:
+        covered_supplements = set()
+        for idx, item in enumerate(planned):
+            if item.get("coverage") != "unassigned_nonempty":
+                continue
+            start, end = int(item["page_start"]), int(item["page_end"])
+            if any(other_idx != idx
+                   and other.get("coverage") != "unassigned_nonempty"
+                   and int(other["page_start"]) <= start
+                   and int(other["page_end"]) >= end
+                   for other_idx, other in enumerate(planned)):
+                covered_supplements.add(idx)
+        if covered_supplements:
+            planned = [item for idx, item in enumerate(planned)
+                       if idx not in covered_supplements]
+
+        try:
+            for idx, item in enumerate(planned[:-1]):
+                next_start = int(planned[idx + 1]["page_start"])
+                original_start = int(original[idx]["page_start"])
+                original_end = int(original[idx]["page_end"])
+                inside = idx in matched and original_start < matched[idx] <= original_end
+                bounded_by_titles = idx in matched and idx + 1 in matched
+                if inside or bounded_by_titles or int(item["page_end"]) >= next_start:
+                    item["page_end"] = next_start - 1
+            previous_end = 0
+            for item in planned:
+                start, end = int(item["page_start"]), int(item["page_end"])
+                if start > end or start <= previous_end:
+                    raise ValueError("matter interval invalid")
+                previous_end = end
+        except (KeyError, TypeError, ValueError):
+            back_changes = []
+        else:
+            back_matter[:] = planned
+            changed["back"] = back_changes
+            if covered_supplements:
+                changed["removed_supplements"] = len(covered_supplements)
+                logger.info("  后页兜底区间去重: %d 段（完整覆盖）",
+                            len(covered_supplements))
+
+    if changed["front"] or changed["back"] or changed.get("removed_supplements"):
         logger.info("  前后页边界交叉校验: front %s / back %s",
                     changed["front"], changed["back"])
     return changed
+
+
+_MATTER_COVERAGE_SKIP_TYPES = {
+    "header", "footer", "page_number", "aside_text", "discarded", "chart",
+}
+
+
+def _matter_source_pages(content_list):
+    pages = set()
+    for block in content_list or []:
+        if not isinstance(block, dict):
+            continue
+        page_idx = block.get("page_idx")
+        if not isinstance(page_idx, int) or isinstance(page_idx, bool) or page_idx < 0:
+            continue
+        if block.get("type") in _MATTER_COVERAGE_SKIP_TYPES:
+            continue
+        has_text = any(isinstance(block.get(key), str) and block[key].strip()
+                       for key in ("text", "table_body", "code_body", "caption"))
+        captions = block.get("image_caption") or block.get("table_caption") or []
+        has_caption = isinstance(captions, list) and any(
+            isinstance(item, str) and item.strip() for item in captions)
+        has_image = any(isinstance(block.get(key), str) and block[key].strip()
+                        for key in ("img_path", "asset"))
+        if has_text or has_caption or has_image:
+            pages.add(page_idx + 1)
+    return pages
+
+
+def _matter_entries(structure, total_pages):
+    assigned = {"front_matter": {}, "back_matter": {}}
+    issues = []
+    for key in assigned:
+        entries = structure.get(key) or []
+        if not isinstance(entries, list):
+            return assigned, [key + "_not_list"]
+        for index, item in enumerate(entries):
+            if not isinstance(item, dict):
+                issues.append("{}[{}]_not_object".format(key, index))
+                continue
+            start, end = item.get("page_start"), item.get("page_end")
+            if not all(isinstance(value, int) and not isinstance(value, bool)
+                       for value in (start, end)):
+                issues.append("{}[{}]_invalid_range".format(key, index))
+                continue
+            if start < 1 or end < start or (total_pages and end > total_pages):
+                issues.append("{}[{}]_out_of_bounds".format(key, index))
+                continue
+            for page in range(start, end + 1):
+                if page in assigned[key]:
+                    issues.append("{}_overlap:p{}".format(key, page))
+                other = "back_matter" if key == "front_matter" else "front_matter"
+                if page in assigned[other]:
+                    issues.append("matter_overlap:p{}".format(page))
+                assigned[key][page] = item
+    return assigned, issues
+
+
+def _matter_noise_pages(structure):
+    pages = set()
+    raw = structure.get("noise_ranges") or []
+    if not isinstance(raw, list):
+        return pages
+    for item in raw:
+        if not isinstance(item, dict) or item.get("type") != "blank_page":
+            continue
+        for page in item.get("pages") or []:
+            if isinstance(page, int) and not isinstance(page, bool) and page > 0:
+                pages.add(page)
+    return pages
+
+
+def _matter_supplements(pages, scope, toc_pages):
+    groups = []
+    for page in sorted(pages):
+        is_toc = page in toc_pages
+        entry = {
+            "type": "toc" if is_toc else "supplement",
+            "label": "目录" if is_toc else ("补充前页" if scope == "front" else "补充后页"),
+            "page_start": page, "page_end": page,
+            "keep": not is_toc,
+            "coverage": "detected_toc" if is_toc else "unassigned_nonempty",
+        }
+        if groups and groups[-1]["page_end"] == page - 1 \
+                and groups[-1]["keep"] == entry["keep"] \
+                and groups[-1]["type"] == entry["type"]:
+            groups[-1]["page_end"] = page
+        else:
+            groups.append(entry)
+    return groups
+
+
+def _first_tree_body_page(structure, front_pages, back_pages,
+                          include_front_units=False, min_page=0):
+    excluded = set(back_pages) if include_front_units else set(front_pages) | set(back_pages)
+    pages = []
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        level = node.get("level")
+        if isinstance(level, int) and not isinstance(level, bool) and level > 0 \
+                and node.get("type") != "page_footnote" \
+                and (not include_front_units or node.get("type") != "text"):
+            for location in node.get("location") or []:
+                if not isinstance(location, dict):
+                    continue
+                page = location.get("page")
+                if isinstance(page, int) and not isinstance(page, bool) \
+                        and page >= min_page and page not in excluded:
+                    pages.append(page)
+        for child in node.get("children") or []:
+            visit(child)
+
+    visit(structure.get("tree"))
+    return min(pages, default=None)
+
+
+def _complete_matter_coverage(structure, content_list, toc_pages=()):
+    """补未分配的非噪声前/后页，不把未知页并入正文，显式排除保持不变。"""
+    empty = {"added_front": [], "added_back": [], "issues": []}
+    if not isinstance(structure, dict):
+        return dict(empty, issues=["structure_not_object"])
+    for key in ("front_matter", "back_matter"):
+        if structure.get(key) is not None and not isinstance(structure.get(key), list):
+            return dict(empty, issues=[key + "_not_list"])
+    source_pages = _matter_source_pages(content_list)
+    total_pages = max(source_pages, default=0)
+    for key in ("front_matter", "back_matter"):
+        for item in structure.get(key) or []:
+            if isinstance(item, dict):
+                end = item.get("page_end")
+                if isinstance(end, int) and not isinstance(end, bool):
+                    total_pages = max(total_pages, end)
+    assigned, issues = _matter_entries(structure, total_pages)
+    if issues:
+        return dict(empty, issues=issues)
+    noise_pages = _matter_noise_pages(structure)
+    toc_pages = {page for page in toc_pages
+                 if isinstance(page, int) and not isinstance(page, bool) and page > 0}
+    front_end = max(assigned["front_matter"], default=0)
+    body_end = min(assigned["back_matter"], default=total_pages + 1) - 1
+    if front_end > body_end:
+        return dict(empty, issues=["matter_order_inverted"])
+    first_body = _first_tree_body_page(
+        structure, assigned["front_matter"], assigned["back_matter"], min_page=front_end)
+    if first_body is not None and first_body <= front_end:
+        return dict(empty, issues=["front_body_overlap:p{}".format(first_body)])
+    toc_pages = {page for page in toc_pages
+                 if first_body is None or page < first_body}
+    front_end = min(front_end, first_body - 1) if first_body is not None else front_end
+    front_end = max(set(assigned["front_matter"]) | toc_pages, default=front_end)
+    front_missing = (source_pages | toc_pages) - noise_pages \
+        - set(assigned["front_matter"])
+    front_missing = {page for page in front_missing if 1 <= page <= front_end}
+    back_missing = (source_pages | toc_pages) - noise_pages \
+        - set(assigned["back_matter"])
+    back_missing = {page for page in back_missing if body_end < page <= total_pages}
+    if first_body is None and (front_missing or back_missing):
+        return dict(empty, issues=["body_start_unproven"])
+    added_front = _matter_supplements(front_missing, "front", toc_pages)
+    added_back = _matter_supplements(back_missing, "back", toc_pages)
+    structure["front_matter"] = sorted(
+        (structure.get("front_matter") or []) + added_front,
+        key=lambda item: (item["page_start"], item["page_end"]))
+    structure["back_matter"] = sorted(
+        (structure.get("back_matter") or []) + added_back,
+        key=lambda item: (item["page_start"], item["page_end"]))
+    return {"added_front": added_front, "added_back": added_back, "issues": []}
 
 
 def _demote_titles_on_toc_pages(blocks: list, toc_pages) -> int:
@@ -2563,20 +2912,66 @@ def _fix_front_matter_toc(front_matter: list, toc_pages: set) -> None:
 def _drop_duplicate_pages(blocks: list) -> list:
     """检测并丢弃重页（源 PDF 同一页被扫描两次）的 block。
 
-    扫描本常见缺陷：同一页被重复扫描，管线会忠实地把两份都渲染出来，
-    造成整章内容重复。
     判定：页文本 8 字 shingle 的 Jaccard 相似度 > 0.8（比较 N 与 N+1、N+2 页），
-    丢弃后出现的那个（重扫描页通常靠后）。
+    且至少两个普通块按阅读顺序同文同型、归一化 bbox 各边差不超过 0.01。
+    连续脚注原文一致时允许拆分差异，联合 bbox 也须相容。缺几何、孤块或
+    其它不匹配均不丢页；两项证据都成立时丢弃后出现的那个。
     """
     page_text = {}
+    page_layout = {}
     for b in blocks:
         t = (b.get("content") or "").strip()
-        if t:
-            page_text[b["page"]] = page_text.get(b["page"], "") + re.sub(
-                r"\s+", "", t)
+        if not t:
+            continue
+        page = b["page"]
+        text = re.sub(r"\s+", "", t)
+        page_text[page] = page_text.get(page, "") + text
+        if page_layout.get(page, True) is None:
+            continue
+        bbox = b.get("bbox")
+        try:
+            coords = tuple(float(value) for value in bbox)
+        except (TypeError, ValueError):
+            page_layout[page] = None
+            continue
+        if (len(coords) != 4 or not all(math.isfinite(value) for value in coords)
+                or not (0 <= coords[0] < coords[2] <= 1)
+                or not (0 <= coords[1] < coords[3] <= 1)):
+            page_layout[page] = None
+            continue
+        page_layout.setdefault(page, []).append((b.get("type"), text, coords))
 
     def shingles(s: str) -> set:
         return {s[i:i + 8] for i in range(0, max(len(s) - 7, 1))}
+
+    def bbox_close(a, c):
+        return all(abs(x - y) <= 0.01 for x, y in zip(a, c))
+
+    def same_layout(p, q):
+        first, second = page_layout.get(p), page_layout.get(q)
+        if first is None or second is None:
+            return False
+        plain_a = [row for row in first if row[0] != "page_footnote"]
+        plain_c = [row for row in second if row[0] != "page_footnote"]
+        if len(plain_a) < 2 or len(plain_a) != len(plain_c):
+            return False
+        if any(a_type != c_type or a_text != c_text or not bbox_close(a_box, c_box)
+               for (a_type, a_text, a_box), (c_type, c_text, c_box)
+               in zip(plain_a, plain_c)):
+            return False
+        notes_a = [row for row in first if row[0] == "page_footnote"]
+        notes_c = [row for row in second if row[0] == "page_footnote"]
+        if not notes_a and not notes_c:
+            return True
+        if not notes_a or not notes_c:
+            return False
+        if "".join(row[1] for row in notes_a) != "".join(row[1] for row in notes_c):
+            return False
+        union_a = (min(row[2][0] for row in notes_a), min(row[2][1] for row in notes_a),
+                   max(row[2][2] for row in notes_a), max(row[2][3] for row in notes_a))
+        union_c = (min(row[2][0] for row in notes_c), min(row[2][1] for row in notes_c),
+                   max(row[2][2] for row in notes_c), max(row[2][3] for row in notes_c))
+        return bbox_close(union_a, union_c)
 
     pages = sorted(page_text)
     shingle_map = {p: shingles(page_text[p]) for p in pages}
@@ -2592,6 +2987,10 @@ def _drop_duplicate_pages(blocks: list) -> list:
                 continue
             jaccard = len(a & c) / len(a | c)
             if jaccard > 0.8:
+                if not same_layout(p, q):
+                    logger.info(f"  重页检测: P{q} 与 P{p} 文字重复 "
+                                f"(相似度 {jaccard:.2f})，但版式证据不足，保留")
+                    continue
                 drop.add(q)
                 logger.info(f"  重页检测: P{q} 与 P{p} 重复 (相似度 {jaccard:.2f})，丢弃")
 
@@ -2692,6 +3091,49 @@ def _global_level_pass(blocks: list, book_name: str) -> int:
     if n:
         logger.info(f"  全局定级: {n} 个无锚标题由 LLM 全局一致性调整")
     return n
+
+
+def _stabilize_chunked_toc_levels(entries: list, book_name: str) -> bool:
+    """分段目录合并后复用全书定级；缺ID或非法结果时不改动、不采用。"""
+    if not entries or not DEEPSEEK_API_KEY:
+        return False
+    rows = []
+    lines = []
+    for index, entry in enumerate(entries, 1):
+        text = (entry.get("text") or "").strip()
+        rows.append({"id": index, "page": entry.get("page"), "text": text})
+        lines.append(f"{index}\t{entry.get('page')}\t{_title_shape(text)}\t—\t{text[:40]}")
+    expected_ids = {row["id"] for row in rows}
+    try:
+        client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+        resp = chat_create(
+            client,
+            model=DEEPSEEK_MODEL,
+            messages=[{"role": "user", "content": _GLOBAL_LEVEL_PROMPT.format(
+                book=book_name, table="\n".join(lines))}],
+            max_tokens=8192,
+            temperature=0.1,
+        )
+        data = json.loads(_clean_json_array_response(
+            resp.choices[0].message.content or ""))
+        levels = {}
+        for item in data:
+            if not isinstance(item, list) or len(item) < 2 \
+                    or isinstance(item[0], bool) or isinstance(item[1], bool):
+                return False
+            row_id, level = int(item[0]), int(item[1])
+            if row_id in levels or row_id not in expected_ids \
+                    or not 1 <= level <= 8:
+                return False
+            levels[row_id] = level
+        if set(levels) != expected_ids:
+            return False
+    except Exception as exc:
+        logger.warning(f"  分段目录全局定级失败: {exc}；不采用分段结果")
+        return False
+    for row, entry in zip(rows, entries):
+        entry["level"] = levels[row["id"]]
+    return True
 
 
 # ── 前后页条目词表锚定（病例 028）──────────────────────────────
@@ -2897,7 +3339,8 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
                 light["toc_entries"] = []
 
     # 目录页本地检测，修正 front_matter 的 toc 边界（长目录防漏）
-    _fix_front_matter_toc(light["front_matter"], _detect_toc_pages(popo_titles))
+    _front_toc_pages = _detect_toc_pages(popo_titles) | {p + 1 for p in toc_pages}
+    _fix_front_matter_toc(light["front_matter"], _front_toc_pages)
 
     # ── TOC 锚定校正（校准模型的漂移层级） ──
     _report("TOC 锚定校正层级...")
@@ -2961,7 +3404,7 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
     _report("构建文档树...")
     tree = popo.build_tree(blocks)
 
-    return {
+    structure = {
         "engine": engine,
         "metadata": light["metadata"],
         "front_matter": light["front_matter"],
@@ -2974,6 +3417,14 @@ def finish_structure(blocks: list, content_list: list, book_name: str,
         "toc_source": "outline" if pdf_toc else None,
         "popo_blocks_file": blocks_path.name,
     }
+    coverage = _complete_matter_coverage(structure, content_list, toc_pages=toc_guard)
+    if coverage["added_front"] or coverage["added_back"]:
+        logger.info("  前后页未分配内容保留: front %d / back %d 段",
+                    len(coverage["added_front"]), len(coverage["added_back"]))
+    if coverage["issues"]:
+        structure["coverage_issues"] = coverage["issues"]
+        logger.warning("  前后页范围异常，未自动补全: %s", coverage["issues"][:10])
+    return structure
 
 
 __all__ = ["finish_structure", "save_structure", "_calibrate_levels"]

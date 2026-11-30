@@ -35,12 +35,13 @@ import re
 import zipfile
 
 from .context import BcaError
+from .footnote_tools import _block_marker_occurrences, _symbol_note_keys_by_page
 from .pdf_tools import optional_bool, optional_int, optional_str_list
 from .registry import tool
 
 FORMATS = ("epub", "md", "tex")
 BLOCK_TYPES = ("text", "title", "page_footnote", "image_caption",
-               "table_caption", "table")
+               "table_caption", "image_footnote", "table_footnote", "table")
 FOOTNOTE_MIN_CHARS = 10
 NEEDLE_LEN = 40
 FOOTNOTE_NEEDLE_LEN = 30
@@ -55,6 +56,7 @@ _WS_RE = re.compile(r"\s+")
 _TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s[^<>]*?)?/?>")
 _SCRIPT_RE = re.compile(r"<(script|style)\b.*?</\1\s*>", re.S | re.I)
 _LATEX_SUP_RE = re.compile(r"\$\^\{[^}]*\}\$|\^\{[^}]*\}")
+_HTML_SUP_RE = re.compile(r"<sup\b[^>]*>.*?</sup>", re.S | re.I)
 _MD_FN_REF_RE = re.compile(r"\[\^[^\]]*\]")
 _MD_NUM_REF_RE = re.compile(r"\[[0-9]{1,3}\]")
 _MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
@@ -81,6 +83,7 @@ _MATH_SYMBOLS = {
     "\\times": "×", "\\ldots": "…", "\\dots": "…", "\\cdot": "·",
     "\\sim": "~", "\\leq": "≤", "\\geq": "≥", "\\to": "→",
     "\\rightarrow": "→", "\\pm": "±", "\\mp": "∓", "\\infty": "∞",
+    "\\searrow": "↘", "\\nearrow": "↗",
 }
 _ROMAN_MAP = str.maketrans({
     "Ⅰ": "I", "Ⅱ": "II", "Ⅲ": "III", "Ⅳ": "IV", "Ⅴ": "V", "Ⅵ": "VI",
@@ -109,6 +112,7 @@ def _strip_tags(fragment):
     if not isinstance(fragment, str):
         return ""
     text = _SCRIPT_RE.sub(" ", fragment)
+    text = _HTML_SUP_RE.sub("", text)
     text = _TAG_RE.sub(" ", text)
     return html.unescape(text)
 
@@ -162,36 +166,57 @@ def _display_text(fragment):
 
 #: 块内公式段（行间 $$..$$ / 行内 $..$）——needle 只取公式之间的纯文本段
 _MATH_SEG_RE = re.compile(r"\$\$.*?\$\$|\$[^$\n]*\$", re.S)
+_CURRENCY_SIGN_RE = re.compile(
+    r"\$(?=\d[\d,]*(?:\.\d+)?(?:"
+    r"\s+(?:per\s+day|million|billion|in|a\s+(?:year|month))\b"
+    r"|,\s+compared\b))", re.I)
+_CURRENCY_SENTINEL = "\u0008"
 
 
-def _coverage_needle(content, for_footnote=False):
+def _protect_currency_signs(text):
+    return _CURRENCY_SIGN_RE.sub(_CURRENCY_SENTINEL, text)
+
+
+def _coverage_needle(content, for_footnote=False, allow_compact_symbol=False):
     """popo 块 -> 文本覆盖 needle：去标签/LaTeX 上标/脚注引用后归一取前 40 字。
 
     C5-G5：块内含公式时，needle 不能直接把 LaTeX 源码计入（md/tex 会渲染成
     不同数学表示，数学密集书因此系统性误报；hanyu 509 条 missing 实证）。
     失败方向=少报：needle 只取公式之间的最长纯文本段（该段三格式都会保留）；
     纯公式块返回空 needle（不参与比对），绝不猜。
+    allow_compact_symbol 仅在调用方确认块为 page_footnote 时启用；
+    私有旧调用缺省不剥无空格星号，避免把成对强调误判为注号。
     """
-    text = _strip_tags(content)
+    text = _HTML_SUP_RE.sub("", content)
+    text = _strip_tags(text)
     text = _LATEX_SUP_RE.sub("", text)
     if for_footnote:
         text = re.sub(
-            r"^\s*(?:[①-⑳]|\[\^?[0-9]{1,3}\]|[0-9]{1,3}[.、．:：)\]])?\s*", "", text)
+            r"^\s*(?:[①-⑳]|\[\^?[0-9]{1,3}\]|[0-9]{1,3}[.、．:：)\]]|[0-9]{1,3}\s+(?=[A-Z][A-Za-z]))?\s*",
+            "", text)
+        if allow_compact_symbol:
+            text = re.sub(r"^\s*[*†‡§¶]\s*", "", text)
+        else:
+            text = re.sub(r"^\s*[*†‡§¶](?=\s)", "", text)
     text = _MD_FN_REF_RE.sub("", text)
     text = _MD_NUM_REF_RE.sub("", text)
     # TeX 侧命令剥离后不会留下反斜杠（\textbackslash{} → *），needle 同步去掉
     # 反斜杠转义工件，否则 popo 的 "\*" 与 TeX 的 "*" 对不上（hanyu id1781 实测）。
     text = text.replace("\\", "")
     if not for_footnote and "$" in text:
+        text = _protect_currency_signs(text)
         segments = [seg for seg in _MATH_SEG_RE.split(text) if normalize(seg)]
         if not segments:
             return ""
         text = max(segments, key=lambda seg: len(normalize(seg)))
+        text = text.replace(_CURRENCY_SENTINEL, "$")
     return normalize(text)[:NEEDLE_LEN]
 
 
-def _footnote_needle(content):
-    return _coverage_needle(content, for_footnote=True)[:FOOTNOTE_NEEDLE_LEN]
+def _footnote_needle(content, allow_compact_symbol=False):
+    return _coverage_needle(
+        content, for_footnote=True,
+        allow_compact_symbol=allow_compact_symbol)[:FOOTNOTE_NEEDLE_LEN]
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +243,8 @@ def _strip_md_table_syntax(text):
 
 def _clean_md(raw_text):
     text = _SCRIPT_RE.sub(" ", raw_text)
+    # 已核金额语境的 $ 不是公式定界符，保护到两轮数学清理后再恢复。
+    text = _protect_currency_signs(text)
     # 数学段先整体剔除再剥标签：md 保留的 $a<b$ 里的 '<' 会被旧 _TAG_RE 当标签
     # 吞掉（math 密集书 check_format 系统性误报，2026-10-31 修复）。
     text = _MATH_SEG_RE.sub(" ", text)
@@ -232,7 +259,7 @@ def _clean_md(raw_text):
     # C5-G5 第二轮：md 保留的 $...$ 数学源码与 popo needle（已剔公式段）不对齐，
     # 跨格式比对前先整体剔除公式段（失败方向=少报；数学块 needle 另已跳过）。
     text = _MATH_SEG_RE.sub(" ", text)
-    return text
+    return text.replace(_CURRENCY_SENTINEL, "$")
 
 
 def _tex_extract_brace(text, start):
@@ -265,7 +292,11 @@ def _tex_math_text(segment):
                        if 1 <= int(match.group(1)) <= 20 else ""),
         segment)
     for command, symbol in _MATH_SYMBOLS.items():
-        segment = segment.replace(command, symbol)
+        if command in ("\\searrow", "\\nearrow"):
+            # These newly supported commands must not guess longer macro names.
+            segment = re.sub(re.escape(command) + r"(?![A-Za-z@])", symbol, segment)
+        else:
+            segment = segment.replace(command, symbol)
     segment = re.sub(r"\\[a-zA-Z@]+\*?", " ", segment)
     segment = segment.replace("{", " ").replace("}", " ")
     # 数学里的 '<' '>' 先换成全角再交给 _strip_tags：否则 a<b>c 会被当 HTML
@@ -275,6 +306,7 @@ def _tex_math_text(segment):
 
 
 def _tex_to_text(body):
+    body = _protect_currency_signs(body)
     # 标题编号间距命令先整体去掉（即使被数学切分吃掉也不会留下 0.45em 数字）
     body = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", body)
     # 脚注上标写法：$\textasciicircum{}\{\textcircled{1}\}\$（末尾 $ 已变哨兵）
@@ -286,10 +318,10 @@ def _tex_to_text(body):
     body = re.sub(r"\\\\", " ", body)
     # C5-G5：标题编号间距 \hspace{0.45em}（T3 修复引入）带参数，generic 命令剥离
     # 会留下 "0.45em" 打断标题匹配 → 先整体去掉（hanyu/liuqing 大量标题误报根因）。
-    # C5-G5：字体命令写法的文本符号先还原（哨兵法避开 TeX 断行 ~ 的替换）。
-    body = body.replace(chr(92) + "textasciitilde", chr(1))
-    body = body.replace(chr(92) + "textasciicircum", chr(2))
-    body = body.replace(chr(92) + "textbackslash", chr(3))
+    # 字体符号的临时标记与 _TEX_SENTINELS 的转义标记分开，避免改写 $、%、&。
+    body = body.replace(chr(92) + "textasciitilde", "\ue001")
+    body = body.replace(chr(92) + "textasciicircum", "\ue002")
+    body = body.replace(chr(92) + "textbackslash", "\ue003")
     body = re.sub(r"\\hspace\*?\{[^{}]*\}", " ", body)
     # \textcircled{N} → 圈码字符（脚注编号在 TeX 脚注正文里是命令形式，
     # 不还原会被拆成数字而匹配不上 popo 的 ①②，hanyu id2626 实测）。
@@ -300,14 +332,14 @@ def _tex_to_text(body):
         body)
     body = re.sub(r"\\[a-zA-Z@]+\*?(?:\[[^\]]*\])?", " ", body)
     body = body.replace("{", " ").replace("}", " ").replace("~", " ")
-    body = body.replace(chr(1), "~").replace(chr(2), "^").replace(chr(3), "")
+    body = body.replace("\ue001", "~").replace("\ue002", "^").replace("\ue003", "")
     for sentinel, original in _TEX_SENTINEL_BACK.items():
         body = body.replace(sentinel, original)
     # TeX 成对引号 ligature：第四场 FIXLOG 071 后 tex 导出把 ASCII " 转成
     # ``…''，不还原成直引号会让含引号的正文/脚注在跨格式比对里被误报 missing
     # （与 normalize 把 “” 折成直引号同口径；单反引号 → 单引号）。
     body = body.replace("``", '"').replace("''", '"').replace("`", "'")
-    return _strip_tags(body)
+    return _strip_tags(body.replace(_CURRENCY_SENTINEL, "$"))
 
 
 def _clean_tex(raw_text):
@@ -440,7 +472,7 @@ def _read_md_format(path):
         heading = re.sub(r"^#{1,6}[ \t]*", "", stripped).strip()
         heading = re.sub(r"[ \t]*#+[ \t]*$", "", heading).strip()
         if heading:
-            title = normalize(heading)
+            title = normalize(_MD_FN_REF_RE.sub("", heading))
             if title:
                 titles.append(title)
     cover_lines = [line.strip() for line in raw.splitlines()
@@ -632,31 +664,74 @@ def _coverage_blocks(popo_blocks, min_block_chars, ignored_pages=None):
     return blocks
 
 
-def _check_text_coverage(blocks, data):
-    body = normalize(data.get("body") or "")
+def _title_content_variants(block, symbol_analysis):
+    content = _block_content(block)
+    variants = [content]
+    if block.get("type") != "title":
+        return variants
+    for occurrence in _block_marker_occurrences(symbol_analysis, block):
+        if occurrence["form"] != "plain_symbol":
+            continue
+        if occurrence["start"] + len(occurrence["marker"]) == len(content.rstrip()):
+            stripped = content[:occurrence["start"]]
+            if stripped.strip():
+                variants.append(stripped)
+    return variants
+
+
+def _plain_note_markers(blocks):
+    markers = set()
+    for block in blocks:
+        content = _block_content(block)
+        for match in re.finditer(r"\$\^\{(\d{1,2})\}\$|<sup>(\d{1,2})</sup>", content, re.I):
+            markers.add(match.group(1) or match.group(2))
+    return markers
+
+
+def _strip_plain_note_markers(text, markers):
+    for marker in sorted(markers):
+        text = re.sub(r"(?<=[。！？!?．.,，])\s*" + re.escape(marker) + r"(?=\s)", "", text)
+    return text
+
+
+def _check_text_coverage(blocks, data, symbol_analysis=None):
+    if symbol_analysis is None:
+        symbol_analysis = {"symbol_keys_by_page": _symbol_note_keys_by_page(blocks)}
+    raw_body = data.get("body") or ""
+    body = normalize(raw_body)
     footnote_text = normalize(data.get("footnote_text") or "")
     missing = []
     for block in blocks:
         content = _block_content(block)
         block_type = block.get("type")
-        needle = _coverage_needle(content, for_footnote=(block_type == "page_footnote"))
-        if not needle:
+        variants = _title_content_variants(block, symbol_analysis)
+        needles = [_coverage_needle(
+            variant, for_footnote=(block_type == "page_footnote"),
+            allow_compact_symbol=(block_type == "page_footnote"))
+            for variant in variants]
+        if not any(needles):
             continue
         haystack = body
         if block_type == "page_footnote":
             haystack = body + footnote_text
-        if needle in haystack:
+        markers = _plain_note_markers([block])
+        if markers and not any(needle and needle in haystack for needle in needles):
+            haystack = normalize(_strip_plain_note_markers(raw_body, markers)) + footnote_text
+        if any(needle and needle in haystack for needle in needles):
             continue
         missing.append({
             "id": block.get("id"),
             "page": block.get("page"),
             "type": block_type,
+            "source_id": block.get("source_id"),
             "snippet": _clip(_display_text(content)),
         })
     return missing
 
 
-def _check_titles(blocks, data):
+def _check_titles(blocks, data, symbol_analysis=None):
+    if symbol_analysis is None:
+        symbol_analysis = {"symbol_keys_by_page": _symbol_note_keys_by_page(blocks)}
     candidates = data.get("title_candidates") or []
     missing = []
     for block in blocks:
@@ -668,15 +743,13 @@ def _check_titles(blocks, data):
         if not (isinstance(level, int) and not isinstance(level, bool)
                 and 1 <= level <= 6):
             continue
-        content = _block_content(block)
-        title = normalize(_LATEX_SUP_RE.sub("", _strip_tags(content)))
-        if not title:
-            continue
-        if _title_hit(title, candidates):
+        titles = [normalize(_LATEX_SUP_RE.sub("", _strip_tags(content)))
+                  for content in _title_content_variants(block, symbol_analysis)]
+        if any(title and _title_hit(title, candidates) for title in titles):
             continue
         missing.append({
             "page": block.get("page"),
-            "text": _clip(_display_text(content)),
+            "text": _clip(_display_text(_block_content(block))),
         })
     return missing
 
@@ -691,7 +764,8 @@ _NOTE = (
     "（标题另查 nav anchor + h1-6）；MD 去图片/链接/标题符号/脚注引用；TEX 去命令名"
     "保留花括号实参、\\footnote{} 正文单独计入、数学段做近似降级（\\times→× 等，保留"
     "数字与常见符号）、去注释行/换行命令/~。文本覆盖=popo 指定类型块归一后 ≥ "
-    "min_block_chars 的前 40 字 needle；标题=每个格式的标题候选 exact 或（互相包含"
+    "min_block_chars 的前 40 字 needle（含独立 image_footnote/table_footnote 块，"
+    "检查文字存在性，父图归属另行核验）；标题=每个格式的标题候选 exact 或（互相包含"
     "且较长一方 ≥6 字）；脚注=去掉上标/编号标记后的前 30 字 needle；封面=三格式是否"
     "都引用 cover.jpg（include_cover=true 时三格式必须全 present 才一致——全缺也判"
     "不一致，见 cover.missing_formats / all_missing / detail）。各 missing 列表按 "
@@ -731,11 +805,16 @@ def _consistency_impl(ctx, params):
     except BcaError:
         structure = None
     ignored_pages = _ignored_pages(structure)
+    from .heading_attachments import heading_state
+    attachments = (heading_state(ctx) if structure is not None else
+                   {"source_ids": set(), "pending": []})
     blocks = _coverage_blocks(popo_blocks, min_block_chars, ignored_pages)
     title_blocks = []
     for block in popo_blocks:
         if not isinstance(block, dict) or block.get("type") != "title":
             continue
+        if block.get("id") in attachments["source_ids"]:
+            continue  # Still checked in text coverage; not an independent heading.
         page = _page_of(block)
         if ignored_pages and _is_int(page) and page in ignored_pages:
             continue
@@ -753,6 +832,7 @@ def _consistency_impl(ctx, params):
             footnote_blocks.append(block)
 
     loaded = {name: _load_format(ctx, name) for name in formats}
+    symbol_analysis = {"symbol_keys_by_page": _symbol_note_keys_by_page(popo_blocks)}
 
     format_results = {}
     for name in formats:
@@ -767,11 +847,11 @@ def _consistency_impl(ctx, params):
             "error": data.get("error"),
         }
         if result["error"] is None:
-            missing_blocks = _check_text_coverage(blocks, data)
+            missing_blocks = _check_text_coverage(blocks, data, symbol_analysis)
             result["missing_blocks_total"] = len(missing_blocks)
             result["missing_blocks"] = missing_blocks[:max_samples]
             if include_titles:
-                missing_titles = _check_titles(title_blocks, data)
+                missing_titles = _check_titles(title_blocks, data, symbol_analysis)
                 result["missing_titles_total"] = len(missing_titles)
                 result["missing_titles"] = missing_titles[:max_samples]
         format_results[name] = result
@@ -788,7 +868,7 @@ def _consistency_impl(ctx, params):
             haystack = body + normalize(data.get("footnote_text") or "")
             missing = []
             for block in footnote_blocks:
-                needle = _footnote_needle(_block_content(block))
+                needle = _footnote_needle(_block_content(block), allow_compact_symbol=True)
                 if needle and needle not in haystack:
                     missing.append({
                         "id": block.get("id"),
@@ -830,6 +910,8 @@ def _consistency_impl(ctx, params):
         cover["consistent"] = False
 
     consistent = bool(formats)
+    if attachments["pending"]:
+        consistent = False
     for name in formats:
         result = format_results[name]
         if result["error"] is not None:
@@ -850,6 +932,8 @@ def _consistency_impl(ctx, params):
         consistent = cover["consistent"]
 
     return {
+        "heading_attachments": {"active_sources": sorted(attachments["source_ids"]),
+                                "pending": attachments["pending"]},
         "formats": format_results,
         "cover": cover,
         "footnotes": footnotes,
@@ -871,8 +955,13 @@ def _consistency_impl(ctx, params):
 @tool(
     name="check_format_consistency",
     summary="三格式（EPUB/md/tex）一致性体检：文本覆盖/标题/脚注/封面（封面必须三格式全 present），"
-            "暴露格式间不一致（P5/P3a；封面全缺不再假绿）",
+            "暴露格式间不一致；mode=read直接分页读取唯一MD/TeX原文与静态图片引用",
     params={
+        "mode": {"type":"str","required":False,"default":"check","enum":["check","read"],
+                 "desc":"check保持三格式体检；read读取实际MD/TeX原文，不执行TeX"},
+        "read_format": {"type":"str","required":False,"enum":["md","tex"],"desc":"仅mode=read：唯一主成品格式"},
+        "offset": {"type":"int","required":False,"default":0,"desc":"仅read：0-based字符位置，可接next_offset续读长行"},
+        "limit": {"type":"int","required":False,"default":50,"desc":"仅read：最多200行片段、16K原文字符"},
         "formats": {"type": "list[str]", "required": False,
                     "default": ["epub", "md", "tex"],
                     "desc": "要检查的格式，取值 epub/md/tex（可只查部分）"},
@@ -888,8 +977,10 @@ def _consistency_impl(ctx, params):
                         "desc": "每个 missing 列表最多列多少条（总数另见 *_total）"},
     },
     returns={
+        "lines": "mode=read:[{line,char_start,text,line_continues}]，保留原换行，最多16K原文字符",
+        "file/sha256/next_offset/image_refs": "mode=read:唯一主文件路径、原文件SHA、下一字符位置或null、实际静态图片引用；不执行TeX",
         "formats": "dict{epub|md|tex: {source, blocks_checked, missing_blocks_total, "
-                   "missing_blocks:[{id,page,type,snippet}], missing_titles_total, "
+                   "missing_blocks:[{id,page,type,source_id,snippet}], missing_titles_total, "
                    "missing_titles:[{page,text}], error}}",
         "cover": "dict{checked, epub|md|tex: {present, detail}, present_count, "
                  "missing_formats, all_missing, consistent, detail}（include_cover=true 时"
@@ -899,10 +990,19 @@ def _consistency_impl(ctx, params):
         "excluded": "dict{pages:[int], blocks:int, reason:str}：structure 明确不渲染"
                     "（前/后页 keep=false、noise_ranges）的页与块，不参与比对",
         "consistent": "bool：所有被请求格式无 error、无 missing、脚注齐全、封面一致",
+        "heading_attachments": "{active_sources:[block_id],pending:list}：标签仍查文本覆盖，有效附属标签不要求独立标题；pending不判一致",
         "note": "str：比较口径说明",
     },
     tags=("format", "read"),
 )
 def check_format_consistency(ctx, params):
+    mode = params.get('mode','check')
+    if mode == 'read':
+        if any(k in params for k in {'formats','include_titles','include_footnotes','include_cover','min_block_chars','max_samples'}):
+            raise BcaError('mode=read不接受体检专用参数')
+        from .artifact_read import read_text
+        return read_text(ctx,params)
+    if mode != 'check' or any(k in params for k in {'read_format','offset','limit'}):
+        raise BcaError('mode须为check/read，read专用参数不能用于check')
     return _consistency_impl(ctx, params)
 

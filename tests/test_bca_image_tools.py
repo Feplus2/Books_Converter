@@ -6,7 +6,8 @@
   跨页宽度不同 -> 拒绝、重名自动加后缀、out_name 校验、裁切小于 1px 拒绝；
 - popo_insert(mode=image)（原 popo_insert_image，2026-11-01 工具合并）：dry_run/真写（快照+审计+image/caption 块/id 分配/插入顺序）、
   asset 越界（../、绝对路径、目录、非图片、不存在）拒绝、bbox/页码/锚点校验、
-  all-or-nothing、同页同 asset 同 bbox 去重、crop -> insert 集成。
+  all-or-nothing、同页同 asset 同 bbox 去重、crop -> insert 集成；
+  明确保留且无Popo块的前后页按原页序定位，keep=false、noise、未明确范围与非单调页序拒绝。
 
 全部用临时 workdir 合成小书 + 现场生成 fitz 小 PDF，只写 tempdir，不碰仓库产物。
 运行：.venv/Scripts/python.exe tests/test_bca_image_tools.py
@@ -367,6 +368,42 @@ class PopoInsertImageModeTest(BcaImageTestCase):
         self.assert_no_writes()
         self.assertEqual(self.action_log(), "")
 
+    def test_insert_image_preserves_unrelated_noninteger_block(self):
+        blocks = self.read_popo()
+        malformed = {"id": 76.5, "type": "title", "content": "旧合成部标题",
+                     "page": 2, "level": 1, "source_id": None, "source_label": None,
+                     "bbox": [0, 0, 1, 0.05], "contd": -1}
+        blocks.insert(1, malformed)
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        self.ctx.invalidate()
+        result = self.ok("popo_insert", {"mode": "image",
+            "items": [{"page": 2, "asset": "assets/fig.png",
+                       "bbox": [0.1, 0.6, 0.5, 0.9], "after_id": 2}],
+            "evidence": "真实页图证明待插图存在；无关异常块原样保留",
+            "dry_run": False})
+        self.assertTrue(result["written"])
+        current = self.read_popo()
+        self.assertIn(malformed, current)
+        self.assertTrue(any(block.get("type") == "image" and block.get("asset") == "assets/fig.png"
+                            for block in current))
+
+    def test_insert_image_rejects_noninteger_anchor_without_writes(self):
+        blocks = self.read_popo()
+        blocks.insert(1, {"id": 76.5, "type": "title", "content": "旧合成部标题",
+                          "page": 2, "level": 1, "source_id": None, "source_label": None,
+                          "bbox": [0, 0, 1, 0.05], "contd": -1})
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        self.ctx.invalidate()
+        before = self.popo_bytes()
+        result = self.bad("popo_insert", {"mode": "image",
+            "items": [{"page": 2, "asset": "assets/fig.png",
+                       "bbox": [0.1, 0.6, 0.5, 0.9], "after_id": 76.5}],
+            "evidence": "非整数锚点不得作为合法插入目标",
+            "dry_run": False})
+        self.assertIn("整数", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
     def test_insert_image_write_creates_blocks_backup_audit(self):
         result = self.ok("popo_insert", {"mode": "image", 
             "items": [{"page": 2, "asset": "assets/fig.png",
@@ -581,6 +618,83 @@ class PopoInsertImageModeTest(BcaImageTestCase):
         self.bad("popo_insert", {"mode": "bogus", "items": [], "evidence": "x"})
         self.assertEqual([block["id"] for block in self.read_popo()],
                          [1, 2, 3, 4])
+
+
+class PopoInsertImageEmptyMatterPageTest(BcaImageTestCase):
+    def setUp(self):
+        super().setUp()
+        _write_png(self.workdir / "assets" / "fig.png", size=(120, 80))
+
+    def prepare_page(self, target=2, keep=True, noise=None, monotonic=True):
+        blocks = _popo_blocks()
+        if target == 1:
+            blocks = [block for block in blocks if block["page"] != 1]
+        else:
+            blocks = [block for block in blocks if block["page"] != 2]
+        if not monotonic:
+            blocks.reverse()
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        structure = _structure()
+        matter = {"type": "endpaper", "label": "环衬", "page_start": target,
+                  "page_end": target, "keep": keep}
+        if keep is not None:
+            structure["back_matter" if target == 2 else "front_matter"] = [matter]
+        structure["noise_ranges"] = noise or []
+        _write_json(self.workdir / "structure.json", structure)
+        self.ctx.invalidate()
+
+    def params(self, page=2, position="end"):
+        return {"mode": "image", "items": [{"page": page, "asset": "assets/fig.png",
+                "bbox": [0.2, 0.1, 0.8, 0.9], "position": position}],
+                "evidence": "真实页图证明保留页存在视觉来源"}
+
+    def test_empty_kept_matter_page_dry_run_preserves_source(self):
+        self.prepare_page()
+        before = self.popo_bytes()
+        result = self.ok("popo_insert", self.params())
+        self.assertTrue(result["dry_run"])
+        self.assertFalse(result["written"])
+        self.assertEqual(result["inserted"][0]["page"], 2)
+        self.assertEqual(result["inserted"][0]["anchor"], {"kind": "end", "anchor_id": None})
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
+    def test_empty_kept_matter_page_insert_preserves_page_order(self):
+        self.prepare_page()
+        result = self.ok("popo_insert", dict(self.params(), dry_run=False))
+        self.assertTrue(result["written"])
+        blocks = self.read_popo()
+        self.assertEqual([block["id"] for block in blocks], [1, 5, 4])
+        self.assertEqual([block["page"] for block in blocks], [1, 2, 3])
+        inserted = blocks[1]
+        self.assertEqual(inserted["source_label"], "bca_insert_image")
+        self.assertEqual(inserted["source_id"], "baci:bca_insert_image:p2:i0")
+        self.assertIsNone(inserted["content"])
+        self.assertEqual(len(self.snapshot_dirs()), 1)
+
+    def test_empty_page_without_previous_block_inserts_before_next(self):
+        self.prepare_page(target=1)
+        result = self.ok("popo_insert", dict(self.params(page=1, position="start"), dry_run=False))
+        self.assertTrue(result["written"])
+        blocks = self.read_popo()
+        self.assertEqual([block["id"] for block in blocks], [5, 2, 3, 4])
+        self.assertEqual([block["page"] for block in blocks], [1, 2, 2, 3])
+        self.assertEqual(result["inserted"][0]["anchor"], {"kind": "start", "anchor_id": None})
+
+    def test_empty_page_rejects_unkept_noise_or_nonmonotonic_sources(self):
+        cases = [
+            {"keep": False},
+            {"noise": [{"type": "blank_page", "pages": [2]}]},
+            {"monotonic": False},
+            {"keep": None},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.prepare_page(**case)
+                before = self.popo_bytes()
+                self.bad("popo_insert", dict(self.params(), dry_run=False))
+                self.assertEqual(self.popo_bytes(), before)
+                self.assert_no_writes()
 
 
 if __name__ == "__main__":

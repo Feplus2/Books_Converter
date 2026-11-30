@@ -71,8 +71,9 @@ class _Base(unittest.TestCase):
     def run_provider(self, script, **opts):
         _FakeClient.script = script
         p = VlmProvider()
+        opts.setdefault("no_images", True)
         return p.parse(str(self.pdf), str(self.tmp), workers=1,
-                       api_key="fake", no_images=True, **opts)
+                       api_key="fake", **opts)
 
     def content_list(self):
         return json.loads(next(self.tmp.glob("vlm/*_content_list.json")).read_text(encoding="utf-8"))
@@ -443,6 +444,257 @@ class TestHelpers(unittest.TestCase):
                                          "doubao-seed-2-1-turbo-260628", "off"),
                          {"thinking": {"type": "disabled"}})
         self.assertEqual(reasoning_extra("https://unknown.example.com", "m", "off"), {})
+
+
+class _BoxesClient:
+    def __init__(self, boxes):
+        self.model = "test-vlm"
+        self.boxes = boxes
+
+    def chat(self, *args, **kwargs):
+        return {"ok": True, "json": {"images": [{"bbox": box} for box in self.boxes]}}
+
+
+class ImageArtifactTest(_Base):
+    def test_duplicate_final_box_groups_captions_and_metadata(self):
+        from unittest import mock
+        script = [
+            _page(blocks=[{"t": "image", "caption": "图甲"},
+                          {"t": "text", "text": "正文保留"},
+                          {"t": "image", "caption": "图乙"}], hi=True),
+            _page(), _page(),
+            {"images": [{"bbox": [100, 100, 300, 300]},
+                        {"bbox": [600, 600, 800, 800]}]},
+        ]
+        images_dir = self.tmp / "vlm" / "images"
+        images_dir.mkdir(parents=True)
+        (images_dir / "p0000_3.png").write_bytes(b"stale")
+        with mock.patch("raster_snap.snap_box_cc",
+                        side_effect=lambda _img, _box: [115.0, 66.8, 883.3, 453.7]):
+            self.run_provider(script, no_images=False, model="fake-model")
+        blocks = self.content_list()
+        images = [block for block in blocks if block["type"] == "image"]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["image_caption"], ["图甲", "图乙"])
+        self.assertIn("正文保留", {block.get("text") for block in blocks})
+        self.assertEqual([path.name for path in images_dir.glob("*.png")],
+                         ["p0000_0.png"])
+        metadata = json.loads((self.tmp / "vlm" / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["images"], 1)
+        self.assertEqual(metadata["images_pending_review"], 1)
+        self.assertEqual(len(metadata["plate_evidence"]), 1)
+        markdown = (self.tmp / "vlm" / "tiny.md").read_text(encoding="utf-8")
+        self.assertEqual(markdown.count("images/p0000_0.png"), 1)
+        self.assertIn("图甲", markdown)
+        self.assertIn("图乙", markdown)
+        db = _StateDB(self.tmp / "vlm" / "vlm_state.db")
+        raw = json.loads(db.get_page(0)[1])
+        db.close()
+        evidence = raw["plate_evidence"]
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["status"], "pending_review")
+        self.assertEqual(evidence[0]["source_model"], "fake-model")
+        self.assertEqual([item["block_index"] for item in evidence[0]["source_blocks"]],
+                         [0, 2])
+        self.assertEqual([item["caption"] for item in evidence[0]["source_blocks"]],
+                         ["图甲", "图乙"])
+        self.assertEqual(len(evidence[0]["sha256"]), 64)
+
+    def test_distinct_images_keep_their_own_captions(self):
+        from unittest import mock
+        provider = VlmProvider()
+        pj = {"blocks": [{"t": "image", "caption": "甲"},
+                         {"t": "image", "caption": "乙"}], "has_image": True}
+        with mock.patch("raster_snap.snap_box_cc", side_effect=lambda _img, box: box):
+            saved = provider._extract_images(
+                str(self.pdf), 0, pj, _BoxesClient([[100, 100, 300, 300],
+                                                   [600, 600, 800, 800]]),
+                self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 2)
+        converted = provider._to_content_list({0: pj})
+        self.assertEqual([block["image_caption"] for block in converted], [["甲"], ["乙"]])
+        self.assertEqual(len(pj["plate_evidence"]), 2)
+        self.assertEqual([block["img_path"] for block in pj["blocks"]],
+                         ["images/p0000_0.png", "images/p0000_1.png"])
+
+    def test_caption_without_box_is_pending_not_silently_dropped(self):
+        from unittest import mock
+        provider = VlmProvider()
+        pj = {"blocks": [{"t": "image", "caption": "实图"},
+                         {"t": "image", "caption": "无框题注"}], "has_image": True}
+        with mock.patch("raster_snap.snap_box_cc", side_effect=lambda _img, box: box):
+            saved = provider._extract_images(
+                str(self.pdf), 0, pj, _BoxesClient([[100, 100, 300, 300]]),
+                self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 1)
+        converted = provider._to_content_list({0: pj})
+        self.assertEqual(converted[0]["image_caption"], ["实图"])
+        self.assertIn("无框题注", converted[1]["text"])
+        pending = [item for item in pj["plate_evidence"]
+                   if item.get("reason") == "caption_without_box"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["status"], "pending_evidence")
+        self.assertIsNone(pending[0]["img_path"])
+        self.assertEqual(pending[0]["source_blocks"][0]["caption"], "无框题注")
+    def test_geometry_mismatch_preserves_source_bbox_and_marks_pending(self):
+        from unittest import mock
+        provider = VlmProvider()
+        original = [5, 5, 120, 120]
+        pj = {"blocks": [{"t": "image", "caption": "左图", "bbox": original}],
+              "has_image": True}
+        with mock.patch("raster_snap.snap_box_cc", side_effect=lambda _img, box: box):
+            saved = provider._extract_images(
+                str(self.pdf), 0, pj, _BoxesClient([[600, 600, 800, 800]]),
+                self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 1)
+        evidence = pj["plate_evidence"][0]
+        self.assertEqual(evidence["status"], "pending_evidence")
+        self.assertEqual(evidence["reason"], "pairing_geometry_mismatch")
+        self.assertEqual(evidence["source_blocks"][0]["bbox"], original)
+        self.assertEqual(evidence["bbox"], [600.0, 600.0, 800.0, 800.0])
+        self.assertEqual(pj["blocks"][0]["crop_bbox"], evidence["bbox"])
+
+    def test_failed_extraction_is_retryable_and_recorded(self):
+        provider = VlmProvider()
+        pj = {"blocks": [{"t": "image", "caption": "题注",
+                          "img_path": "images/p0000_old.png"}], "has_image": True}
+        saved = provider._extract_images(
+            str(self.pdf), 0, pj, _BoxesClient([]), self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 0)
+        block = pj["blocks"][0]
+        self.assertEqual(block["t"], "image")
+        self.assertIsNone(block.get("img_path"))
+        self.assertEqual(block["stale_img_path"], "images/p0000_old.png")
+        self.assertTrue(block["image_error"])
+        self.assertTrue(stage1_vlm._needs_image_extract(pj, self.tmp / "vlm" / "images"))
+        self.assertEqual(pj["plate_evidence"][0]["reason"], "image_extraction_failed")
+        from unittest import mock
+        with mock.patch("raster_snap.snap_box_cc", side_effect=lambda _img, box: box):
+            saved = provider._extract_images(
+                str(self.pdf), 0, pj, _BoxesClient([[100, 100, 300, 300]]),
+                self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 1)
+        self.assertNotIn("image_error", block)
+        self.assertNotIn("stale_img_path", block)
+        self.assertNotIn("image_error", pj)
+
+    def test_merged_retry_does_not_keep_removed_block_error(self):
+        from unittest import mock
+        provider = VlmProvider()
+        pj = {"blocks": [{"t": "image", "caption": "甲"},
+                         {"t": "text", "text": "正文"},
+                         {"t": "image", "caption": "乙"}], "has_image": True}
+        saved = provider._extract_images(
+            str(self.pdf), 0, pj, _BoxesClient([]), self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 0)
+        with mock.patch("raster_snap.snap_box_cc",
+                        side_effect=lambda _img, _box: [100, 100, 300, 300]):
+            saved = provider._extract_images(
+                str(self.pdf), 0, pj,
+                _BoxesClient([[100, 100, 300, 300], [600, 600, 800, 800]]),
+                self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 1)
+        self.assertNotIn("image_error", pj)
+        self.assertFalse(any("image_error" in block for block in pj["blocks"]))
+        self.assertEqual(pj["blocks"][0]["captions"], ["甲", "乙"])
+        self.assertFalse(stage1_vlm._needs_image_extract(pj, self.tmp / "vlm" / "images"))
+
+    def _native_pdf(self, body=False, caption="A page of the manuscript of X", caption_y=260):
+        import fitz
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        path = self.tmp / "native.pdf"
+        image = Image.new("RGB", (100, 160), "white")
+        draw = ImageDraw.Draw(image)
+        for y in range(10, 120, 10):
+            draw.line((10, y, 85, y + 3), fill="black")
+        stream = BytesIO()
+        image.save(stream, format="PNG")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=300)
+        page.insert_image(page.rect, stream=stream.getvalue(), keep_proportion=False)
+        if body:
+            page.insert_text((20, 20), "Normal body text outside the caption")
+        page.insert_text((20, caption_y), caption)
+        doc.save(path)
+        doc.close()
+        return path
+
+    def test_native_manuscript_recovers_only_with_caption_and_no_body(self):
+        provider = VlmProvider()
+        path = self._native_pdf()
+        pj = {"blocks": [{"t": "image", "caption": "A page of the manuscript of X"}],
+              "has_image": True}
+        saved = provider._extract_images(
+            str(path), 0, pj, _BoxesClient([]), self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 1)
+        self.assertEqual(pj["plate_evidence"][0]["crop_source"], "pdf_native_manuscript")
+        self.assertEqual(pj["plate_evidence"][0]["status"], "pending_review")
+        self.assertTrue((self.tmp / "vlm" / "images" / "p0000_0.png").is_file())
+        self.assertNotIn("image_error", pj)
+        self.assertNotIn("image_error", pj["blocks"][0])
+
+    def test_native_manuscript_requires_matching_caption(self):
+        provider = VlmProvider()
+        path = self._native_pdf(caption="A normal illustration")
+        pj = {"blocks": [{"t": "image", "caption": "A normal illustration"}],
+              "has_image": True}
+        saved = provider._extract_images(
+            str(path), 0, pj, _BoxesClient([]), self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 0)
+        self.assertIn("image_error", pj)
+        self.assertFalse(list((self.tmp / "vlm" / "images").glob("*.png")))
+
+    def test_native_manuscript_rejects_normal_body_on_same_page(self):
+        provider = VlmProvider()
+        path = self._native_pdf(body=True)
+        pj = {"blocks": [{"t": "image", "caption": "A page of the manuscript of X"}],
+              "has_image": True}
+        saved = provider._extract_images(
+            str(path), 0, pj, _BoxesClient([]), self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 0)
+        self.assertIn("image_error", pj)
+        self.assertFalse(list((self.tmp / "vlm" / "images").glob("*.png")))
+
+    def test_native_manuscript_rejects_caption_at_page_top(self):
+        provider = VlmProvider()
+        path = self._native_pdf(caption_y=100)
+        pj = {"blocks": [{"t": "image", "caption": "A page of the manuscript of X"}],
+              "has_image": True}
+        saved = provider._extract_images(
+            str(path), 0, pj, _BoxesClient([]), self.tmp / "vlm" / "images", 72)
+        self.assertEqual(saved, 0)
+        self.assertIn("image_error", pj)
+        self.assertFalse(list((self.tmp / "vlm" / "images").glob("*.png")))
+
+    def test_cached_evidence_is_explicitly_unverified(self):
+        import fitz
+        provider = VlmProvider()
+        images = self.tmp / "vlm" / "images"
+        images.mkdir(parents=True, exist_ok=True)
+        with fitz.open(self.pdf) as doc:
+            doc[0].get_pixmap().save(images / "p0000_cached.png")
+        pj = {"blocks": [{"t": "image", "caption": "缓存图",
+                          "img_path": "images/p0000_cached.png",
+                          "bbox": [100, 100, 300, 300]}]}
+        evidence = provider._cached_plate_evidence(str(self.pdf), 0, pj, images)
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["status"], "pending_review")
+        self.assertEqual(evidence[0]["reason"], "cached_pairing_unverified")
+        self.assertIsNone(evidence[0]["source_model"])
+        self.assertEqual(evidence[0]["source_blocks"][0]["block_index"], 0)
+
+    def test_failed_page_is_in_metadata_and_not_fake_success(self):
+        self.run_provider([
+            _page(blocks=[{"t": "image", "caption": "未得图"}], hi=True),
+            _page(), _page(), {"images": []},
+        ], no_images=False)
+        metadata = json.loads((self.tmp / "vlm" / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["failed_pages"], [0])
+        self.assertEqual(metadata["images_pending_evidence"], 1)
+        self.assertEqual(metadata["images"], 0)
+        self.assertEqual(metadata["plate_evidence"][0]["reason"], "image_extraction_failed")
+        self.assertFalse(any(block["type"] == "image" for block in self.content_list()))
 
 
 if __name__ == "__main__":

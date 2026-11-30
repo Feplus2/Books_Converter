@@ -99,6 +99,35 @@ class TestEpubResidue(unittest.TestCase):
             "温度 39\\circ C 与 **重点内容** 都在")})
         self.assertEqual([f["kind"] for f in out], ["latex_or_markdown"] * 2)
 
+    def test_mathml_annotation_source_is_not_residue(self):
+        math = (
+            '<math xmlns="http://www.w3.org/1998/Math/MathML">'
+            '<mrow><mi>x</mi><mo>×</mo><mn>2</mn></mrow>'
+            '<annotation encoding="application/x-tex">120 \\times 2</annotation>'
+            '</math>')
+        out = self._check({"EPUB/ch1.xhtml": _xhtml("<p>公式 {}</p>".format(math))})
+        self.assertEqual(out, [])
+
+    def test_real_latex_outside_annotation_still_reported(self):
+        math = (
+            '<math><mrow><mi>x</mi></mrow>'
+            '<annotation encoding="application/x-tex">x \\times 2</annotation>'
+            '</math>')
+        out = self._check({"EPUB/ch1.xhtml": _xhtml(
+            "<p>{} 和裸命令 \\cdot</p>".format(math))})
+        self.assertEqual([f["kind"] for f in out], ["latex_or_markdown"])
+        self.assertIn("裸命令", out[0]["snippet"])
+
+    def test_unclosed_annotation_does_not_hide_visible_latex(self):
+        raw = (
+            '<math><annotation>\\times</math><p>可见正文 \\cdot</p>'
+            '<math><annotation>\\frac</annotation></math>')
+        text = pc._epub_plain_text(raw)
+        self.assertIn("可见正文", text)
+        self.assertIn("\\cdot", text)
+        self.assertEqual([kind for kind, _snippet in pc._epub_text_hits(text)],
+                         ["latex_or_markdown"])
+
     def test_nav_xhtml_skipped(self):
         """导航文件里的上标属于目录文本，不扫。"""
         out = self._check({

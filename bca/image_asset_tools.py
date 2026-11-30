@@ -575,8 +575,70 @@ def _insert_index(blocks):
     return by_id, id_to_index, page_indices, max(pages)
 
 
-def _image_anchor(item, prefix, page, by_id, id_to_index, page_indices):
-    """image 插入位置：before_id/after_id（必须同页）或 position=start|end。"""
+def _empty_matter_page_allowed(structure, page):
+    if not isinstance(structure, dict):
+        return False
+    body = structure.get("body") or []
+    if not isinstance(body, list):
+        return False
+    for entry in body:
+        if not isinstance(entry, dict):
+            return False
+        start, end = entry.get("page_start"), entry.get("page_end")
+        if _is_int(start) and _is_int(end) and start <= page <= end:
+            return False
+    noises = structure.get("noise_ranges") or []
+    if not isinstance(noises, list):
+        return False
+    for noise in noises:
+        if not isinstance(noise, dict):
+            return False
+        start, end = noise.get("page_start"), noise.get("page_end")
+        if _is_int(start) and _is_int(end) and start <= page <= end:
+            return False
+        raw_pages = noise.get("pages")
+        if raw_pages is not None and not isinstance(raw_pages, list):
+            return False
+        if isinstance(raw_pages, list) and page in raw_pages:
+            return False
+    matches = []
+    for key in ("front_matter", "back_matter"):
+        entries = structure.get(key) or []
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("keep") is not True:
+                continue
+            start, end = entry.get("page_start"), entry.get("page_end")
+            if not _is_int(start) or not _is_int(end) or start > end:
+                return False
+            if start <= page <= end:
+                matches.append((key, start, end))
+    return len(matches) == 1
+
+
+def _empty_page_anchor(page, position, by_id, id_to_index, structure):
+    if not _empty_matter_page_allowed(structure, page):
+        return None
+    ordered = sorted(id_to_index.items(), key=lambda item: item[1])
+    pages = [by_id[block_id].get("page") for block_id, _ in ordered]
+    if pages != sorted(pages):
+        return None
+    previous = [index for (_, index), current in zip(ordered, pages) if current < page]
+    following = [index for (_, index), current in zip(ordered, pages) if current > page]
+    if previous:
+        direction, index = "after", previous[-1]
+    elif following:
+        direction, index = "before", following[0]
+    else:
+        return None
+    return {"direction": direction, "index": index, "kind": position, "anchor_id": None}
+
+
+def _image_anchor(item, prefix, page, by_id, id_to_index, page_indices, structure=None):
+    """同页before/after或start/end；仅明确保留的无块前／后页按单调页序取邻页边界。"""
     has_before = "before_id" in item
     has_after = "after_id" in item
     if has_before and has_after:
@@ -604,6 +666,9 @@ def _image_anchor(item, prefix, page, by_id, id_to_index, page_indices):
             prefix, position))
     indices = page_indices.get(page) or []
     if not indices:
+        empty_anchor = _empty_page_anchor(page, position, by_id, id_to_index, structure)
+        if empty_anchor is not None:
+            return empty_anchor
         raise BcaError("{} page={} 这一页没有任何块，无法按 position={} 定位插入".format(
             prefix, page, position))
     return {"direction": "before" if position == "start" else "after",
@@ -660,7 +725,7 @@ def _validate_insert_items(ctx, blocks, by_id, id_to_index, page_indices,
                 continue
         try:
             anchor = _image_anchor(item, prefix, page, by_id, id_to_index,
-                                   page_indices)
+                                   page_indices, ctx.structure)
         except BcaError as exc:
             errors.append(str(exc))
             continue
@@ -799,7 +864,9 @@ def insert_image_impl(ctx, params):
     dry_run = optional_bool(params, "dry_run", True)
 
     blocks = ctx.popo_blocks
-    by_id, id_to_index, page_indices, max_page = _insert_index(blocks)
+    # 无关旧异常 ID 保留原条目，但不作为合法锚点。
+    by_id, id_to_index, page_indices, max_page = _insert_index(
+        [block for block in blocks if isinstance(block, dict) and _is_int(block.get("id"))])
     normalized, errors = _validate_insert_items(
         ctx, blocks, by_id, id_to_index, page_indices, max_page, items)
     if errors:

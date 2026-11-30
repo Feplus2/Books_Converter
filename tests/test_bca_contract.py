@@ -142,9 +142,9 @@ DISPATCH_PARAMS = {
     "pdf_read": ("mode", {"page", "search", "vlm"}),
     "stage1": ("mode", {"list", "search"}),
     "render_outputs": ("formats", None),
-    "epub_inspect": ("mode", {"nav", "validate", "locate"}),
+    "epub_inspect": ("mode", {"nav", "validate", "locate", "read"}),
     "readability_scan": ("checks", None),
-    "popo_update": ("op", {"update", "unescape"}),
+    "popo_update": ("op", {"update", "unescape", "matter_text"}),
     "page_dossier": ("mode", {"page", "facts"}),
     "footnote_candidates": ("mode", {"candidates", "endnote"}),
     "popo_insert": ("mode", {"stage1", "image"}),
@@ -179,6 +179,18 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(len(stage1["content_list"]), 1)
         self.assertTrue(stage1["markdown"].startswith("# hello"))
         self.assertTrue(stage1["images_dir"].endswith("images"))
+
+    def test_stage1_discovery_prefers_run_engine_stamp(self):
+        _write_json(self.work / "mineru" / "other_content_list.json", [
+            {"page_idx": 0, "type": "text", "text": "unrelated engine"},
+        ])
+        _write_json(self.work / "stage1_engine.json", {
+            "engine": "paddleocr", "source": "cache",
+        })
+        stage1 = BcaContext(self.work, run_dir=self.run_dir).discover_stage1()
+        self.assertEqual(Path(stage1["dir"]).name, "paddleocr")
+        self.assertEqual(stage1["content_list"][0]["text"], "hello")
+        self.assertEqual(stage1["engine"], "hybrid")
 
     def test_pdf_required(self):
         ctx = BcaContext(self.work, run_dir=self.run_dir)
@@ -233,7 +245,10 @@ class ToolSurfaceContractTest(unittest.TestCase):
     def test_independent_tools_kept_after_audit(self):
         for name in INDEPENDENT_AFTER_AUDIT:
             spec = get_tool(name)
-            self.assertNotIn("mode", spec.params, name)
+            if name == 'check_format_consistency':
+                self.assertEqual(spec.params['mode']['enum'],['check','read'])
+            else:
+                self.assertNotIn("mode", spec.params, name)
             self.assertNotIn("action", spec.params, name)
             self.assertTrue(spec.summary)
 
@@ -264,6 +279,24 @@ class ToolSurfaceContractTest(unittest.TestCase):
                 if allowed is not None:
                     self.assertIsInstance(meta.get("enum"), list, name)
                     self.assertEqual(set(meta["enum"]), allowed, name)
+
+    def test_verify_quality_gate_contract(self):
+        """Task 2：verify 增加可选 domain_evidence 与 quality_gate；证据 helper 不是新工具。"""
+        spec = get_tool("verify")
+        self.assertIn("domain_evidence", spec.params)
+        evidence_meta = spec.params["domain_evidence"]
+        self.assertFalse(evidence_meta.get("required", False))
+        self.assertIn("type", evidence_meta)
+        self.assertIn("desc", evidence_meta)
+        self.assertIn("quality_gate", spec.returns)
+        counts_doc = get_tool("footnote_audit").returns["counts"]
+        for key in ("markers_total", "markers_bound", "marker_coverage",
+                    "note_multi_source"):
+            self.assertIn(key, counts_doc)
+        # 工具面仍 30：页图证据 helper 是共享模块，不注册成工具
+        self.assertEqual(len(TOOLS), 30)
+        self.assertNotIn("evidence", TOOLS)
+        self.assertNotIn("quality_gate", TOOLS)
 
     def test_merged_tool_mode_defaults(self):
         """2026-11-01 合并后各 mode/action 分派参数：非必填 + 保留旧默认（旧调用不改也走原行为）。"""
@@ -368,7 +401,7 @@ class ToolSurfaceContractTest(unittest.TestCase):
                       "binarize", "out_dir"):
             self.assertIn(param, spec.params)
         self.assertEqual(set(spec.params["mode"]["enum"]),
-                         {"page", "stitch", "contact"})
+                     {"page", "stitch", "contact", "artifact"})
 
         pdf_read = get_tool("pdf_read")
         self.assertEqual(tuple(pdf_read.tags), ("pdf", "read"))
@@ -475,6 +508,54 @@ class RegistryTest(unittest.TestCase):
         result = call_tool(_UNIT_TOOL_NAME, {"need": 14}, self.ctx)
         self.assertFalse(result["ok"])
         self.assertIn("internal error", result["error"])
+
+
+class ReadabilityChecksContractTest(unittest.TestCase):
+    """readability_scan 的 check 注册面（2026-11-05：14 → 15，新增 contd_chain）。
+
+    单工具多 check 靠"一张注册表 + 参数表 + 实现表"分派；数量/顺序一变，文档、
+    GUI 与测试会各自漂移，所以数量变化必须在契约层显式断言。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work = _make_book(self.root)
+        self.ctx = BcaContext(self.work)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_scan_tool_has_sixteen_checks(self):
+        from bca.scan_tools import (
+            _CHECK_IMPLS, _CHECK_PARAMS, _READABILITY_CHECKS)
+        self.assertEqual(len(_READABILITY_CHECKS), 16)
+        self.assertEqual(len(set(_READABILITY_CHECKS)), 16)
+        self.assertEqual(_READABILITY_CHECKS[-1], "contd_chain")
+        self.assertEqual(tuple(_CHECK_PARAMS["contd_chain"]), ("max_candidates",))
+        self.assertIn("contd_chain", _CHECK_IMPLS)
+
+    def test_describe_mentions_contd_chain(self):
+        payload = get_tool("readability_scan").describe()
+        desc = payload["params"]["checks"]["desc"]
+        self.assertIn("contd_chain", desc)
+        self.assertIn("共 16 项", desc)
+
+    def test_contd_chain_is_read_only(self):
+        before = (self.work / "popo_blocks.json").read_bytes()
+        result = call_tool("readability_scan", {"checks": ["contd_chain"]},
+                           self.ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["checks"], ["contd_chain"])
+        self.assertEqual(result["check"], "contd_chain")
+        self.assertIn("candidates", result)
+        self.assertEqual(before, (self.work / "popo_blocks.json").read_bytes())
+
+    def test_contd_chain_rejects_foreign_param(self):
+        result = call_tool("readability_scan",
+                           {"checks": ["contd_chain"], "count": 3}, self.ctx)
+        self.assertFalse(result["ok"])
+        self.assertIn("不接受参数", result["error"])
 
 
 def _cli_json(argv):

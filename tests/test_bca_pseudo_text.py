@@ -8,7 +8,9 @@ OCR 成正文 / 幻觉循环 / 乱码串允许"归档式删除 + 裁图兜底"�
 
 覆盖（SOP 检查项准入：正例 + 负例 + 边界 + 只读 + 契约 + 软失败）：
 - 正例：image_overlap（图片区域内长文本）/ ngram_loop（n-gram 循环）/ char_run（同字符长串）/
-  kana_noise（中文书里的假名噪声）/ mojibake（经典乱码组合）；
+  kana_noise（中文书里的假名噪声）/ mojibake（经典乱码组合）/
+  ocr_assessment_text（三短语共现的 OCR 自评说明）/ bare_figure_placeholder（孤立[插图]占位）；
+  占位候选要求原始text身份、同页无图块，medium置信度，只读且不自动删除；
 - 负例：正常正文、合法短图注/摄影署名、图片区域内 ISBN 数字、数学串、短文本、
   正常日文书（metadata.language=ja 不误伤假名）；
 - 边界：pages 页过滤、min_len、max_candidates cap（total 全量 + truncated）、
@@ -205,6 +207,75 @@ def call_scan(ctx, **params):
 
 def _by_id(result):
     return {candidate["block_id"]: candidate for candidate in result["candidates"]}
+
+
+class FacsimileTranscriptTest(unittest.TestCase):
+    def _book(self, include_caption=True, include_popo_target=True):
+        book = make_book(Path(self._tmp.name), STRUCTURE_ZH, POPO_ZH)
+        target = _block(9, 1, "text", "漢 涿郡崔寔撰 金谿刷莫濤校 比立春日食生菜不過多取迎新之意",
+                        [0.677, 0.528, 0.789, 0.856])
+        target["source_id"] = "pseudo-book:4"
+        write_json(book / "popo_blocks.json", [target] if include_popo_target else POPO_ZH)
+        rows = [
+            {"type": "text", "page_idx": 0, "bbox": [0.084, 0.072, 0.853, 0.159], "text": ""},
+            {"type": "text", "page_idx": 0, "bbox": [0.084, 0.218, 0.858, 0.424], "text": "正文"},
+            {"type": "text", "page_idx": 0, "bbox": [0.1, 0.5, 0.2, 0.6], "text": "另一段正文"},
+            {"type": "text", "page_idx": 0, "bbox": [0.483, 0.528, 0.679, 0.858], "text": ""},
+            {"type": "text", "page_idx": 0, "bbox": [0.677, 0.528, 0.789, 0.856],
+             "text": target["content"]},
+        ]
+        if include_caption:
+            rows.append({"type": "footer", "page_idx": 0,
+                         "bbox": [0.267, 0.879, 0.444, 0.9], "text": "《四民月令》书页"})
+        write_json(book / "paddleocr" / "pseudo-book_content_list.json", rows)
+        return book
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def test_blank_placeholder_caption_and_vertical_transcript_are_candidate(self):
+        result = call_scan(BcaContext(self._book()))
+        candidate = _by_id(result)[9]
+        self.assertIn("facsimile_transcript", candidate["kinds"])
+        self.assertEqual(candidate["confidence"], "high")
+        evidence = candidate["evidence"]["signals"]["facsimile_transcript"]
+        self.assertEqual(evidence["placeholder_index"], 3)
+        self.assertEqual(evidence["caption_index"], 5)
+        self.assertGreaterEqual(evidence["vertical_overlap"], 0.8)
+
+    def test_transcript_must_be_on_placeholder_page(self):
+        book = self._book()
+        rows = json.loads((book / "paddleocr" / "pseudo-book_content_list.json").read_text(encoding="utf-8"))
+        rows[4]["page_idx"] = 1
+        write_json(book / "paddleocr" / "pseudo-book_content_list.json", rows)
+        result = call_scan(BcaContext(book))
+        self.assertFalse(any("facsimile_transcript" in candidate["kinds"]
+                             for candidate in result["candidates"]))
+
+    def test_transcript_content_must_match_popo(self):
+        book = self._book()
+        target = json.loads((book / "popo_blocks.json").read_text(encoding="utf-8"))[0]
+        target["content"] = "这段文字不是 Stage 1 的转录内容"
+        write_json(book / "popo_blocks.json", [target])
+        result = call_scan(BcaContext(book))
+        self.assertFalse(any("facsimile_transcript" in candidate["kinds"]
+                             for candidate in result["candidates"]))
+
+    def test_blank_header_without_vertical_transcript_is_not_candidate(self):
+        book = self._book()
+        rows = json.loads((book / "paddleocr" / "pseudo-book_content_list.json").read_text(encoding="utf-8"))
+        write_json(book / "paddleocr" / "pseudo-book_content_list.json", rows[:2] + rows[4:])
+        result = call_scan(BcaContext(book))
+        self.assertFalse(any("facsimile_transcript" in candidate["kinds"]
+                             for candidate in result["candidates"]))
+
+    def test_missing_caption_or_popo_mapping_is_not_candidate(self):
+        for include_caption, include_popo_target in ((False, True), (True, False)):
+            with self.subTest(include_caption=include_caption,
+                              include_popo_target=include_popo_target):
+                result = call_scan(BcaContext(self._book(include_caption, include_popo_target)))
+                self.assertFalse(any("facsimile_transcript" in candidate["kinds"]
+                                     for candidate in result["candidates"]))
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +600,7 @@ class PseudoTextContractTest(unittest.TestCase):
 
     def test_registered(self):
         self.assertIn("pseudo_text", _READABILITY_CHECKS)
-        self.assertEqual(len(_READABILITY_CHECKS), 14)
+        self.assertEqual(len(_READABILITY_CHECKS), 16)
         self.assertIn("pseudo_text", _CHECK_PARAMS)
         self.assertIn("pseudo_text", _CHECK_IMPLS)
         self.assertEqual(tuple(_CHECK_PARAMS["pseudo_text"]),
@@ -577,6 +648,166 @@ class PseudoTextReadOnlyTest(unittest.TestCase):
             after_entries = sorted(item.name for item in book.iterdir())
             self.assertEqual(before_hashes, after_hashes)
             self.assertEqual(before_entries, after_entries)
+
+
+class PlateContextAnnotationTest(unittest.TestCase):
+    def test_script_mix_is_observational_and_language_guarded(self):
+        from bca.scan_tools import _pseudo_script_mix
+        result = _pseudo_script_mix("這是繁體書寫", "zh-Hans")
+        self.assertGreater(result["traditional_count"], 0)
+        self.assertGreater(result["traditional_ratio"], 0)
+        self.assertTrue(result["observational_only"])
+        self.assertIsNone(_pseudo_script_mix("這是繁體書寫", "zh-Hant"))
+        self.assertIsNone(_pseudo_script_mix("これは日本語です", "ja"))
+        self.assertNotIn("史部象", result["traditional_sample"])
+
+    def test_annotation_never_adds_candidates_or_changes_existing_signals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = BcaContext(make_book(Path(tmp), STRUCTURE_ZH, POPO_ZH))
+            result = call_scan(ctx)
+            self.assertEqual(result["total"], 6)
+            self.assertEqual(result["counts"], {
+                "image_overlap": 1, "kana_noise": 1, "ngram_loop": 1,
+                "char_run": 2, "mojibake": 1,
+            })
+            expected = {2: "medium", 6: "high", 7: "high", 8: "low",
+                        9: "high", 10: "medium"}
+            for candidate in result["candidates"]:
+                self.assertEqual(candidate["confidence"], expected[candidate["block_id"]])
+                self.assertNotIn("facsimile_transcript", candidate["kinds"])
+                context = candidate["evidence"]["plate_context"]
+                self.assertEqual(context["same_page_image_blocks"],
+                                 1 if candidate["page"] == 1 else 0)
+                self.assertIn("需页图证据", context["note"])
+                self.assertNotIn("traditional_count", candidate["evidence"]["signals"])
+
+
+class OcrFailureNoticeTest(unittest.TestCase):
+    def test_exact_ocr_failure_notice_requires_review(self):
+        notice = "The image is too blurry to recognize any text content."
+        blocks = [
+            _block(456, 78, "text", notice, [0.0, 0.0, 0.997, 0.995]),
+            _block(457, 79, "text", notice[:-1], [0.0, 0.0, 0.997, 0.995]),
+            _block(458, 80, "text", notice + " Additional prose.", [0.0, 0.0, 0.997, 0.995]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = BcaContext(make_book(Path(tmp), STRUCTURE_EN_BOOK, blocks))
+            result = call_scan(ctx, use_pdf_text=False)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["counts"], {"ocr_failure_notice": 1})
+        candidate = result["candidates"][0]
+        self.assertEqual(candidate["block_id"], 456)
+        self.assertEqual(candidate["kinds"], ["ocr_failure_notice"])
+        self.assertEqual(candidate["confidence"], "high")
+        self.assertEqual(candidate["evidence"]["signals"]["ocr_failure_notice"],
+                         {"exact_notice": notice.casefold()})
+        self.assertEqual(candidate["evidence"]["plate_context"]["same_page_image_blocks"], 0)
+
+
+OCR_ASSESSMENT_TEXT = (
+    "The Ground Truth image displays a single, solid horizontal line. "
+    "According to Rule 2 (UNDERSCORE & LINE RULES), this is a stylistic or "
+    "background line, not a placeholder underscore. Therefore, the OCR result "
+    "must ignore it. The provided OCR content is \"\\_\\_\\_\\_\", which consists "
+    "of four underscores. This is an incorrect interpretation of the line as a "
+    "placeholder, violating the rule that stylistic lines must be ignored. "
+    "The OCR has hallucinated text (underscores) where none should exist, "
+    "violating the rule to ignore such lines. Hence, the OCR result is "
+    "inconsistent with the Ground Truth."
+)
+
+
+class OcrAssessmentTextTest(unittest.TestCase):
+    def test_real_assessment_text_is_high_review_candidate_without_writes(self):
+        variant = OCR_ASSESSMENT_TEXT.replace(
+            "where none should exist, violating the rule to ignore such lines.",
+            "where none should exist in the GT. This adheres to the strict "
+            "requirement to ignore stylistic lines and not output any underscores.",
+        )
+        blocks = [
+            _block(2140, 346, "text", OCR_ASSESSMENT_TEXT, [0.0, 0.001, 0.997, 1.0]),
+            _block(2143, 348, "text", variant, [0.0, 0.0, 0.997, 0.997]),
+            _block(999, 349, "text", EN_BODY, [0.1, 0.1, 0.9, 0.4]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            book = make_book(Path(tmp), STRUCTURE_ZH, blocks)
+            targets = [book / "structure.json", book / "popo_blocks.json"]
+            before = {str(path): sha256_of(path) for path in targets}
+            result = call_scan(BcaContext(book), use_pdf_text=False)
+            after = {str(path): sha256_of(path) for path in targets}
+        self.assertEqual(before, after)
+        self.assertEqual(result["total"], 2, result)
+        self.assertEqual(result["counts"], {"ocr_assessment_text": 2})
+        for block_id in (2140, 2143):
+            candidate = _by_id(result)[block_id]
+            self.assertEqual(candidate["kinds"], ["ocr_assessment_text"])
+            self.assertEqual(candidate["confidence"], "high")
+            self.assertIn("不自动删除", candidate["detail"])
+            signals = candidate["evidence"]["signals"]["ocr_assessment_text"]
+            self.assertEqual(len(signals["matched_markers"]), 3)
+        self.assertNotIn(999, _by_id(result))
+
+    def test_partial_assessment_phrases_do_not_create_candidates(self):
+        blocks = [
+            _block(1, 1, "text", "The Ground Truth image displays a line. "
+                   "The provided OCR content is available.", [0.1, 0.1, 0.9, 0.2]),
+            _block(2, 2, "text", "Hence, the OCR result is inconsistent with "
+                   "the Ground Truth, according to the reviewer.", [0.1, 0.1, 0.9, 0.2]),
+            _block(3, 3, "text", OCR_ASSESSMENT_TEXT.replace(
+                "The Ground Truth image displays", "The reproduced page image displays"),
+                   [0.1, 0.1, 0.9, 0.8]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = call_scan(BcaContext(make_book(Path(tmp), STRUCTURE_EN_BOOK, blocks)),
+                               use_pdf_text=False)
+        self.assertEqual(result["total"], 0, result)
+        self.assertEqual(result["candidates"], [])
+
+
+class BareFigurePlaceholderTest(unittest.TestCase):
+    def test_exact_isolated_placeholder_is_review_only(self):
+        blocks = [
+            _block(3697, 156, "text", "[插图]", [0.11, 0.574, 0.89, 0.592]),
+            _block(314, 96, "text", "[插图]", [0.11, 0.574, 0.89, 0.592]),
+            _block(315, 96, "text", "这里提到[插图]但不是孤立占位", [0.1, 0.1, 0.9, 0.2]),
+            _block(316, 96, "page_footnote", "[插图]", [0.11, 0.574, 0.89, 0.592]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            book = make_book(Path(tmp), STRUCTURE_ZH, blocks)
+            targets = [book / "structure.json", book / "popo_blocks.json"]
+            before = {str(path): sha256_of(path) for path in targets}
+            result = call_scan(BcaContext(book), use_pdf_text=False)
+            after = {str(path): sha256_of(path) for path in targets}
+        self.assertEqual(before, after)
+        self.assertEqual(result["total"], 2, result)
+        self.assertEqual(result["counts"], {"bare_figure_placeholder": 2})
+        for block_id in (3697, 314):
+            candidate = _by_id(result)[block_id]
+            self.assertEqual(candidate["kinds"], ["bare_figure_placeholder"])
+            self.assertEqual(candidate["confidence"], "medium")
+            self.assertEqual(candidate["evidence"]["plate_context"]["same_page_image_blocks"], 0)
+            self.assertIn("原页", candidate["detail"])
+            self.assertIn("不自动删除", candidate["detail"])
+        self.assertNotIn(315, _by_id(result))
+        self.assertNotIn(316, _by_id(result))
+
+    def test_placeholder_with_image_on_same_page_is_not_candidate(self):
+        blocks = [
+            _block(1, 96, "image", None, [0.1, 0.1, 0.9, 0.5]),
+            _block(314, 96, "text", "[插图]", [0.11, 0.574, 0.89, 0.592]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = call_scan(BcaContext(make_book(Path(tmp), STRUCTURE_ZH, blocks)),
+                               use_pdf_text=False)
+        self.assertEqual(result["total"], 0, result)
+
+    def test_placeholder_requires_original_text_source_label(self):
+        block = _block(314, 96, "text", "[插图]", [0.11, 0.574, 0.89, 0.592])
+        block["source_label"] = "header"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = call_scan(BcaContext(make_book(Path(tmp), STRUCTURE_ZH, [block])),
+                               use_pdf_text=False)
+        self.assertEqual(result["total"], 0, result)
 
 
 if __name__ == "__main__":

@@ -194,6 +194,19 @@ class TestSamePageBinding(unittest.TestCase):
         self.assertNotIn("<a epub:type=\"noteref\" id=\"fnref_2\" href=\"#fn_1\"><a",
                          html)
 
+    def test_spaced_numeric_sup_not_linked_without_normalized_input(self):
+        blocks = [
+            {"id": 1, "type": "title", "content": "第一章 测试", "level": 2, "page": 1},
+            {"id": 2, "type": "text", "content": "极限存在 $ ^{1} $，但有限。", "page": 1},
+            {"id": 3, "type": "page_footnote", "content": "1. 这里指有限极限。", "page": 1},
+        ]
+        state = self._state(blocks, _binding(2, 3, "1"))
+        units = _render(blocks, binding_state=state)
+        html = _html(units)
+        self.assertEqual(_noterefs(html), [])
+        self.assertNotIn("fnref_", html)
+        self.assertEqual(html.count("这里指有限极限。"), 1)
+
     def test_unbound_marker_still_claimed_by_old_rule(self):
         """binding 只消费绑定的 marker；同页未绑定的另一 marker 仍走旧规则。"""
         blocks = [
@@ -239,6 +252,39 @@ class TestCrossPageAndMulti(unittest.TestCase):
         self.assertEqual(html.count("章末注文。"), 1)
         # 注文渲染在 marker 所在单元的 aside 内（章末尾注原地不重复）
         self.assertEqual(html.count('<aside class="footnotes">'), 1)
+
+    def test_deferred_note_contd_does_not_collect_continuation(self):
+        blocks = [
+            {"id": 0, "type": "title", "content": "第一章 测试", "level": 2, "page": 1},
+            {"id": 1, "type": "text", "content": "正文带标记①。", "page": 1},
+            {"id": 2, "type": "page_footnote", "content": "① Psychanalyse et", "page": 1, "contd": 3},
+            {"id": 3, "type": "text", "content": "transversalité, note continued.", "page": 2},
+        ]
+        self.assertEqual(set(s3._footnote_contd_continuations(blocks)), {2})
+        with tempfile.TemporaryDirectory() as td:
+            _bindings_file(Path(td), [_binding(1, 2, "①", kind="numbering")])
+            norm = s3.load_footnote_bindings(td)
+        state = s3._prepare_footnote_bindings(norm, blocks, None)
+        self.assertIsNotNone(state)
+        self.assertEqual(s3._footnote_contd_continuations(
+            blocks, state["deferred_note_ids"]), {})
+        units = _render(blocks, binding_state=state)
+        html = _html(units)
+        self.assertEqual(len(_noterefs(html)), 1)
+        items = _note_items(html)
+        self.assertEqual(len(items), 1)
+        self.assertIn("Psychanalyse et", items[0][1])
+        self.assertNotIn("transversalité", items[0][1])
+        self.assertEqual(html.count("Psychanalyse et"), 1)
+        self.assertEqual(html.count("transversalité"), 1)
+        self.assertEqual(state["pending"], set())
+        md = ex.render_unit_md(units[0])
+        self.assertEqual(re.findall(r"(?m)^\[\^\d+\]: (.*)$", md), ["Psychanalyse et"])
+        self.assertEqual(md.count("transversalité"), 1)
+        tex = ex.render_unit_tex(units[0])
+        self.assertIn(r"\footnote{Psychanalyse et}", tex)
+        self.assertNotIn(r"\footnote{Psychanalyse et transversalité", tex)
+        self.assertEqual(tex.count("transversalité"), 1)
 
     def test_multi_marker_same_note(self):
         blocks = [
@@ -603,6 +649,165 @@ class TestExamFootnoteLinkAudit(unittest.TestCase):
             self.assertTrue(any(f["kind"] == "md_dangling_ref"
                                 for f in report["findings"]))
 
+    def _workdir_with_unbound_markers(self, td: Path) -> Path:
+        wd = self._workdir(td)
+        popo = json.loads((wd / "popo_blocks.json").read_text(encoding="utf-8"))
+        popo.extend([
+            # 同页有注文但编号不符（② 对同页 ①）
+            {"id": 4, "type": "text", "content": "第二个标记②。", "page": 1},
+            # 本页没有任何页脚注（无目标可绑）
+            {"id": 5, "type": "text", "content": "第三个标记③。", "page": 2},
+        ])
+        _write(wd / "popo_blocks.json", popo)
+        return wd
+
+    def test_coverage_reported_and_default_keeps_old_verdict(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir_with_unbound_markers(Path(td))
+            _bindings_file(wd, [_binding(2, 3, "①")])
+            report = audit_workdir(wd)          # min_coverage 默认 None = 旧判定
+            stats = report["stats"]
+            self.assertEqual(stats["markers_total"], 3)
+            self.assertEqual(stats["markers_bound"], 1)
+            self.assertAlmostEqual(stats["marker_coverage"], 1 / 3, places=4)
+            self.assertEqual(stats["unbound_markers_total"], 2)
+            self.assertEqual(stats["unbound_by_cause"]["number_mismatch"], 1)
+            self.assertEqual(stats["unbound_by_cause"]["no_page_footnote"], 1)
+            self.assertFalse(any(f["kind"] == "binding_coverage_below_min"
+                                 for f in report["findings"]))
+            self.assertEqual([f for f in report["findings"]
+                              if f["severity"] == "fail"], [])
+
+    def test_min_coverage_below_threshold_fails_and_reasons_not_exempted(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir_with_unbound_markers(Path(td))
+            _bindings_file(wd, [_binding(2, 3, "①")])
+            report = audit_workdir(wd, min_coverage=1.0)
+            self.assertEqual(report["verdict"], "fail")
+            findings = [f for f in report["findings"]
+                        if f["kind"] == "binding_coverage_below_min"]
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "fail")
+            evidence = findings[0]["evidence"]
+            self.assertEqual(evidence["markers_total"], 3)
+            self.assertEqual(evidence["markers_bound"], 1)
+            self.assertAlmostEqual(evidence["marker_coverage"], 1 / 3, places=4)
+            self.assertEqual(evidence["min_coverage"], 1.0)
+            self.assertIn("不抵扣", findings[0]["reason"])
+            # 原因只作证据：已分类的未绑 marker 不算豁免
+            self.assertEqual(evidence["unbound_by_cause"]["no_page_footnote"], 1)
+
+    def test_min_coverage_met_keeps_pass(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir(Path(td))
+            _bindings_file(wd, [_binding(2, 3, "①")])
+            self._render_products(wd)
+            report = audit_workdir(wd, min_coverage=0.5)
+            self.assertEqual(report["verdict"], "pass")
+            self.assertEqual(report["stats"]["marker_coverage"], 1.0)
+
+    def test_cli_min_coverage_flag(self):
+        from exam.footnote_link_audit import main
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir_with_unbound_markers(Path(td))
+            _bindings_file(wd, [_binding(2, 3, "①")])
+            out = Path(td) / "report.json"
+            code = main(["--workdir", str(wd), "--min-coverage", "1.0",
+                         "--out", str(out)])
+            self.assertEqual(code, 0)
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(report["verdict"], "fail")
+
+    def _workdir_with_bca_number_forms(self, td: Path) -> Path:
+        """⑪ / $^{*}$ / ④ 三种"注文其实有号"的形态（BCA 口径）。"""
+        wd = self._workdir(td)
+        popo = json.loads((wd / "popo_blocks.json").read_text(encoding="utf-8"))
+        popo.extend([
+            {"id": 4, "type": "text", "content": "第二个标记②。", "page": 2},
+            {"id": 5, "type": "page_footnote",
+             "content": "⑪ 此外还有葛织品和毛织品。", "page": 2},
+            {"id": 6, "type": "text", "content": "第三个标记③。", "page": 3},
+            {"id": 7, "type": "page_footnote",
+             "content": "$^{*}$ 参见霍布斯《利维坦》。", "page": 3},
+            {"id": 8, "type": "text", "content": "第四个标记$^{4}$。", "page": 4},
+            {"id": 9, "type": "page_footnote", "content": "④ 关于汉代染织业。",
+             "page": 4},
+        ])
+        _write(wd / "popo_blocks.json", popo)
+        return wd
+
+    def test_note_numbering_matches_bca_rules(self):
+        """I2：⑪ / $^{*}$ / 4↔④ 都是「有号不符」，不是「整页丢号」。"""
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir_with_bca_number_forms(Path(td))
+            _bindings_file(wd, [_binding(2, 3, "①")])
+            stats = audit_workdir(wd)["stats"]
+            self.assertEqual(stats["markers_total"], 4)
+            self.assertEqual(stats["unbound_markers_total"], 3)
+            self.assertEqual(stats["unbound_by_cause"]["notes_unnumbered"], 0)
+            self.assertEqual(stats["unbound_by_cause"]["number_mismatch"], 3)
+
+    def test_block_start_circled_is_not_ghost_marker(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir(Path(td))
+            popo = json.loads((wd / "popo_blocks.json").read_text(encoding="utf-8"))
+            popo.append({"id": 4, "type": "text",
+                         "content": "⑪列表编号项一。", "page": 1})
+            _write(wd / "popo_blocks.json", popo)
+            stats = audit_workdir(wd)["stats"]
+            # 块首 ⑪ 是列表编号：不造幽灵 marker，分母不因扩到 ㉟ 而虚增
+            self.assertEqual(stats["markers_total"], 1)
+            self.assertEqual(stats["unbound_markers_total"], 1)
+
+    def test_marker_coverage_uses_markers_bound(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir_with_unbound_markers(Path(td))
+            _bindings_file(wd, [_binding(2, 3, "①")])
+            stats = audit_workdir(wd)["stats"]
+            self.assertEqual(
+                stats["marker_coverage"],
+                round(stats["markers_bound"] / stats["markers_total"], 4))
+
+    def test_missing_popo_blocks_has_stable_schema(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td) / "empty"
+            wd.mkdir()
+            report = audit_workdir(wd)
+            self.assertEqual(report["verdict"], "unknown")
+            stats = report["stats"]
+            self.assertEqual(stats["markers_total"], 0)
+            self.assertEqual(stats["markers_bound"], 0)
+            self.assertIsNone(stats["marker_coverage"])
+            self.assertEqual(stats["unbound_markers_total"], 0)
+            self.assertEqual(set(stats["unbound_by_cause"]), set(
+                ("no_page_footnote", "notes_unnumbered", "number_mismatch",
+                 "same_number_unbound")))
+            self.assertEqual(sum(stats["unbound_by_cause"].values()), 0)
+
+    def test_min_coverage_reason_mentions_missing_products_and_no_binding(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            wd = self._workdir_with_unbound_markers(Path(td))
+            # 无 binding 文件、无产物：覆盖率 0 → fail，但必须说清同时缺什么
+            report = audit_workdir(wd, min_coverage=0.5)
+            self.assertEqual(report["verdict"], "fail")
+            finding = [f for f in report["findings"]
+                       if f["kind"] == "binding_coverage_below_min"][0]
+            self.assertFalse(finding["evidence"]["binding_file"])
+            self.assertIn("epub_missing", finding["evidence"]["products_missing"])
+            self.assertIn("md_missing", finding["evidence"]["products_missing"])
+            self.assertIn("无 footnote_bindings.json", finding["reason"])
+            self.assertIn("产物缺失", finding["reason"])
+            self.assertIn("不代表成品验收通过", finding["reason"])
+            self.assertIn("不抵扣", finding["reason"])
+
 
 class TestClaimFailureRecovery(unittest.TestCase):
     """认领失败（如译文丢 marker）时注文兜底渲染：内容绝不丢。"""
@@ -839,6 +1044,120 @@ class TestGlobalFootnoteIds(unittest.TestCase):
         self.assertTrue(any(f["kind"] == "epub_duplicate_id_cross_file"
                             and f["severity"] == "info"
                             for f in report["findings"]))
+
+
+class TestSharedNoteBacklinks(unittest.TestCase):
+    def test_same_label_is_visible_once_but_all_hrefs_survive(self):
+        fn = {"id": 5, "marker": "③", "text": "③ 共享注文。",
+              "backlinks": [("fnref_10", "③"), ("fnref_11", "③")]}
+        html = s3._bound_note_item_html(fn, lambda text: text)
+        self.assertEqual(html.count(">③</a>"), 1)
+        self.assertIn('href="#fnref_10"', html)
+        self.assertIn('href="#fnref_11"', html)
+        self.assertIn('aria-label="返回引用位置③"', html)
+        self.assertEqual(html.count("共享注文。"), 1)
+
+    def test_different_labels_remain_visible(self):
+        fn = {"id": 6, "marker": "①", "text": "① 共享注文。",
+              "backlinks": [("fnref_12", "①"), ("fnref_13", "②")]}
+        html = s3._bound_note_item_html(fn, lambda text: text)
+        self.assertIn(">①</a>", html)
+        self.assertIn(">②</a>", html)
+
+
+class TestCaptionBinding(unittest.TestCase):
+    def test_image_and_table_caption_noteref_and_md(self):
+        for caption_type in ("image_caption", "table_caption"):
+            with self.subTest(caption_type=caption_type):
+                visual_type = "image" if caption_type == "image_caption" else "table"
+                visual = {"id": 2, "type": visual_type, "page": 1,
+                          "content": "<table><tr><td>图</td></tr></table>"
+                          if visual_type == "table" else None}
+                if visual_type == "image":
+                    visual["source_id"] = "book:0"
+                blocks = [
+                    {"id": 1, "type": "title", "content": "章", "level": 2, "page": 1},
+                    visual,
+                    {"id": 3, "type": caption_type, "content": "图3-11 数据①",
+                     "page": 1, "image": 2},
+                    {"id": 4, "type": "page_footnote", "content": "① 图注来源。",
+                     "page": 1},
+                ]
+                with tempfile.TemporaryDirectory() as td:
+                    _bindings_file(Path(td), [_binding(3, 4, "①")])
+                    normalized = s3.load_footnote_bindings(td)
+                state = s3._prepare_footnote_bindings(normalized, blocks, None)
+                self.assertIsNotNone(state)
+                units = s3._render_popo_body(
+                    blocks, [{"img_path": "images/chart.jpg"}], 1, 9, False,
+                    "fallback", toc_entries=[], translations=None,
+                    binding_state=state)
+                html = _html(units)
+                self.assertIn("图3-11 数据", html)
+                self.assertEqual(len(_noterefs(html)), 1)
+                self.assertEqual(html.count("图注来源。"), 1)
+                md = ex.render_unit_md(units[0])
+                self.assertIn("图3-11 数据[^", md)
+                self.assertIn("图注来源。", md)
+
+
+class TestChartEpubPackaging(unittest.TestCase):
+    def test_chart_reference_is_packed_in_real_epub(self):
+        from popo.convert import content_list_to_pages
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            content = [{
+                "type": "chart", "page_idx": 0, "bbox": [100, 200, 800, 600],
+                "img_path": "images/chart.jpg", "chart_caption": ["图3-11 数据①"],
+            }]
+            converted = content_list_to_pages(content, doc_id="chart")
+            blocks = [block for page in converted.values() for block in page]
+            for index, block in enumerate(blocks, start=1):
+                block.update({"id": index, "page": 1, "level": -1, "contd": -1})
+            blocks[1]["image"] = blocks[0]["id"]
+            _write(work / "popo_blocks.json", blocks)
+            _write(work / "structure.json", {
+                "engine": "popo", "metadata": {"title": "chart-test"},
+                "popo_blocks_file": "popo_blocks.json", "toc_entries": [],
+                "front_matter": [], "back_matter": [], "body": [], "noise_ranges": [],
+            })
+            image_dir = work / "mineru/images"
+            image_dir.mkdir(parents=True)
+            expected = b"test-chart-image"
+            (image_dir / "chart.jpg").write_bytes(expected)
+            epub = s3.generate_epub(
+                "chart-test", {"content_list": content, "images_dir": str(image_dir)},
+                json.loads((work / "structure.json").read_text(encoding="utf-8")),
+                str(work))
+            with zipfile.ZipFile(epub) as archive:
+                names = set(archive.namelist())
+                self.assertIn("EPUB/images/chart.jpg", names)
+                self.assertEqual(archive.read("EPUB/images/chart.jpg"), expected)
+                for name in names:
+                    if not name.endswith(".xhtml"):
+                        continue
+                    text = archive.read(name).decode("utf-8")
+                    for src in re.findall(r'<img[^>]+src="images/([^"]+)"', text):
+                        self.assertIn("EPUB/images/" + src, names)
+
+
+class TestCaptionAudit(unittest.TestCase):
+    def test_caption_markers_are_counted_in_link_audit(self):
+        from exam.footnote_link_audit import audit_workdir
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            _write(work / "popo_blocks.json", [
+                {"id": 1, "type": "image_caption", "content": "图3-11 数据①", "page": 1},
+                {"id": 2, "type": "page_footnote", "content": "① 图注来源。", "page": 1},
+            ])
+            report = audit_workdir(work)
+            self.assertEqual(report["stats"]["markers_total"], 1)
+            self.assertEqual(report["stats"]["unbound_markers_total"], 1)
+            _bindings_file(work, [_binding(1, 2, "①")])
+            report = audit_workdir(work)
+            self.assertEqual(report["stats"]["markers_total"], 1)
+            self.assertEqual(report["stats"]["markers_bound"], 1)
+            self.assertEqual(report["stats"]["marker_coverage"], 1.0)
 
 
 if __name__ == "__main__":

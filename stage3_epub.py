@@ -12,6 +12,7 @@ MinerU 的 text_level 不可靠——所有标题由 DeepSeek 结构分析提供
 """
 
 import json
+import html as _html
 import logging
 import math
 import os
@@ -28,9 +29,14 @@ logger = logging.getLogger(__name__)
 
 # ── 标点与正则常量 ──────────────────────────────────────────────
 
-_SENTENCE_END = re.compile(r'[。！？…～;:：；.。」』）\)】""\'?!]\s*$')
+_SENTENCE_END = re.compile(r'[。！？…～;:：；.。」』”’）\)】""\'?!]\s*$')
 # 脚注标记（①②③...）结尾 → 段落完整，不应合并
 _FOOTNOTE_END = re.compile(r'[①②③④⑤⑥⑦⑧⑨⑩]\s*$')
+# 句末标点 + 数字上标：只认明确的 LaTeX／HTML 上标，不拦普通数字或公式
+_NUMERIC_SUP_END = re.compile(
+    r'[。！？!?．.]\s*(?:<sup>\d{1,3}</sup>|\$\^\{\d{1,3}\}\$|<math\b[^>]*alttext="\$?\^\{\d{1,3}\}\$?"[^>]*>.*?</math>)\s*$')
+_NUMERIC_SUP_JOIN_END = re.compile(
+    r'[。！？!?．.][”’"\']?\s*(?:<sup>\d{1,3}</sup>|\$\^\{\d{1,3}\}\$|<math\b[^>]*alttext="\$?\^\{\d{1,3}\}\$?"[^>]*>.*?</math>)\s*$')
 # 段落匹配：段内允许任意内联标记（math span/sup/em/a 等）。本管线 <p> 内
 # 不嵌块级元素（必须保卫社会/高等数学产物 grep 实证，仅 1 处 img 例外），
 # 非贪婪匹配到首个 </p> 即止。
@@ -90,12 +96,17 @@ def _spine_from_toc(toc_entries: list) -> tuple:
     return part_lv, chap_lv
 
 # 页脚注编号（① ② … / 1. / [1] 等开头）
-_FN_MARK = re.compile(r'^\s*([①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}[.、]|\[\d{1,2}\])')
+_FN_MARK = re.compile(r'^\s*([①②③④⑤⑥⑦⑧⑨⑩㉞]|\d{1,3}[.、]|\[\d{1,3}\])')
+_PAREN_NOTE_MARK = re.compile(r'^[（(]\d{1,3}[)）]')
+
+
+def _normalize_split_circled_markers(text: str) -> str:
+    return text.replace("③4", "㉞")
 
 
 def _fn_marker_of(text: str) -> str | None:
     """从脚注文本开头提取编号：$^{a}$（MinerU 上标）/ ① / 1. / [1] / a. / a)"""
-    t = (text or "").strip()
+    t = _normalize_split_circled_markers((text or "").strip())
     m = re.match(r"^\$\^\{(.+?)\}\$", t)
     if m:
         return m.group(1)
@@ -253,7 +264,7 @@ def _footnote_render_ranges(structure: dict, body_range=None,
         for item in structure.get(key) or []:
             if not isinstance(item, dict):
                 continue
-            if keep_only and not item.get("keep", False):
+            if item.get("keep") is False or (keep_only and not item.get("keep", False)):
                 continue
             try:
                 page_start = int(item.get("page_start"))
@@ -378,7 +389,8 @@ def _prepare_footnote_bindings(bindings, popo_blocks, translations=None,
         marker_block = popo_by_id.get(binding["marker_block_id"])
         if not isinstance(marker_block, dict):
             continue
-        if marker_block.get("type") not in ("text", "paragraph", "title"):
+        if marker_block.get("type") not in (
+                "text", "paragraph", "title", "image_caption", "table_caption"):
             continue
         marker_page = marker_block.get("page")
         if not _is_int(marker_page) or not _page_ok(marker_page):
@@ -454,7 +466,8 @@ def _next_fn_id(state) -> int:
 
 
 def _strip_note_marker_prefix(text: str, marker) -> str:
-    """注文正文剥掉自带编号（与旧 path 同口径），避免与回链编号重复。"""
+    """先规范化已证拆分注号，再剥注文自带编号，避免与回链编号重复。"""
+    text = _normalize_split_circled_markers(text)
     if marker:
         for prefix in (f'$^{{{marker}}}$', marker):
             if text.startswith(prefix):
@@ -465,11 +478,19 @@ def _strip_note_marker_prefix(text: str, marker) -> str:
 def _bound_note_item_html(fn: dict, convert) -> str:
     """binding 注文条目：id + 每个 marker 一条回链 + 注文正文（渲染一次）。"""
     text = _strip_note_marker_prefix(fn.get("text") or "", fn.get("marker"))
-    back = "".join(
-        f'<a href="#{_escape_attr(ref_id)}">'
-        f'{_escape_attr(label or "※")}</a> '
-        for ref_id, label in fn.get("backlinks") or []
-    )
+    back_items = []
+    seen_labels = set()
+    for ref_id, label in fn.get("backlinks") or []:
+        label = label or "※"
+        if label in seen_labels:
+            back_items.append(
+                f'<a href="#{_escape_attr(ref_id)}" class="backlink" '
+                f'aria-label="返回引用位置{_escape_attr(label)}"></a>')
+        else:
+            back_items.append(
+                f'<a href="#{_escape_attr(ref_id)}">{_escape_attr(label)}</a> ')
+            seen_labels.add(label)
+    back = "".join(back_items)
     return (f'<p class="footnote" id="fn_{fn["id"]}">{back}'
             f'{_mathmlify(convert(text))}</p>')
 
@@ -559,6 +580,7 @@ def _convert_latex_sup(text: str) -> str:
        数学区、非白名单（^{i\pi}/^{2n+1} 等）、转义 $ 与真 $ 混排切分存疑 → 原样保留。
     失败方向 = 不动作（不认的形式绝不改）。
     """
+    text = _normalize_split_circled_markers(text)
     text = _LATEX_SUP.sub(r'<sup>\1</sup>', text)
     if "^" not in text:
         return text
@@ -689,11 +711,17 @@ _PUNCT_PROTECT_RE = re.compile(
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
+_PUNCT_DOT_LEADER_RE = re.compile(r"(?<![\d.])\.{2,}[ \t]*\d+[ \t]*$", re.MULTILINE)
+_PUNCT_TOC_ACRONYM_COLON_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Z]{2,}:(?=[ \t]*[^\n]*\.{2,}[ \t]*\d+[ \t]*$)",
+    re.MULTILINE)
+
 def _convert_punctuation(text: str) -> str:
     """将英文标点转为中文标点（仅用于含中文的文本，公式段与 URL/邮箱跳过）
 
     公式段按 _MATH_SPAN 切分保护；URL/邮箱先整体打占位符（U<n>），
     转换后原样还原——否则网址里的 . : ? & 会被转成全角（liuqing 实测）。
+    点线目录行中的大写缩写冒号也先打占位符，保留来源形式。
     """
     if not re.search(r'[\u4e00-\u9fff]', text):
         return text
@@ -703,6 +731,8 @@ def _convert_punctuation(text: str) -> str:
         protected.append(match.group(0))
         return "\x00U{}\x00".format(len(protected) - 1)
 
+    text = _PUNCT_TOC_ACRONYM_COLON_RE.sub(_mask, text)
+    text = _PUNCT_DOT_LEADER_RE.sub(_mask, text)
     text = _PUNCT_PROTECT_RE.sub(_mask, text)
     # 按公式段切分：偶数段为普通文本（做转换），奇数段为数学（原样保留）
     parts = _MATH_SPAN.split(text)
@@ -729,7 +759,7 @@ def _convert_punctuation(text: str) -> str:
                 # 3) 点后空格 + 大写字母（H. St. / L. B. Moss / A. Smith）；
                 # 4) 单个大写首字母后接空格/结尾且前面不是字母数字（U. S. 的第二个点）；
                 # 5) 缩写中间的第二个点（e.g. 的第二个点）。
-                # 像 "4I.①"/"IV.①"（编号后接圈码）仍按旧口径转全角。
+                # 希腊/西里尔字母及罗马数字后的缩写／分类号点也保留。
                 _ABBREV = {"st", "mrs", "mr", "dr", "ms", "prof", "inc",
                            "ltd", "co", "corp", "etc", "vs", "cf", "no",
                            "pp", "vol", "ch", "fig", "ed", "eds", "jr",
@@ -739,12 +769,15 @@ def _convert_punctuation(text: str) -> str:
                     return ch
                 if prev == ".":
                     return ch
+                if ("\u0370" <= left <= "\u03ff" or "\u1f00" <= left <= "\u1fff"
+                        or "\u0400" <= left <= "\u052f" or "\u2160" <= left <= "\u2188"):
+                    return ch
                 if left and left.isascii() and left.isalpha():
                     k0 = m.start()
                     while k0 > 0 and seg[k0 - 1].isascii() and seg[k0 - 1].isalpha():
                         k0 -= 1
                     word = seg[k0:m.start()].lower()
-                    if word in _ABBREV:
+                    if word in _ABBREV or re.fullmatch(r"[ivxlcdm]+", word, re.I):
                         return ch
                     k = m.end()
                     while k < len(seg) and seg[k] == " ":
@@ -1055,6 +1088,81 @@ def _filter_full_page_content_list(pages, popo_blocks, ranges, workdir):
     return filtered, added
 
 
+def _merge_popo_insert_text_blocks(pages, popo_blocks, ranges):
+    """仅按 bca_insert_text 保存的 before_id/after_id 关系补入前后页。"""
+    def _in_ranges(page):
+        return any(start <= page <= end for start, end in ranges)
+
+    blocks_by_id = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict) or not _is_int_value(block.get("id")):
+            continue
+        source_id = block.get("source_id")
+        if not isinstance(source_id, str):
+            continue
+        source_index = source_id.rsplit(":", 1)[-1]
+        if not source_index.isdigit():
+            continue
+        blocks_by_id.setdefault(block["id"], []).append(
+            (block.get("page"), source_index))
+
+    candidates = {}
+    for block in popo_blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") != "text" or block.get("source_label") != "bca_insert_text":
+            continue
+        if block.get("bbox") is not None:
+            continue
+        page = block.get("page")
+        if not _is_int_value(page) or not _in_ranges(page):
+            continue
+        content = block.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        source_id = block.get("source_id")
+        if not isinstance(source_id, str) or not source_id.strip():
+            continue
+        relation = block.get("_bca_insert_anchor")
+        if not isinstance(relation, dict):
+            continue
+        direction = relation.get("direction")
+        anchor_id = relation.get("anchor_id")
+        if direction not in ("before", "after") or not _is_int_value(anchor_id):
+            continue
+        candidates.setdefault((page, source_id), []).append(
+            (block, content, direction, anchor_id))
+
+    added = 0
+    for (page, source_id), items in candidates.items():
+        if len(items) != 1:
+            continue
+        _, content, direction, anchor_id = items[0]
+        anchors = blocks_by_id.get(anchor_id) or []
+        if len(anchors) != 1 or anchors[0][0] != page:
+            continue
+        source_index = anchors[0][1]
+        blocks = pages.get(page)
+        if not isinstance(blocks, list):
+            continue
+        if any(isinstance(item, dict) and str(item.get("source_id") or "") == source_id
+               for item in blocks):
+            continue
+        positions = [
+            index for index, item in enumerate(blocks)
+            if isinstance(item, dict) and str(item.get("_idx") or "") == source_index
+        ]
+        if len(positions) != 1:
+            continue
+        position = positions[0] + (direction == "after")
+        blocks.insert(position, {
+            "type": "text", "text": content, "bbox": None,
+            "page_idx": page - 1, "_idx": source_id, "source_id": source_id,
+        })
+        added += 1
+    return added
+
+
 def _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir: str) -> int:
     """前页/后页渲染补入 popo-only 视觉块（image 块 / 表格图片兜底）。
 
@@ -1135,7 +1243,8 @@ def _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir: str) -> int:
 
 _LATEX_TYPO_RE = re.compile(r"\\qqud\b")
 _SINGLE_ARG_CMD_RE = re.compile(
-    r"\\(slashed|bar|hat|tilde|vec|dot|ddot|breve|check|acute|grave)([a-zA-Z])")
+    r"\\(?!(?:dot|ddot)s\b)"
+    r"(slashed|bar|hat|tilde|vec|dot|ddot|breve|check|acute|grave)([a-zA-Z])")
 _SUB_PRIME_SWAP_RE = re.compile(r"_'(.)'")
 _TRAILING_LONE_BS_RE = re.compile(r"(?<!\\)\\$")
 _LR_SPACING_RE = re.compile(r"\\(left|right)\\[,;: ]")
@@ -1145,7 +1254,7 @@ def _sanitize_latex(latex: str) -> str:
     """模型 LaTeX 常见笔误的窄守卫清洗（只修确定的形态，其余原样）：
     - \qqud → \qquad（编号间距命令笔误，QFT eq.3.47 实测裸源码泄漏）；
     - 单参数命令粘连字母补花括号：\slashedp → \slashed{p}（\hbar 等固有
-      命令不受影响——反斜杠后紧跟命令名才命中）；
+      命令不受影响；\dots/\ddots 是完整省略号命令，不按 \dot/\ddot+s 误拆）；
     - 下标/撇号序颠倒：\Phi_'+'(a) → \Phi_+'(a)（教材 Φ'₊(a) 写法，
       高数 p253 实测）；
     - 剥行尾孤反斜杠（模型把闭合 $ 写成 \\$ 残留尾 \\，高数 (7-11)
@@ -1233,6 +1342,21 @@ def _mathmlify(html_text: str) -> str:
         latex = (m.group(1) or m.group(2) or "").strip()
         display = m.group(1) is not None
         if not latex:
+            return m.group(0)
+        # Two currency amounts can look like one $...$ formula. Only keep the
+        # literal when a leading amount has prose and the closing $ starts a
+        # second amount or an explicit note marker; ambiguous numeric math stays.
+        guard_text = _html.unescape(latex)
+        currency_prose = (re.match(r"\d[\d,.]*\s", guard_text)
+                          and re.search(r"\b[A-Za-z]{2,}\b", guard_text)
+                          and not re.search(r"[\\{}_^=+*/<>&]", guard_text))
+        currency_codes = (re.search(r"(?:HK|NT|US|CA|AU|NZ|SG)$", html_text[:m.start()])
+                          and re.fullmatch(r"\d[\d,.]*\s*(?:[/,;]\s*)?(?:HK|NT|US|CA|AU|NZ|SG)", latex))
+        following = html_text[m.end():]
+        following_note = html_text[m.end() - 1:]
+        if (not display and (currency_prose or currency_codes)
+                and (re.match(r"\d", following)
+                     or re.match(r"\$\^\{\d{1,3}\}\$", following_note))):
             return m.group(0)
         mathml = _latex_to_mathml(_sanitize_math_input(latex), display)
         if mathml is not None:
@@ -1337,9 +1461,16 @@ _QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"), ("‘", "’"),
 
 
 def _has_unclosed_quote(text: str) -> bool:
-    """段末是否存在未闭合的开引号/括号（下一页/下一块很可能是它的续文）。"""
+    """段末是否存在未闭合的开引号/括号（下一页/下一块很可能是它的续文）。
+    弯开双引号可由句末标点后的直引号＋注号闭合；弯开单引号仅把词后、
+    句末标点前的直撇号视为闭合；其它无注号的混合引号不猜。"""
     for open_q, close_q in _QUOTE_PAIRS:
-        if text.count(open_q) > text.count(close_q):
+        close_count = text.count(close_q)
+        if (open_q, close_q) == ("“", "”"):
+            close_count += len(re.findall(r'(?<=[.!?])"(?=\d{1,3}(?:\s|$))', text))
+        if (open_q, close_q) == ("‘", "’"):
+            close_count += len(re.findall(r"(?<=\w)'(?=[.!?](?:\s|$))", text))
+        if text.count(open_q) > close_count:
             return True
     return False
 
@@ -1364,21 +1495,33 @@ def _looks_like_heading(text: str) -> bool:
     return True
 
 
+_BIBLIOGRAPHIC_LABELS = frozenset({
+    "Library of Congress Cataloging-in-Publication Data",
+    "British Library Cataloging-in-Publication Data is available",
+})
+
+
+def _is_bibliographic_label(text: str) -> bool:
+    """仅接受原页已证的两个CIP首行标签，近似文本不套用。"""
+    return text.lstrip().splitlines()[0].strip() in _BIBLIOGRAPHIC_LABELS
+
+
 def _should_merge(p1: str, p2: str) -> bool:
-    """相邻两段的合并判定（p1/p2 为段内 HTML，可含内联标记）。"""
+    """相邻两段的合并判定；完整句后引号起首的新对话段先于断引续接。"""
     t1, t2 = _visible_text(p1), _visible_text(p2)
     if not t1 or not t2:
         return False
-    # 护栏：p1 以脚注标记结尾（①②③...）→ 段落完整
-    if _FOOTNOTE_END.search(t1):
+    if _is_bibliographic_label(p1) or _is_bibliographic_label(p2):
+        return False
+    # 护栏：p1 以脚注圈码或句末标点＋数字上标结尾 → 段落完整
+    if _FOOTNOTE_END.search(t1) or _NUMERIC_SUP_END.search(p1):
+        return False
+    if re.match(r'^[「『“"‘（(【\[]', t2) and _SENTENCE_END.search(t1):
         return False
     # 引号未闭合：p1 有开引号无闭引号 → 下一块是同一句话的续文，必须拼回。
     # （伊豆の踊子实测：跨页/跨块断引 178 块；不能交给"疑似标题"护栏否掉）
     if _has_unclosed_quote(t1):
         return True
-    # 新对话行：p2 以开引号起首且 p1 句子已完整 → 新段落（不同说话人），不合并
-    if re.match(r'^[「『“"‘（(【\[]', t2) and _SENTENCE_END.search(t1):
-        return False
     # 护栏：p2 以编号开头（如 "2."、"一、"）且较短 → 可能是新条目
     if re.match(r'^\d+[\.\、]', t2) and len(t2) <= 30:
         return False
@@ -1467,17 +1610,62 @@ def _merge_broken_paragraphs(html: str) -> tuple:
     return "".join(out), n_merged
 
 
-def _rule_merge_ok(p1: str, p2: str, page: int, open_page: int) -> bool:
+def _bbox_x0(bbox):
+    """归一化页宽 x0；>1.5 按 Stage1 千分比，其他原样（小像素值不多拦）。"""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    value = bbox[0]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value) / 1000.0 if abs(value) > 1.5 else float(value)
+
+
+def _colon_indented_boundary(text, p1_bbox, p2_bbox):
+    if not re.search(r"[:：]$", text):
+        return False
+    x1, x2 = _bbox_x0(p1_bbox), _bbox_x0(p2_bbox)
+    return x1 is not None and x2 is not None and x2 - x1 >= 0.025
+
+
+def _previous_text_bbox(blocks, index):
+    for block in reversed(blocks[:index]):
+        block_type = block.get("type")
+        if block_type not in ("text", "list_item") and not (
+                block_type == "title" and (block.get("level") or -1) <= 0):
+            continue
+        if (block.get("content") or "").strip():
+            return block.get("bbox")
+    return None
+
+
+def _rule_merge_ok(p1: str, p2: str, page: int, open_page: int,
+                   p1_bbox=None, p2_bbox=None, p1_source=None) -> bool:
     """popo 块级规则回捞（contd 未标注时的兜底）：跨页用完整信号体系；
     同页仅小写续行强信号——同页相邻块多为有意分段（版权页/目录行实测），
-    保守。"""
+    保守。可选 bbox 只拦同页冒号后的缩进引文，缺省保持旧行为。
+    完整句后引号起首的新对话段先于断引续接。p1_source 是最近源块；它已句末（不含延续标点）且自身引号／括号平衡时，
+    更早块的未闭合圆括号不能继续吞并当前块。最近块自身断引、延续标点、
+    旧引号桥接及跨页续接不变。合法跨块括注也可能按此拆分（不删字），
+    这是少合并的保守代价，须页图复核，不是无代价的严格改进。"""
     if page > open_page:
         return _should_merge(p1, p2)
     if page == open_page:
         t1, t2 = _visible_text(p1), _visible_text(p2)
         if not t1 or not t2:
             return False
-        if _FOOTNOTE_END.search(t1) or _is_lone_math_para(p1) or _is_lone_math_para(p2):
+        if (_FOOTNOTE_END.search(t1) or _NUMERIC_SUP_END.search(p1)
+                or _is_lone_math_para(p1) or _is_lone_math_para(p2)):
+            return False
+        if _colon_indented_boundary(t1, p1_bbox, p2_bbox):
+            return False
+        if p1_source is not None and any(
+                t1.count(left) > t1.count(right)
+                for left, right in (("(", ")"), ("（", "）"))):
+            latest = _visible_text(p1_source)
+            if (_SENTENCE_END.search(latest) and not _CONT_END.search(latest)
+                    and not _has_unclosed_quote(latest)):
+                return False
+        if re.match(r'^[「『“"‘（(【\[]', t2) and _SENTENCE_END.search(t1):
             return False
         # 同页强信号：引号未闭合 / 段末延续标点（、，: 等）→ OCR 把一句拆成多块
         if _has_unclosed_quote(t1):
@@ -1505,6 +1693,15 @@ h1 {
     font-size: 1.6em;
     margin: 2em 0 1em;
     font-weight: bold;
+}
+p.heading-lead {
+    text-align: center;
+    text-indent: 0;
+    margin: 2em 0 0.4em;
+    page-break-after: avoid;
+}
+p.heading-lead + h1.part-title, p.heading-lead + h2.chapter-title {
+    margin-top: 0.4em;
 }
 h1.part-title {
     font-size: 2em;
@@ -1541,8 +1738,12 @@ p {
 p.no_indent {
     text-indent: 0;
 }
+p.index-lines {
+    white-space: pre-line;
+    text-indent: 0;
+}
 /* 图注/表注样式：居中、小字号、与正文区分（用户验收 2026-11-04） */
-p.caption {
+p.caption, span.caption {
     text-indent: 0;
     text-align: center;
     font-size: 0.88em;
@@ -1550,7 +1751,10 @@ p.caption {
     margin: 0.4em 1em 1.2em;
     line-height: 1.5;
 }
-p.caption strong {
+span.caption {
+    display: block;
+}
+p.caption strong, span.caption strong {
     font-weight: 600;
 }
 img {
@@ -1690,6 +1894,10 @@ def _render_block_to_html(block: dict, images_dir: str,
             text = _convert_punctuation(text)
         text = _mathmlify(text)
         text = _split_after_footnote(text)
+        if block.get('_matter_text_display') is True:
+            # A reviewed header/aside is an independent source block. Reuse the
+            # established classed-paragraph barrier, never infer prose continuation.
+            return f'<p class="matter-text">{text}</p>'
         return f"<p>{text}</p>"
 
     elif btype == "title":
@@ -1723,6 +1931,17 @@ def _render_block_to_html(block: dict, images_dir: str,
             if chinese_punct:
                 caption = _convert_punctuation(caption)
             html += f'<p class="caption"><small>{_mathmlify(caption)}</small></p>'
+        # Stage 1 stores these notes on their parent image. Keep each note as a
+        # separate paragraph, even if the image has no usable path.
+        notes = block.get("image_footnote")
+        if isinstance(notes, list):
+            for note in notes:
+                if not isinstance(note, str) or not note.strip():
+                    continue
+                text = _convert_latex_sup(_escape_html_text(note.strip()))
+                if chinese_punct:
+                    text = _convert_punctuation(text)
+                html += f'<p class="no_indent"><small>{_mathmlify(text)}</small></p>'
         return html
 
     elif btype == "table":
@@ -1776,6 +1995,15 @@ def _render_block_to_html(block: dict, images_dir: str,
         lang = block.get("code_language", "")
         lang_attr = f' class="language-{lang}"' if lang else ""
         return f"<pre><code{lang_attr}>{code}</code></pre>"
+
+    elif btype == "ref_text":
+        if not text.strip():
+            return ""
+        text = _translation_of(block, translations) or text
+        text = re.sub(r"\$\^\{(st|nd|rd|th)\}\$", r"<sup>\1</sup>", text)
+        if chinese_punct:
+            text = _convert_punctuation(text)
+        return f"<p>{text}</p>"
 
     elif btype in ("header", "footer", "page_number", "page_footnote",
                     "aside_text"):
@@ -1956,7 +2184,8 @@ def _render_chapter_html(
 
 
 def _render_page_footnote_html(block: dict, chinese_punct: bool = False,
-                               translations: dict = None) -> str:
+                               translations: dict = None,
+                               preserve_source: bool = False) -> str:
     """前后页 page_footnote 块 → 注文 HTML（内容不丢；不造悬空链接）。
 
     与正文页脚注同一显示口径（编号 + 注文、$^{①}$→<sup>①</sup>），区别只是
@@ -1966,17 +2195,18 @@ def _render_page_footnote_html(block: dict, chinese_punct: bool = False,
     if not text:
         return ""
     text = _translation_of(block, translations) or text
+    if preserve_source:
+        # Explicit notes matter: source numbering is content, not a new footnote label.
+        converted = _convert_latex_sup(text)
+        if chinese_punct:
+            converted = _convert_punctuation(converted)
+        return f'<p class="footnote">{_mathmlify(converted)}</p>'
     marker = _fn_marker_of(text)
-    body = text
-    if marker:
-        for pref in (f"$^{{{marker}}}$", marker):
-            if body.startswith(pref):
-                body = body[len(pref):].lstrip(" .、．")
-                break
+    body = _strip_note_marker_prefix(text, marker) if marker else text
     converted = _convert_latex_sup(body)
     if chinese_punct:
         converted = _convert_punctuation(converted)
-    prefix = f"<sup>{_escape_attr(marker)}</sup> " if marker else "※ "
+    prefix = f"<sup>{_escape_attr(marker)}</sup> " if marker else ""
     return f'<p class="footnote">{prefix}{_mathmlify(converted)}</p>'
 
 
@@ -2027,7 +2257,7 @@ def _prefer_popo_page_types(pages: dict, popo_blocks: list, structure: dict) -> 
         for block in pages.get(pg, []):
             if not isinstance(block, dict):
                 continue
-            if block.get("type") not in ("text", "paragraph"):
+            if block.get("type") not in ("text", "paragraph", "ref_text"):
                 continue
             txt = (block.get("text") or "").strip()
             if not txt:
@@ -2045,6 +2275,144 @@ def _prefer_popo_page_types(pages: dict, popo_blocks: list, structure: dict) -> 
     return n
 
 
+def _removed_raw_text_matches(raw: dict, removed: dict) -> bool:
+    source_label = removed.get("source_label")
+    if (removed.get("type") not in ("text", "title")
+            or source_label not in ("text", "code")
+            or raw.get("type") != source_label):
+        return False
+    content = raw.get("code_body") if source_label == "code" else raw.get("text")
+    removed_content = removed.get("content")
+    if not isinstance(content, str) or not isinstance(removed_content, str):
+        return False
+    if removed["type"] == "text":
+        from popo.convert import _unescape_md
+        content = _unescape_md(content)
+    raw_bbox = _norm_page_bbox(raw.get("bbox"))
+    return (raw_bbox is not None
+            and raw_bbox == _norm_page_bbox(removed.get("bbox"))
+            and content.strip() == removed_content.strip())
+
+
+def _suppress_superseded_raw_blocks(pages: dict, popo_blocks: list, structure: dict,
+                                  workdir: str) -> int:
+    """只抑制已明确移除且未恢复，或已有合法真实图替代的原始块回捞。"""
+    if not workdir:
+        return 0
+    workdir = Path(workdir)
+    archive = (workdir.parent.parent / "archive"
+               if workdir.parent.name == "work" else None)
+    if archive is not None and not archive.is_dir():
+        archive = None
+    allowed_pages = set()
+    for section in ("front_matter", "back_matter"):
+        for item in structure.get(section) or []:
+            if not isinstance(item, dict) or item.get("keep") is not True:
+                continue
+            start, end = item.get("page_start"), item.get("page_end")
+            if not _is_int_value(start) or not _is_int_value(end) or end < start:
+                continue
+            allowed_pages.update(range(start, end + 1))
+    for item in structure.get("noise_ranges") or []:
+        if isinstance(item, dict) and isinstance(item.get("pages"), list):
+            allowed_pages.difference_update(item["pages"])
+    if not allowed_pages:
+        return 0
+    current_sources = {block.get("source_id") for block in popo_blocks
+                       if isinstance(block, dict) and isinstance(block.get("source_id"), str)
+                       and block.get("source_id")}
+    removed = []
+    removed_receipts = {}
+    seen = set()
+    for block in popo_blocks:
+        if not isinstance(block, dict) or block.get("type") != "table":
+            continue
+        page = block.get("page")
+        source_id = block.get("source_id")
+        mark = block.get("render_as_image")
+        block_id = block.get("id")
+        if (block.get("source_label") != "table" or not isinstance(source_id, str)
+                or not _is_int_value(page) or page not in allowed_pages
+                or not isinstance(mark, dict) or mark.get("source") != "pdf_crop"):
+            continue
+        book, separator, index = source_id.rpartition(":")
+        if (not separator or book != workdir.name or not index.isdigit()
+                or not _is_int_value(block_id) or mark.get("primary_block_id") != block_id
+                or mark.get("block_ids") != [block_id] or mark.get("pages") != [page]
+                or not _popo_asset_path(mark, workdir)):
+            continue
+        key = (page, "table", int(index))
+        if key not in seen:
+            seen.add(key)
+            removed.append(key)
+    archive_paths = sorted(archive.glob("removed_blocks_*.jsonl")) if archive is not None else []
+    for path in archive_paths:
+        try:
+            records = [json.loads(line)
+                       for line in path.read_text(encoding="utf-8").splitlines()
+                       if line.strip()]
+        except (OSError, ValueError):
+            return 0
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("block"), dict):
+                return 0
+            block = record["block"]
+            block_type = block.get("type")
+            source_id = block.get("source_id")
+            page = block.get("page")
+            source_label = block.get("source_label")
+            textual = block_type in ("text", "title") and source_label in ("text", "code")
+            visual = block_type in ("image", "table") and source_label == block_type
+            if not (textual or visual):
+                continue
+            if not isinstance(source_id, str) or not _is_int_value(page) or page not in allowed_pages:
+                continue
+            book, separator, index = source_id.rpartition(":")
+            if not separator or book != workdir.name or not index.isdigit():
+                continue
+            if any(current == source_id or current.startswith(source_id + ".")
+                   for current in current_sources):
+                continue
+            key = (page, source_label, int(index))
+            if key not in seen:
+                seen.add(key)
+                removed.append(key)
+                removed_receipts[key] = block
+    suppressed = 0
+    for page, block_type, index in removed:
+        if block_type in ("text", "code"):
+            candidates = [
+                raw for raw in pages.get(page) or []
+                if (isinstance(raw, dict) and raw.get("_idx") == str(index)
+                    and raw.get("type") == block_type
+                    and _is_int_value(raw.get("page_idx"))
+                    and raw["page_idx"] == page - 1)
+            ]
+            if (len(candidates) != 1
+                    or not _removed_raw_text_matches(
+                        candidates[0], removed_receipts[(page, block_type, index)])):
+                continue
+            pages[page] = [raw for raw in pages[page] if raw is not candidates[0]]
+            suppressed += 1
+            continue
+        retained = []
+        found = False
+        for raw in pages.get(page) or []:
+            matches = (isinstance(raw, dict) and raw.get("_idx") == str(index)
+                       and raw.get("type") == block_type
+                       and _is_int_value(raw.get("page_idx"))
+                       and raw["page_idx"] == page - 1)
+            if matches:
+                if matches:
+                    found = True
+            else:
+                retained.append(raw)
+        if found:
+            pages[page] = retained
+            suppressed += 1
+    return suppressed
+
+
 def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
                                workdir: str = "") -> int:
     """前页/后页渲染文本优先采用 popo 已修正内容（A2/H6 缺口修复）。
@@ -2053,18 +2421,33 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
     popo 层修复的 OCR 错字/缺字/页码（如年譜 p307-310 掉首「一」、版权页 ○→〇）
     因此不会进入 EPUB 前/后页。这里按"同页 + 归一化 bbox 完全相同"把 popo 文本
     同步到 content_list 渲染块上：popo bbox 与 Stage1 bbox 同源（0..1 vs 0..1000），
-    精确匹配才动作；不新增/删除文本块、不改类型与图片/表格，失败方向=不动作。
+    精确匹配才动作。原footer仅在Popo已显式恢复为text、source_label仍为footer、
+    同页唯一bbox、原文相同，或source_id对应原索引且仅去除↘伪字符时按text渲染；无contd的恢复footer保留段界，不猜普通页脚角色，失败方向=不动作。
+    原ref_text仅接受同页唯一bbox、text且source_label=ref_text的Popo修正，
+    保留参考文献类型；重复位置或来源不一致不动作。
+    原page_footnote仅在同页唯一bbox、原始索引、原文均一致，且Popo为text、
+    source_label仍为page_footnote时恢复text；真实注文、来源不明或歧义不动作。
+    原page_number仅在相同证据、Popo的source_label=text且无续接声明时恢复text；
+    未恢复的页码、不同文字、来源或位置歧义不动作。
 
     阶段1 扩展（workdir 非空时）：popo-only 视觉块（image 块 / 表格图片兜底
     render_as_image）Stage1 content_list 里没有，需补进 pages 才能在前/后页
-    渲染（izuno p2 肖像在扉页区间即属此类）。只新增视觉块，不动既有块。
+    渲染（izuno p2 肖像在扉页区间即属此类）。新增视觉块之外，仅对当前运行
+    明确移除且未恢复，或已有合法真实图替代的唯一原始图／表／文字在渲染副本抑制回捞；缺账或歧义不动作。
 
     只在 structure 的 front/back matter 页范围生效（body 已走 popo 路径）。
 
     M1（task-26）窄修：若前/后页 popo 存在可渲染的整页级 image 块（bbox 覆盖
     页面 ≥90%），该页优先 popo-only 内容——过滤 content_list 同页 text/image
     重复项与局部碎片，并补回整页图 bbox 之外的真实文字；无整页图时行为不变。
+    嵌套 image_footnote 仅在父图id唯一、source_label均为image、source_id为父id＋数字fn后缀、
+    contd=-1、嵌套bbox在父图内或位于父图下沿之后且同页同bbox只有一个普通text原块时同步已审文本；父图／身份／位置歧义不动作。
+    bca_insert_text 的 text 合成块仅按 _bca_insert_anchor 保存的 before_id/after_id
+    对原块的关系插入，source index 只用于找到原块对应的页内原始块；保留 source_id 与
+    bbox=None。缺显式锚点、跨页、锚点歧义、原始索引缺失、身份重复或类型不符均不动作。
     """
+    from matter_text import apply_reviewed_text
+    reviewed_text = apply_reviewed_text(pages,popo_blocks,structure,workdir)
     ranges = []
     for key in ("front_matter", "back_matter"):
         for it in structure.get(key) or []:
@@ -2082,6 +2465,11 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
 
     def _in_ranges(pg: int) -> bool:
         return any(ps <= pg <= pe for ps, pe in ranges)
+
+    suppressed_removed = _suppress_superseded_raw_blocks(
+        pages, popo_blocks, structure, workdir)
+    if suppressed_removed:
+        logger.info("  原始块移除／替代后不回捞: %d 块", suppressed_removed)
 
     # M1：整页 popo image 页优先 popo-only 内容（先过滤 content_list 重复项，
     # 再补回整页图之外的 popo 真实文字；无整页图页完全不动）。
@@ -2106,7 +2494,7 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
     for block in popo_blocks:
         if not isinstance(block, dict):
             continue
-        if block.get("type") not in ("text", "title", "page_footnote"):
+        if block.get("type") not in ("text", "title", "page_footnote", "image_footnote"):
             continue
         page = block.get("page")
         if not isinstance(page, int) or isinstance(page, bool) or not _in_ranges(page):
@@ -2118,25 +2506,119 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
         if key is None:
             continue
         by_key.setdefault((page, key), []).append({
+            "id": block.get("id"),
             "content": content.strip(),
             "type": block.get("type"),
             "level": block.get("level"),
+            "source_label": block.get("source_label"),
+            "source_id": block.get("source_id"),
+            "contd": block.get("contd", -1),
+            "image": block.get("image", -1),
         })
 
-    changed = 0
+    def _valid_nested_image_footnote(item, page, key):
+        if item["type"] != "image_footnote" or item["source_label"] != "image":
+            return False
+        if item["contd"] != -1 or not _is_int_value(item["image"]):
+            return False
+        parents = [block for block in popo_blocks
+                   if isinstance(block, dict) and block.get("id") == item["image"]]
+        if len(parents) != 1:
+            return False
+        parent = parents[0]
+        if (parent.get("type") != "image" or parent.get("source_label") != "image"
+                or parent.get("page") != page):
+            return False
+        parent_source = parent.get("source_id")
+        source_id = item["source_id"]
+        if not isinstance(parent_source, str) or not isinstance(source_id, str):
+            return False
+        if not re.fullmatch(re.escape(parent_source) + r"\.fn\d+", source_id):
+            return False
+        parent_bbox = _bbox_key(parent.get("bbox"))
+        if parent_bbox is None:
+            return False
+        contained = (parent_bbox[0] <= key[0] and parent_bbox[1] <= key[1]
+                     and parent_bbox[2] >= key[2] and parent_bbox[3] >= key[3])
+        return contained or key[1] >= parent_bbox[3]
+
+    changed = reviewed_text
     retyped = 0
+    restored_footers = 0
+    corrected_non_notes = 0
+    restored_page_numbers = 0
     for (page, key), items in by_key.items():
         if len(items) != 1:
             continue  # 同 bbox 多块：不猜
         item = items[0]
         content = item["content"]
+        same_location = [candidate for candidate in pages.get(page, [])
+                         if isinstance(candidate, dict)
+                         and _bbox_key(candidate.get("bbox")) == key]
+        if any(candidate.get("type") == "ref_text" for candidate in same_location):
+            if (len(same_location) != 1 or item["type"] != "text"
+                    or item["source_label"] != "ref_text"):
+                continue
         for block in pages.get(page, []):
             if not isinstance(block, dict):
                 continue
-            if block.get("type") not in ("text", "paragraph", "title"):
+            if item["type"] == "image_footnote":
+                if (block.get("type") != "text" or len(same_location) != 1
+                        or not _valid_nested_image_footnote(item, page, key)):
+                    continue
+                if (block.get("text") or "").strip() != content:
+                    block["text"] = content
+                    changed += 1
+                continue
+            if block.get("type") == "page_footnote":
+                same_location = [candidate for candidate in pages.get(page, [])
+                                 if isinstance(candidate, dict)
+                                 and _bbox_key(candidate.get("bbox")) == key]
+                source_index = str(block.get("_idx") or "").strip()
+                if (item["type"] != "text" or item["source_label"] != "page_footnote"
+                        or len(same_location) != 1
+                        or (block.get("text") or "").strip() != content
+                        or not source_index.isdigit()
+                        or not str(item["source_id"] or "").endswith(":" + source_index)):
+                    continue
+                block["type"] = "text"
+                corrected_non_notes += 1
+                continue
+            if block.get("type") == "page_number":
+                source_index = str(block.get("_idx", "")).strip()
+                if (item["type"] != "text" or item["source_label"] != "text"
+                        or item["contd"] != -1 or len(same_location) != 1
+                        or not source_index.isdigit()
+                        or not str(item["source_id"] or "").endswith(":" + source_index)
+                        or (block.get("text") or "").strip() != content):
+                    continue
+                block["type"] = "text"
+                restored_page_numbers += 1
+                continue
+            if block.get("type") not in ("text", "paragraph", "title", "footer", "ref_text"):
                 continue
             if _bbox_key(block.get("bbox")) != key:
                 continue
+            if block.get("type") == "footer":
+                same_location = [candidate for candidate in pages.get(page, [])
+                                 if isinstance(candidate, dict)
+                                 and _bbox_key(candidate.get("bbox")) == key]
+                original_text = (block.get("text") or "").strip()
+                source_index = str(block.get("_idx") or "").strip()
+                pseudo_arrow_corrected = (
+                    source_index.isdigit()
+                    and str(item["source_id"] or "").endswith(":" + source_index)
+                    and "↘" in original_text
+                    and "".join(original_text.replace("↘", "").split())
+                    == "".join(content.split())
+                )
+                if (item["type"] != "text" or item["source_label"] != "footer"
+                        or len(same_location) != 1
+                        or (original_text != content and not pseudo_arrow_corrected)):
+                    continue
+                block["type"] = "text"
+                block["_restored_footer_boundary"] = item["contd"] == -1
+                restored_footers += 1
             if (block.get("text") or "").strip() != content:
                 block["text"] = content
                 changed += 1
@@ -2151,6 +2633,9 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
                 block["text_level"] = level
                 retyped += 1
     added_visual = _merge_popo_visual_blocks(pages, popo_blocks, ranges, workdir)
+    added_inserted_text = _merge_popo_insert_text_blocks(pages, popo_blocks, ranges)
+    if added_inserted_text:
+        logger.info(f"  前后页合成文本补入(popo_insert_text): {added_inserted_text} 块")
     if filtered_page_items:
         logger.info(f"  前后页整页图过滤(content_list): {filtered_page_items} 项"
                     f"（M1 重复标题/碎片；补回 popo 文字 {added_page_text} 块）")
@@ -2158,10 +2643,361 @@ def _prefer_popo_page_content(pages: dict, popo_blocks: list, structure: dict,
         logger.info(f"  前后页文本同步(popo): {changed} 块采用已修正内容")
     if retyped:
         logger.info(f"  前后页标题对齐(popo): {retyped} 块按 title 渲染")
+    if restored_footers:
+        logger.info(f"  前后页已恢复footer文字(popo): {restored_footers} 块按 text 渲染")
+    if corrected_non_notes:
+        logger.info(f"  前后页已核正文角色恢复(popo): {corrected_non_notes} 块由page_footnote回到text")
+    if restored_page_numbers:
+        logger.info(f"  前后页已核page_number文字恢复(popo): {restored_page_numbers} 块按text渲染")
     if added_visual:
         logger.info(f"  前后页图片/表格兜底补入(popo): {added_visual} 块")
-    return (changed + retyped + added_visual
-            + filtered_page_items + added_page_text)
+    return (changed + retyped + restored_footers + added_visual + added_inserted_text
+            + filtered_page_items + added_page_text + corrected_non_notes + restored_page_numbers)
+
+
+def _merge_page_parts(html_parts, part_blocks):
+    """按冒号缩进边界切组，组内沿用旧合并；对齐失败才走保守回退。"""
+    if len(html_parts) != len(part_blocks):
+        return _merge_broken_paragraphs("\n".join(html_parts))
+    merged = []
+    group = []
+    previous_text_block = None
+    total = 0
+    for html, block in zip(html_parts, part_blocks):
+        if (group and previous_text_block is not None
+                and block.get("type") in ("text", "list_item")):
+            previous_text = (previous_text_block.get("text")
+                             or previous_text_block.get("content") or "").strip()
+            if _colon_indented_boundary(
+                    previous_text, previous_text_block.get("bbox"), block.get("bbox")):
+                text, count = _merge_broken_paragraphs("\n".join(group))
+                if text:
+                    merged.append(text)
+                total += count
+                group = []
+        group.append(html)
+        if (block.get("type") in ("text", "list_item")
+                and (block.get("text") or block.get("content") or "").strip()):
+            previous_text_block = block
+        else:
+            previous_text_block = None
+    text, count = _merge_broken_paragraphs("\n".join(group))
+    if text:
+        merged.append(text)
+    total += count
+    return "\n".join(merged), total
+
+
+def _restore_geometric_caption_order(pages):
+    """Attach a below-image text block as its caption only with nested-note evidence."""
+    ordered = dict(pages)
+    for page, blocks in pages.items():
+        for index in range(len(blocks) - 1):
+            text_block, image_block = blocks[index], blocks[index + 1]
+            if text_block.get("type") != "text" or image_block.get("type") != "image":
+                continue
+            if not (text_block.get("text") or "").strip():
+                continue
+            notes = image_block.get("image_footnote")
+            if (not isinstance(notes, list)
+                    or not any(isinstance(note, str) and note.strip() for note in notes)):
+                continue
+            text_bbox = _norm_page_bbox(text_block.get("bbox"))
+            image_bbox = _norm_page_bbox(image_block.get("bbox"))
+            if text_bbox is None or image_bbox is None or text_bbox[1] < image_bbox[3]:
+                continue
+            reordered = list(blocks)
+            image_with_caption = dict(image_block)
+            captions = image_with_caption.get("image_caption")
+            captions = list(captions) if isinstance(captions, list) else []
+            captions.append(text_block["text"])
+            image_with_caption["image_caption"] = captions
+            reordered[index] = image_with_caption
+            del reordered[index + 1]
+            ordered[page] = reordered
+            break
+    return ordered
+
+
+def _restore_popo_caption_order(popo_blocks):
+    """Use narrow same-page evidence; image-first views also need source order."""
+    ordered = list(popo_blocks)
+    seen_pages = set()
+
+    def source_location(block):
+        source_id = block.get("source_id")
+        if not isinstance(source_id, str):
+            return None
+        prefix, separator, index = source_id.rpartition(":")
+        if not separator or not prefix or not index.isdigit():
+            return None
+        return prefix, int(index)
+
+    for index in range(len(ordered) - 1):
+        text_block, image_block = ordered[index], ordered[index + 1]
+        caption_position = index
+        if text_block.get("type") == "image" and image_block.get("type") == "text":
+            text_block, image_block = image_block, text_block
+            caption_position = index + 1
+            text_source = source_location(text_block)
+            image_source = source_location(image_block)
+            if (text_source is None or image_source is None
+                    or text_source[0] != image_source[0]
+                    or image_source[1] != text_source[1] + 1):
+                continue
+        page = image_block.get("page")
+        if (page != text_block.get("page") or page in seen_pages
+                or text_block.get("type") != "text" or image_block.get("type") != "image"):
+            continue
+        if not isinstance(text_block.get("content"), str) or not text_block["content"].strip():
+            continue
+        if text_block.get("contd", -1) >= 0 or not _is_int_value(image_block.get("id")):
+            continue
+        if not any(block.get("type") == "image_footnote" and block.get("image") == image_block["id"]
+                   for block in ordered):
+            continue
+        text_bbox = _norm_page_bbox(text_block.get("bbox"))
+        image_bbox = _norm_page_bbox(image_block.get("bbox"))
+        if text_bbox is None or image_bbox is None or text_bbox[1] < image_bbox[3]:
+            continue
+        caption = dict(text_block)
+        caption["type"] = "image_caption"
+        caption["image"] = image_block["id"]
+        ordered[caption_position] = caption
+        seen_pages.add(page)
+    return ordered
+
+
+def _suppress_merged_note_heading_lines(pages, popo_blocks):
+    """Keep a merged heading once when a raw text line is only its exact suffix."""
+    source_indices = set()
+    for block in popo_blocks:
+        match = re.search(r":(\d+)(?:\.fn\d+)?$", str(block.get("source_id", "")))
+        if match:
+            source_indices.add(match.group(1))
+    ordered = {}
+    for page, blocks in pages.items():
+        kept = []
+        previous = None
+        for block in blocks:
+            text = (block.get("text") or "").strip()
+            index = str(block.get("_idx", ""))
+            if (previous is not None and previous.get("type") == "title"
+                    and block.get("type") in ("text", "paragraph")
+                    and text and index and index not in source_indices):
+                heading = _normalize(previous.get("text") or "")
+                suffix = _normalize(text)
+                if heading != suffix and heading.endswith(suffix):
+                    continue
+            kept.append(block)
+            if text:
+                previous = block
+        ordered[page] = kept
+    return ordered
+
+
+def _suppress_merged_note_continuations(pages, popo_blocks):
+    """Suppress only an exact raw suffix already merged into a Popo endnote."""
+    source_indices = set()
+    note_texts = []
+    for block in popo_blocks:
+        match = re.search(r":(\d+)(?:\.fn\d+)?$", str(block.get("source_id", "")))
+        if match:
+            source_indices.add(match.group(1))
+        if block.get("type") in ("page_footnote", "text") and isinstance(block.get("content"), str):
+            note_texts.append((block.get("page"), block["content"].rstrip()))
+    ordered = {}
+    for page, blocks in pages.items():
+        kept = []
+        for block in blocks:
+            index = str(block.get("_idx", ""))
+            text = (block.get("text") or block.get("content") or "").strip()
+            if (block.get("type") not in ("text", "ref_text", "page_footnote") or not index
+                    or index in source_indices or not text):
+                kept.append(block)
+                continue
+            merged = any(note_page <= page <= note_page + 1
+                         and note_text != text and note_text.endswith(text)
+                         for note_page, note_text in note_texts)
+            if not merged:
+                kept.append(block)
+        ordered[page] = kept
+    return ordered
+
+
+def _ref_text_contd_continuations(blocks):
+    by_id = {block.get("id"): block for block in blocks
+             if _is_int(block.get("id"))}
+    continuations = {}
+    for source in blocks:
+        if source.get("type") != "text" or source.get("source_label") != "ref_text":
+            continue
+        target_id = source.get("contd", -1)
+        if not _is_int(target_id) or target_id < 0:
+            continue
+        target = by_id.get(target_id)
+        if (target is None or target.get("type") != "text"
+                or target.get("source_label") != "ref_text"):
+            continue
+        if not _is_int(source.get("page")) or not _is_int(target.get("page")):
+            continue
+        if target["page"] != source["page"] + 1 or target_id != source["id"] + 1:
+            continue
+        continuations[source["id"]] = target
+    return continuations
+
+
+def _merge_verified_raw_note_continuations(pages, popo_blocks, deferred_note_ids=None,
+                                           continuations=None):
+    if continuations is None:
+        continuations = _footnote_contd_continuations(
+            popo_blocks, deferred_note_ids, allow_numbered_text=True)
+    if not continuations:
+        return pages
+    raw_by_index = {}
+    for page, blocks in pages.items():
+        for block in blocks:
+            index = str(block.get("_idx", ""))
+            if not index:
+                continue
+            raw_by_index[index] = None if index in raw_by_index else (page, block)
+    merged = {}
+    consumed = set()
+    for source in popo_blocks:
+        target = continuations.get(source.get("id"))
+        if target is None or target.get("id") in (deferred_note_ids or set()):
+            continue
+        source_match = re.search(r":(\d+)(?:\.fn\d+)?$", str(source.get("source_id", "")))
+        target_match = re.search(r":(\d+)(?:\.fn\d+)?$", str(target.get("source_id", "")))
+        if not source_match or not target_match:
+            continue
+        source_index, target_index = source_match.group(1), target_match.group(1)
+        source_raw = raw_by_index.get(source_index)
+        target_raw = raw_by_index.get(target_index)
+        if source_raw is None or target_raw is None:
+            continue
+        source_page, source_block = source_raw
+        target_page, target_block = target_raw
+        if (source_page != source.get("page") or target_page != target.get("page")
+                or source_block.get("type") not in ("page_footnote", "ref_text", "text")
+                or target_block.get("type") not in ("text", "ref_text", "page_footnote")):
+            continue
+        if source_block.get("type") == "text" and source.get("type") != "text":
+            continue
+        source_text = (source_block.get("text") or "").strip()
+        target_text = (target_block.get("text") or "").strip()
+        if (not source_text or not target_text
+                or source_index in merged or source_index in consumed
+                or target_index in merged or target_index in consumed):
+            continue
+        merged[source_index] = dict(source_block, text=_dehyphen_join(source_text, target_text))
+        consumed.add(target_index)
+    if not merged:
+        return pages
+    ordered = {}
+    for page, blocks in pages.items():
+        kept = []
+        for block in blocks:
+            index = str(block.get("_idx", ""))
+            if index in consumed:
+                continue
+            kept.append(merged.get(index, block))
+        ordered[page] = kept
+    return ordered
+
+
+def _matter_label_key(text: str) -> str:
+    return "".join(_visible_text(str(text or "")).split()).casefold()
+
+
+def _same_matter_label(first: str, second: str) -> bool:
+    left, right = _matter_label_key(first), _matter_label_key(second)
+    return bool(left) and left == right
+
+
+def _explicit_toc_source_title(matter: dict, blocks: list) -> str | None:
+    """显式toc取首个有层级源标题；非ASCII还须与角色label压白同文。"""
+    if matter.get("type") != "toc":
+        return None
+    try:
+        start, end = int(matter.get("page_start")), int(matter.get("page_end"))
+    except (TypeError, ValueError):
+        return None
+    candidates = [b for b in blocks if isinstance(b, dict)
+                  and start <= (b.get("page") if b.get("page") is not None
+                                else b.get("page_idx", -1) + 1) <= end]
+    for block in candidates:
+        text = str(block.get("content") or block.get("text") or "").strip()
+        if not text:
+            continue
+        level = block.get("title_level", block.get("text_level"))
+        if block.get("type") not in ("text", "paragraph") or level != 2:
+            return None
+        if text == "CONTENTS" and text.isascii():
+            return text
+        if not text.isascii() and _same_matter_label(text, matter.get("label")):
+            return text
+        return None
+    return None
+
+
+def _promote_matter_source_title(body: str, source_title: str = None) -> str:
+    if not source_title:
+        return body
+    first = re.match(r'(\s*)<p(?: class="index-lines")?>(.*?)</p>', body, re.S)
+    if (first and not re.search(r"[<>]", first.group(2))
+            and _visible_text(first.group(2)).strip() == source_title):
+        return (body[:first.start()] + first.group(1)
+                + f"<h2>{source_title}</h2>" + body[first.end():])
+    return body
+
+
+_MATTER_ROLE_LABELS_EN = {"copyright": "Copyright", "dedication": "Dedication"}
+
+
+def _matter_display_label(label: str, body: str, language: str = None,
+                          source_title: str = None, matter_type: str = None) -> str:
+    """英文书的纯ASCII页首源标题优先于中文角色label；其它形状保持原label。"""
+    if language != "en" or not re.search(r"[\u4e00-\u9fff]", str(label)):
+        return label
+    if source_title:
+        first = re.match(r'\s*<(h[1-6]|p)(?: class="index-lines")?>(.*?)</\1>', body, re.S)
+        if (first and not re.search(r"[<>]", first.group(2))
+                and _visible_text(first.group(2)).strip() == source_title):
+            return source_title
+        return label
+    first = re.match(r"\s*<h([1-6])>(.*?)</h\1>", body, re.S)
+    if not first or re.search(r"[<>]", first.group(2)):
+        return _MATTER_ROLE_LABELS_EN.get(matter_type, label)
+    source_title = _visible_text(first.group(2)).strip()
+    if source_title and source_title.isascii():
+        return source_title
+    return _MATTER_ROLE_LABELS_EN.get(matter_type, label)
+
+
+def _matter_content_with_label(label: str, body: str,
+                               source_title: str = None,
+                               matter_type: str = None) -> str:
+    body = _promote_matter_source_title(body, source_title)
+    """Avoid a synthetic duplicate only for an exact, leading source heading.
+
+    Keep source HTML and nav labels intact. Attributes, earlier content, or any
+    mismatch retain the existing synthetic heading rather than guessing CSS.
+    显式toc的源标题须有层级证据且与角色label压白同文；其它matter保持原匹配。
+    """
+    first = re.match(r"\s*<h([1-6])>(.*?)</h\1>", body, re.S)
+    if first:
+        first_text = _visible_text(first.group(2))
+        label_text = _visible_text(str(label))
+        same_label = first_text == label_text
+        if matter_type == "toc" and source_title:
+            same_label = same_label or (
+                first_text == source_title
+                and _same_matter_label(first_text, label_text))
+        if (not re.search(r"[<>]", first.group(2) + str(label))
+                and label_text and same_label):
+            return body
+    return f"<h1>{label}</h1>\n" + body
 
 
 def _render_pages_html(
@@ -2175,6 +3011,10 @@ def _render_pages_html(
     merge: bool = True,
     workdir: str = "",
     binding_state: dict = None,
+    preserve_notes_order: bool = False,
+    popo_blocks: list = None,
+    preserve_index_lines: bool = False,
+    preserve_bibliography_contd: bool = False,
 ) -> str:
     """渲染指定页码范围的纯内容（无标题覆写，用于前页/后页/分隔页）。
 
@@ -2186,25 +3026,46 @@ def _render_pages_html(
     命中），前页/分隔页引言为前言散文，正常合并。
 
     binding_state：脚注 binding 渲染状态（可选）。None = 旧行为逐字节不变；
-    非 None 时走 _render_pages_html_bound（binding 注文在 marker 处渲染一次）。"""
+    非 None 时走 _render_pages_html_bound（binding 注文在 marker 处渲染一次）。
+    preserve_index_lines：显式索引后页保留原始换行；显式印刷目次前页在merge路径
+    按普通来源块设置合并硬边界，不按内容猜条目。
+    preserve_bibliography_contd：仅书目按已声明的ref_text续段合并渲染视图，不启用普通自动合并。"""
+    if preserve_bibliography_contd:
+        pages = _merge_verified_raw_note_continuations(
+            pages, popo_blocks or [],
+            continuations=_ref_text_contd_continuations(popo_blocks or []))
+    if preserve_notes_order:
+        pages = _suppress_merged_note_heading_lines(pages, popo_blocks or [])
+        pages = _suppress_merged_note_continuations(pages, popo_blocks or [])
+        pages = _merge_verified_raw_note_continuations(
+            pages, popo_blocks or [],
+            binding_state["deferred_note_ids"] if binding_state else None)
+    pages = _restore_geometric_caption_order(pages)
     if binding_state is not None:
         return _render_pages_html_bound(
             page_start, page_end, pages, images_dir, noise_pages,
-            chinese_punct, translations, merge, workdir, binding_state)
+            chinese_punct, translations, merge, workdir, binding_state,
+            preserve_notes_order, preserve_index_lines)
     html_parts = []
+    part_blocks = []
     footnote_parts = []
     for pn in range(page_start, page_end + 1):
         if pn in noise_pages:
             continue
-        for block in pages.get(pn, []):
+        for block in sorted(pages.get(pn, []), key=lambda item: not item.get('_matter_header_first')):
             btype = block.get("type", "")
             # 前后页页脚注：以前被当噪音整块丢弃（FIXLOG 069 / P5）；
             # 现在收集起来在本页范围末尾按注文渲染（内容不丢、不造悬空链接）。
             if btype == "page_footnote":
                 rendered_fn = _render_page_footnote_html(
-                    block, chinese_punct, translations)
+                    block, chinese_punct, translations,
+                    preserve_source=preserve_notes_order)
                 if rendered_fn:
-                    footnote_parts.append(rendered_fn)
+                    if preserve_notes_order:
+                        html_parts.append(rendered_fn)
+                        part_blocks.append(block)
+                    else:
+                        footnote_parts.append(rendered_fn)
                 continue
             # 前页/后页中跳过 title 块（直接渲染为段落）
             if btype == "title":
@@ -2213,15 +3074,23 @@ def _render_pages_html(
                     level = block.get("text_level", 0) or 1
                     tag = f"h{min(level + 1, 4)}"
                     html_parts.append(f"<{tag}>{_convert_latex_sup(text)}</{tag}>")
+                    part_blocks.append(block)
                 continue
             rendered = _render_block_to_html(block, images_dir, chinese_punct,
                                              translations, workdir)
+            if (preserve_index_lines and btype in ("text", "paragraph")
+                    and (merge or "\n" in (block.get("text") or ""))
+                    and rendered.startswith("<p>")):
+                rendered = rendered.replace("<p>", '<p class="index-lines">', 1)
+            if block.get("_restored_footer_boundary") and rendered.startswith("<p>"):
+                rendered = rendered.replace("<p>", '<p class="no_indent">', 1)
             if rendered:
                 html_parts.append(rendered)
+                part_blocks.append(block)
     if not merge:
         result = "\n".join(html_parts)
     else:
-        result, n_merged = _merge_broken_paragraphs("\n".join(html_parts))
+        result, n_merged = _merge_page_parts(html_parts, part_blocks)
         if n_merged:
             logger.info(f"  断段合并(前后页): {n_merged} 处")
     if footnote_parts:
@@ -2234,7 +3103,9 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
                              images_dir: str, noise_pages: set,
                              chinese_punct: bool, translations: dict,
                              merge: bool, workdir: str,
-                             state: dict) -> str:
+                             state: dict,
+                             preserve_notes_order: bool = False,
+                             preserve_index_lines: bool = False) -> str:
     """_render_pages_html 的 binding 消费路径（前页/后页/分隔页）。
 
     与旧路径差别只在：marker 块按 binding 生成 noteref；绑定注文在 marker 所在
@@ -2243,6 +3114,7 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
     """
     call_id = _bind_next_call(state)
     html_parts = []
+    part_blocks = []
     plain_footnotes = []   # 未被 binding 消费的页脚注块（旧口径渲染）
     claimed_notes = []     # 本文件认领的绑定注文（按首次认领顺序）
 
@@ -2297,7 +3169,7 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
     for pn in range(page_start, page_end + 1):
         if pn in noise_pages:
             continue
-        for block in pages.get(pn, []):
+        for block in sorted(pages.get(pn, []), key=lambda item: not item.get('_matter_header_first')):
             btype = block.get("type", "")
             if btype == "page_footnote":
                 block_id = block.get("_popo_id")
@@ -2307,7 +3179,14 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
                 if (_normalize(block.get("text") or "")
                         in state["deferred_texts"]):
                     continue        # bbox 没对上但文本=绑定注文：抑制防重复
-                plain_footnotes.append(block)
+                if preserve_notes_order:
+                    rendered_fn = _render_page_footnote_html(
+                        block, chinese_punct, translations, preserve_source=True)
+                    if rendered_fn:
+                        html_parts.append(rendered_fn)
+                        part_blocks.append(block)
+                else:
+                    plain_footnotes.append(block)
                 continue
             if btype == "title":
                 text = (_translation_of(block, translations)
@@ -2317,16 +3196,24 @@ def _render_pages_html_bound(page_start: int, page_end: int, pages: dict,
                     tag = f"h{min(level + 1, 4)}"
                     rendered = claim(_convert_latex_sup(text), block)
                     html_parts.append(f"<{tag}>{rendered}</{tag}>")
+                    part_blocks.append(block)
                 continue
             rendered = _render_block_to_html(block, images_dir, chinese_punct,
                                              translations, workdir)
+            if (preserve_index_lines and btype in ("text", "paragraph")
+                    and (merge or "\n" in (block.get("text") or ""))
+                    and rendered.startswith("<p>")):
+                rendered = rendered.replace("<p>", '<p class="index-lines">', 1)
+            if block.get("_restored_footer_boundary") and rendered.startswith("<p>"):
+                rendered = rendered.replace("<p>", '<p class="no_indent">', 1)
             if rendered:
                 html_parts.append(claim(rendered, block))
+                part_blocks.append(block)
 
     if not merge:
         result = "\n".join(html_parts)
     else:
-        result, n_merged = _merge_broken_paragraphs("\n".join(html_parts))
+        result, n_merged = _merge_page_parts(html_parts, part_blocks)
         if n_merged:
             logger.info(f"  断段合并(前后页): {n_merged} 处")
     footnote_parts = []
@@ -2381,10 +3268,84 @@ def _body_range(structure: dict, total_pages: int) -> tuple:
     return start, max(end, start)
 
 
+def _footnote_contd_continuations(blocks, deferred_note_ids=None, allow_numbered_text=False):
+    deferred = deferred_note_ids or set()
+    by_id = {block.get("id"): block for block in blocks
+             if _is_int(block.get("id"))}
+    continuations = {}
+    for source in blocks:
+        if (source.get("type") != "page_footnote"
+                and not (allow_numbered_text and source.get("type") == "text"
+                         and _fn_marker_of(source.get("content")))) \
+                or source.get("id") in deferred:
+            continue
+        target_id = source.get("contd", -1)
+        if not _is_int(target_id) or target_id < 0:
+            continue
+        target = by_id.get(target_id)
+        if target is None or target.get("type") != "text":
+            continue
+        if not _is_int(source.get("page")) or not _is_int(target.get("page")):
+            continue
+        if target["page"] != source["page"] + 1 or target_id != source["id"] + 1:
+            continue
+        from popo.inference import merge_rules
+        if not merge_rules(source.get("content"), target.get("content")):
+            continue
+        target_text = (target.get("content") or "").lstrip()
+        if (target_text[:1].isupper()
+                and not (_has_unclosed_quote(source.get("content") or "")
+                         or re.search(r"\bthe$", (source.get("content") or "").rstrip(), re.I))):
+            continue
+        if _fn_marker_of(target.get("content")):
+            continue
+        continuations[source["id"]] = target
+    return continuations
+
+
+def _contd_following_text(blocks, index, contd_targets):
+    for block in blocks[index + 1:]:
+        btype = block.get("type", "text")
+        if btype in ("page_footnote", "image_caption", "table_caption",
+                     "image_footnote", "table_footnote"):
+            continue
+        if btype == "table" or (btype == "title" and block.get("level", -1) > 0):
+            return ""
+        text = (block.get("content") or "").strip()
+        if text:
+            return text if block.get("id") in contd_targets else ""
+    return ""
+
+
+def _contd_inline_image_ok(open_para, target_text):
+    if not open_para or not target_text:
+        return False
+    text = _visible_text(open_para).rstrip()
+    following = _visible_text(target_text).lstrip()
+    if not text or text.endswith("-"):
+        return False
+    abbreviated_word = (
+        text.endswith(("（周）", "(周)"))
+        and following.startswith("礼")
+        and not _SENTENCE_END.search(re.sub(r"[（(]周[）)]$", "", text).rstrip())
+    )
+    if abbreviated_word:
+        return True
+    if _SENTENCE_END.search(text):
+        return False
+    return _should_merge(open_para, target_text)
+
+
 def _dehyphen_join(left: str, right: str) -> str:
     """跨页段落拼接：处理英文断词连字符与词间空格"""
     if left.endswith("-") and right[:1].isascii() and right[:1].isalpha():
         return left[:-1] + right
+    if left.endswith("?") and right[:1].isascii() and right[:1].isalpha():
+        return left + " " + right
+    if (_NUMERIC_SUP_JOIN_END.search(left)
+            and _visible_text(right)[:1].isascii()
+            and _visible_text(right)[:1].isalpha()):
+        return left + " " + right.lstrip()
     if left and right:
         # 两边都是 ASCII 字母/数字 → 补空格；含 CJK → 直接连
         if (left[-1].isascii() and left[-1].isalnum()
@@ -2453,6 +3414,18 @@ def _escape_html_text(s: str) -> str:
     return (s.replace("&", "&amp;").replace("<", "&lt;")
              .replace(">", "&gt;"))
 
+
+_POPO_INLINE_TAG_RE = re.compile(
+    r'(<div class="mineru-algorithm" style="white-space: pre-wrap; font-family:monospace;">.*?</div>|</?(?:sup|sub)>)',
+    re.S,
+)
+
+
+def _escape_popo_text(s: str) -> str:
+    parts = _POPO_INLINE_TAG_RE.split(_html.unescape(s))
+    return "".join(part if index % 2 else _escape_html_text(part)
+                   for index, part in enumerate(parts))
+
 # XML 属性值里非法的 C0 控制字符（写侧契约不校验 group 内容；坏字符
 # 会毁掉整章 XHTML，失败方向=剥掉坏字符继续渲染，不丢行内容）
 _CTRL_ATTR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -2506,6 +3479,78 @@ def _epigraph_ordered_lines(lines: list) -> list:
     return [lines[i] for i in order]
 
 
+def _indented_source_line_ids(blocks):
+    """返回有完整缩进单行组证据的块id；任一条件或显式contd缺失即不动作。"""
+    def geometry(block):
+        bbox = block.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            return None
+        try:
+            if any(isinstance(value, bool) for value in bbox):
+                return None
+            values = [float(value) for value in bbox]
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(value) for value in values):
+            return None
+        if any(abs(value) > 1.5 for value in values):
+            values = [value / 1000 for value in values]
+        if not all(0 <= value <= 1 for value in values):
+            return None
+        if values[0] > values[2] or values[1] > values[3]:
+            return None
+        return values
+
+    def line_geometry(block):
+        if (block.get("type") not in ("text", "paragraph")
+                or block.get("level", -1) > 0
+                or block.get("source_label", "text") not in ("text", "paragraph")
+                or not (block.get("content") or "").strip()):
+            return None
+        bbox = geometry(block)
+        if bbox is None or not 0.005 <= bbox[3] - bbox[1] <= 0.04:
+            return None
+        return bbox
+
+    result = set()
+    index = 0
+    while index < len(blocks):
+        bbox = line_geometry(blocks[index])
+        if bbox is None:
+            index += 1
+            continue
+        page = blocks[index].get("page")
+        end = index + 1
+        while end < len(blocks):
+            other = line_geometry(blocks[end])
+            previous = geometry(blocks[end - 1])
+            if (other is None or blocks[end].get("page") != page
+                    or abs(other[0] - bbox[0]) > 0.008
+                    or not 0 <= other[1] - previous[3] <= 0.06):
+                break
+            end += 1
+        run = blocks[index:end]
+        if len(run) >= 3 and all(block.get("contd", -1) == -1 for block in run):
+            boxes = [geometry(block) for block in run]
+            x0 = min(box[0] for box in boxes)
+            x1 = max(box[2] for box in boxes)
+            ids = [block.get("id") for block in run]
+            valid_ids = all(isinstance(block_id, int) and not isinstance(block_id, bool)
+                            for block_id in ids)
+            for neighbor in (blocks[index - 1] if index else None,
+                             blocks[end] if end < len(blocks) else None):
+                if (neighbor is None or neighbor.get("page") != page
+                        or neighbor.get("type") not in ("text", "paragraph")):
+                    continue
+                anchor = geometry(neighbor)
+                if (valid_ids and anchor is not None
+                        and anchor[0] <= x0 - 0.02 and anchor[2] >= x1 + 0.03):
+                    result.update(ids)
+                    break
+        index = end
+    return result
+
+
 def _render_popo_body(popo_blocks: list, content_list: list,
                       body_start: int, body_end: int,
                       chinese_punct: bool, default_title: str,
@@ -2514,7 +3559,13 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                       images_dir: str = "",
                       workdir: str = "",
                       binding_state: dict = None,
-                      footnote_bindings: dict = None) -> list:
+                      footnote_bindings: dict = None,
+                      heading_attachments: list = None,
+                      heading_diagnostics: list = None, note_section_scopes: dict = None,
+                      preserve_notes_order: bool = False,
+                      preserve_ref_text_blocks: bool = False,
+                      preserve_back_cover_blocks: bool = False,
+                      preserve_index_blocks: bool = False) -> list:
     """线性遍历 Popo 标注 blocks，按层级切成 编(divider)/章(chapter) 单元。
 
     返回 units 列表：
@@ -2523,9 +3574,11 @@ def _render_popo_body(popo_blocks: list, content_list: list,
 
     应用的 Popo 标注：
     - title + level → 编/章边界或章内子标题（h{level}，带锚点）
-    - contd → 跨页段落拼接（目标块并入上一段，不断开）
+    - source_label=header 的原始页眉不进入正文渲染；已锚定的 title 例外；
+      合法 heading_attachment 仍独立前置
+    - contd → 跨页段落拼接（目标块并入上一段；两个精确CIP首行标签不跨此关系）
     - table_merge → 跨页表格已合并（merge_cross_page_tables）
-    - image 关联 → caption/footnote 挂到所属图表下
+    - image 关联 → caption/footnote 挂到所属图表下；小幅Popo资产保留合法bbox宽度供TeX
     - 阶段1：image 块 asset（workdir 内相对路径）→ images/<文件名>；
       table 块 render_as_image → 整表输出图片（primary_block_id 处只渲染一次，
       同组其余块跳过；caption/footnote 按 block_ids 收齐，不丢内容）
@@ -2535,13 +3588,37 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     binding_state：跨 front/body/back 渲染调用共享的状态（由
     _prepare_footnote_bindings 构建；含"已渲染注文"与恢复用的 pending）。
     footnote_bindings：单测便利入口——传归一化 binding 时本函数自建局部 state。
+    note_section_scopes：build_units 提供的章末注节范围；命中单元的未绑定注文
+    在 MD/TeX 原位发射，普通同页脚注仍按旧末尾兜底。
+    preserve_notes_order：显式后页 Notes 的未绑定注文也按原位置与原编号发射；其中普通text来源的编号块不参与自动回捞合并，合法显式contd保持；
+    绑定注文与普通同页脚注的既有路径不变。
+    preserve_ref_text_blocks：显式bibliography中的ref_text不走自动规则合并；
+    显式contd的合法跨页续接和其他source_label不变；无contd的恢复footer不自动续接。
+    有完整同页缩进单行组证据时，不按ASCII逗号或英文小写续行自动合并；冒号、断引、显式contd及中文分号列表路径不变。
+    preserve_back_cover_blocks：显式封底后页保留文本源块边界，合法显式contd仍可合并。
+    preserve_index_blocks：显式索引的普通text源块不走自动回捞合并，合法显式contd保持。
+
     """
+    popo_blocks = _restore_popo_caption_order(popo_blocks)
     from popo.table_merge_utils import merge_cross_page_tables
     from popo.styles import (block_style, block_style_group,
                              style_is_grouped)
+    from heading_attachments import resolve_heading_attachments, heading_unit_levels
+
+    attachment_state = resolve_heading_attachments(
+        popo_blocks, heading_attachments, body_start, body_end, toc_entries, workdir,
+        footnote_bindings or ({"bindings": binding_state["bindings"]} if binding_state else None))
+    if heading_diagnostics is not None:
+        heading_diagnostics.extend(attachment_state["pending"])
+    for pending in attachment_state["pending"]:
+        logger.warning("heading_attachment pending: %s", pending["reason"])
+    heading_leads = attachment_state["by_target"]
 
     blocks = [b for b in popo_blocks
-              if body_start <= b.get("page", 0) <= body_end]
+              if body_start <= b.get("page", 0) <= body_end
+              and b.get("id") not in attachment_state["source_ids"]
+              and (b.get("source_label") != "header"
+                   or (b.get("type") == "title" and b.get("_anchored") is True))]
     blocks = merge_cross_page_tables(blocks)
 
     # 脚注 binding（可选）：只消费预校验通过的条目；无 binding 时全程不动作。
@@ -2550,7 +3627,11 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             footnote_bindings, popo_blocks, translations)
     bind_call_id = _bind_next_call(binding_state) if binding_state else 0
 
-    # contd 目标集合：id 在其中的块是上一段的跨页延续
+    # contd 目标集合：id 在其中的块是上一段的跨页延续；未解析关系不做自动拼接
+    contd_block_ids = {b.get("id") for b in blocks}
+    unresolved_contd_sources = {
+        b.get("id") for b in blocks
+        if b.get("contd", -1) >= 0 and b.get("contd") not in contd_block_ids}
     contd_targets = {b["contd"] for b in blocks if b.get("contd", -1) >= 0}
 
     # popo block id → MinerU 图片文件名（经 source_id 映射回 content_list）
@@ -2580,18 +3661,32 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         target = b.get("image", -1)
         text = _translation_of(b, translations) or text
         if btype in caption_types and target >= 0:
-            caption_map.setdefault(target, []).append(text)
+            caption_map.setdefault(target, []).append((b, text))
         elif btype in footnote_types and target >= 0:
             footnote_map.setdefault(target, []).append(text)
 
     def convert(text: str) -> str:
-        text = _convert_latex_sup(text)
+        text = _convert_latex_sup(_escape_popo_text(text))
         if chinese_punct:
             text = _convert_punctuation(text)
         return text
 
+    def _note_text_with_continuation(block):
+        text = (block.get("content") or "").strip()
+        if not text:
+            return ""
+        continuation = footnote_continuations.get(block.get("id"))
+        if continuation is None:
+            return text
+        continuation_text = _translation_of(continuation, translations) \
+            or (continuation.get("content") or "").strip()
+        return _dehyphen_join(text, continuation_text)
+
     # 页脚注收集：page → [{marker, text, claimed}]（type=page_footnote 的块）
     page_fn_map = {}
+    footnote_continuations = _footnote_contd_continuations(
+        blocks, binding_state["deferred_note_ids"] if binding_state else None)
+    contd_target_ids = {target["id"] for target in footnote_continuations.values()}
     n_bound_deferred = 0
     for b in blocks:
         if b.get("type") != "page_footnote":
@@ -2600,8 +3695,11 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             # binding 注文：到 marker 所在单元渲染一次（原位置抑制）
             n_bound_deferred += 1
             continue
-        t = (b.get("content") or "").strip()
+        t = _note_text_with_continuation(b)
         if not t:
+            continue
+        if ((preserve_notes_order or (note_section_scopes or {}).get(b.get("id")) == "chapter_end")
+                and not (binding_state and b.get("id") in binding_state["deferred_note_ids"])):
             continue
         page_fn_map.setdefault(b.get("page", 0), []).append({
             "marker": _fn_marker_of(t),
@@ -2609,6 +3707,8 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             "claimed": False, "id": None, "backlink": None,
         })
     n_page_footnotes = sum(len(v) for v in page_fn_map.values())
+    if footnote_continuations:
+        logger.info("  跨页注文续接并入: %d 处", len(footnote_continuations))
     if n_page_footnotes:
         logger.info(f"  页脚注: {n_page_footnotes} 条待锚定")
     if n_bound_deferred:
@@ -2617,21 +3717,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     # 层级 → spine/partition：优先用目录条目的用词形状（绝对真值），
     # 无目录信息时回退到正文顶层标题的用词启发式。
     # 注意：Popo 的 level 只有相对意义，不能假设绝对层级。
-    partition_level, spine_level = _spine_from_toc(toc_entries)
-    if spine_level is None:
-        title_levels = sorted({
-            b["level"] for b in blocks
-            if b.get("type") == "title" and b.get("level", -1) > 0
-        })
-        partition_level, spine_level = None, (title_levels[0] if title_levels else 1)
-        if len(title_levels) >= 2:
-            top_titles = [
-                (b.get("content") or "").strip() for b in blocks
-                if b.get("type") == "title" and b.get("level") == title_levels[0]
-            ]
-            n_hint = sum(1 for t in top_titles if _PARTITION_HINT.match(t))
-            if n_hint >= max(1, len(top_titles) // 2):
-                partition_level, spine_level = title_levels[0], title_levels[1]
+    partition_level, spine_level = heading_unit_levels(blocks, toc_entries)
     logger.info(
         f"  Popo 层级: partition={partition_level}, spine={spine_level}"
     )
@@ -2645,8 +3731,12 @@ def _render_popo_body(popo_blocks: list, content_list: list,
     cur = None
     open_para = None
     open_page = 0       # open_para 末段的页码（跨页/同页规则合并判定用）
+    open_source = None  # 最近文本块，区分当前断引与更早块的未闭合引号／括号
+    open_block_id = None  # 最近文本块id，未解析contd不得向后续自动拼接
+    open_footer_boundary = False
     open_chain = 0      # open_para 的规则合并链长（contd 标注合并不计）
     rule_merged = [0]   # 规则回捞合并计数（日志用）
+    source_line_ids = _indented_source_line_ids(blocks)
     toc_lookup = _build_toc_lookup(toc_entries)
     prev_unit_key = None  # 上一个编/章单元的归一化标题（查重）
     fn_counter = [0]      # 脚注序号（legacy 无 binding：沿用旧局部编号）
@@ -2661,12 +3751,53 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         return fn_counter[0]
 
     def _similar(a, b):
-        """相邻单元标题判重：去标点/大小写后互为包含视为同一编/章
+        """相邻单元标题判重：归一化相同，或双侧均多字符且互为包含
         （'4 Karen's Story' vs '4. Karen's Story' 仅标点之差——
-        病例 Feeling Great 跨页近似重复双双进 nav）"""
+        病例 Feeling Great 跨页近似重复双双进 nav）；单侧单字符不吞章。
+        可识别且不同的章号不按包含判重，避免整十章被下一章吞并。"""
+        def _chapter_number(text):
+            s = (text or "").strip().casefold()
+            match = re.match(r"^chapter\s*([a-z]+(?:-[a-z]+)?|\d+)\b", s)
+            if match:
+                token = match.group(1)
+                if token.isdigit():
+                    return int(token)
+                values = {
+                    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+                    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+                    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+                    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+                    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+                    "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+                    "ninety": 90,
+                }
+                parts = token.split("-")
+                if len(parts) == 1:
+                    return values.get(token)
+                if len(parts) == 2 and parts[0] in values and parts[1] in values:
+                    return values[parts[0]] + values[parts[1]]
+                return None
+            match = re.match(r"^第?([零〇一二三四五六七八九十两]+)(?:章)?", s)
+            if not match:
+                return None
+            token = match.group(1)
+            digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+                      "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+            if token in digits:
+                return digits[token]
+            if token.count("十") == 1:
+                left, right = token.split("十")
+                if (not left or left in digits) and (not right or right in digits):
+                    return digits.get(left, 1) * 10 + digits.get(right, 0)
+            return None
+        a_number, b_number = _chapter_number(a), _chapter_number(b)
+        if a_number is not None and b_number is not None and a_number != b_number:
+            return False
         def _k(s):
             return re.sub(r"[^\w一-鿿]", "", s or "").casefold()
         a, b = _k(a), _k(b)
+        if min(len(a), len(b)) == 1:
+            return a == b
         return a and b and (a in b or b in a)
 
     def claim_footnotes(seg: str, page: int) -> str:
@@ -2805,13 +3936,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             return
         items = []
         for fn in fns:
-            # 脚注正文自带的编号剥掉（含 $^{a}$ 形式），避免与链接编号重复
-            fn_text = fn["text"]
-            if fn.get("marker"):
-                for pref in (f'$^{{{fn["marker"]}}}$', fn["marker"]):
-                    if fn_text.startswith(pref):
-                        fn_text = fn_text[len(pref):].lstrip(" .、．")
-                        break
+            fn_text = _strip_note_marker_prefix(fn["text"], fn.get("marker"))
             if fn.get("backlinks"):
                 # binding 注文：每个 marker 一条回链（同一注文只渲染一次）
                 back = "".join(
@@ -2823,7 +3948,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 back = (f'<a href="#{fn["backlink"]}">{fn["marker"] or "※"}</a> ')
                 fid = f' id="fn_{fn["id"]}"'
             else:
-                back = f'{fn["marker"] or "※"} '
+                back = f'{fn["marker"]} ' if fn["marker"] else ""
                 fid = ""
             items.append(
                 f'<p class="footnote"{fid}>{back}{_mathmlify(convert(fn_text))}</p>')
@@ -2832,11 +3957,18 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         cur["fn_list"] = []
 
     def flush_para():
-        nonlocal open_para, open_page, open_chain
+        nonlocal open_para, open_page, open_source, open_chain, pending_decorations
+        nonlocal open_block_id, open_footer_boundary
         if open_para and cur is not None:
             cur["parts"].append(f"<p>{open_para}</p>")
+        if cur is not None and pending_decorations:
+            cur["parts"].extend(pending_decorations)
+            pending_decorations.clear()
         open_para = None
         open_page = 0
+        open_source = None
+        open_block_id = None
+        open_footer_boundary = False
         open_chain = 0
 
     def ensure_unit():
@@ -2900,11 +4032,17 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         seg = claim_footnotes(seg, b.get("page", 0))
         return _mathmlify(seg)
 
-    for b in blocks:
+    pending_decorations = []
+    for block_index, b in enumerate(blocks):
+        if b.get("id") in contd_target_ids:
+            continue
         btype = b.get("type", "text")
         text = (b.get("content") or "").strip()
         level = b.get("level", -1)
         last_page = b.get("page", last_page)
+        if (note_section_scopes or {}).get(b.get("id")) == "chapter_end":
+            ensure_unit()
+            cur["notes_in_place"] = True
 
         # ── 风格通道：连续同 (style, group) 文本块 → 一个容器 ──
         # 先按原逻辑收束 open_para；组被打断（不同键/标题/图片/表格/
@@ -2942,6 +4080,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 # 判重误并进该章——章被改名、真分区页消失（BAC ch14 实测；
                 # 与病例 022 的章分支同 kind 约束同构，此处补上 divider 侧）
                 if cur is not None and cur["kind"] == "divider" \
+                        and b.get("id") not in heading_leads \
                         and _similar(dkey, prev_unit_key):
                     # 相似分隔页（如 '权利变动' 与 '第四编'）→ 合并进当前单元
                     if len(dkey) > len(prev_unit_key) or _PARTITION_HINT.match(display):
@@ -2960,6 +4099,7 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                 # 章仅一词重合，跨 kind 的包含判重会把分区首章吞进分区页
                 # （病例 022，CM 四个 Part 的首章全被吞）
                 if cur is not None and cur["kind"] == "chapter" \
+                        and b.get("id") not in heading_leads \
                         and _similar(dkey, prev_unit_key):
                     # 重复/相似章标题（章题页重复、分隔页碎片）→ 不新开章
                     if len(dkey) > len(prev_unit_key) or _PARTITION_HINT.match(display):
@@ -2991,10 +4131,28 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                             cur["subs"][-1][0] == rel
                             and _similar(_normalize(cur["subs"][-1][1]), dkey)):
                         cur["subs"].append((rel, display, anchor))
+            if b.get("id") in heading_leads:
+                lead = heading_leads[b["id"]]
+                lead_text = _translation_of(lead, translations) or lead["content"]
+                cur["heading_lead"] = {
+                    "block_id": lead["id"], "source_id": lead["source_id"],
+                    "target_block_id": b["id"], "text": lead_text,
+                    "html": _mathmlify(convert(_escape_html_text(lead_text))),
+                }
             continue
 
-        # ── 页脚注：收集待锚定，章末尾注统一渲染 ──
+        # ── 页脚注：章末范围原位输出；其余收集待锚定，章末统一渲染 ──
         if btype == "page_footnote":
+            if ((preserve_notes_order or (note_section_scopes or {}).get(b.get("id")) == "chapter_end")
+                    and not (binding_state and b.get("id") in binding_state["deferred_note_ids"])):
+                ensure_unit()
+                flush_para()
+                render_block = dict(b)
+                render_block["text"] = _note_text_with_continuation(b)
+                rendered_fn = _render_page_footnote_html(
+                    render_block, chinese_punct, translations, preserve_source=True)
+                if rendered_fn:
+                    cur["parts"].append(rendered_fn)
             continue
 
         # ── 图表标题/脚注：已关联的跳过（随视觉块渲染），孤儿按段落渲染 ──
@@ -3007,7 +4165,6 @@ def _render_popo_body(popo_blocks: list, content_list: list,
 
         # ── 图片 ──
         elif btype == "image":
-            flush_para()
             ensure_unit()
             # 阶段1：popo 注入的图片块优先用 asset（workdir 内相对路径）；
             # 旧路径仍用 source_id -> content_list 的 img_path。
@@ -3016,18 +4173,40 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                         else img_lookup.get(b["id"], ""))
             size_dir = (str(Path(asset_path).parent) if asset_path
                         else images_dir)
-            html = ""
+            image_html = ""
             if img_name:
                 caps = caption_map.get(b["id"], [])
-                alt = caps[0] if caps else ""
-                html += (f'<img src="images/{img_name}" alt="{convert(alt)}"'
-                         f'{_img_size_attr(size_dir, img_name)}/>')
-            for cap in caption_map.get(b["id"], []):
-                html += f'<p class="caption"><small>{_mathmlify(convert(cap))}</small></p>'
+                alt = caps[0][1] if caps else ""
+                image_html += f'<img src="images/{img_name}" alt="{_escape_attr(_html.unescape(convert(alt)))}"'
+                bbox = b.get("bbox")
+                if (asset_path and isinstance(bbox, (list, tuple)) and len(bbox) == 4
+                        and all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                                and 0 <= value <= 1 for value in bbox)):
+                    width_fraction = bbox[2] - bbox[0]
+                    if 0 < width_fraction <= 0.25:
+                        image_html += f' data-popo-width-frac="{width_fraction:.6f}"'
+                image_html += (
+                               f'{_img_size_attr(size_dir, img_name)}/>')
+            decoration = []
+            inline_decoration = []
+            footnote_decoration = []
+            for caption_block, cap in caption_map.get(b["id"], []):
+                caption_html = _mathmlify(claim_binding(convert(cap), caption_block, cur))
+                inline_decoration.append(f'<span class="caption"><small>{caption_html}</small></span>')
+                decoration.append(f'<p class="caption"><small>{caption_html}</small></p>')
             for fn in footnote_map.get(b["id"], []):
-                html += f'<p class="no_indent"><small>{_mathmlify(convert(fn))}</small></p>'
-            if html:
-                cur["parts"].append(html)
+                footnote_html = f'<p class="no_indent"><small>{_mathmlify(convert(fn))}</small></p>'
+                footnote_decoration.append(footnote_html)
+                decoration.append(footnote_html)
+            if image_html and not footnote_decoration and _contd_inline_image_ok(
+                    open_para, _contd_following_text(blocks, block_index, contd_targets)):
+                open_para += image_html + "".join(inline_decoration)
+                pending_decorations.extend(footnote_decoration)
+            else:
+                flush_para()
+                html = image_html + "".join(decoration)
+                if html:
+                    cur["parts"].append(html)
             continue
 
         # ── 表格（跨页合并后的 html / 阶段1 图片兜底） ──
@@ -3048,17 +4227,17 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                         target_ids = [b.get("id")]
                     html = ""
                     for target_id in target_ids:
-                        for cap in caption_map.get(target_id, []):
+                        for caption_block, cap in caption_map.get(target_id, []):
                             html += (f'<p class="caption"><strong>'
-                                     f'{_mathmlify(convert(cap))}</strong></p>')
+                                     f'{_mathmlify(claim_binding(convert(cap), caption_block, cur))}</strong></p>')
                     img_name = Path(asset_path).name
                     alt = ""
                     for target_id in target_ids:
                         caps = caption_map.get(target_id, [])
                         if caps:
-                            alt = caps[0]
+                            alt = caps[0][1]
                             break
-                    html += (f'<img src="images/{img_name}" alt="{convert(alt)}"'
+                    html += (f'<img src="images/{img_name}" alt="{_escape_attr(_html.unescape(convert(alt)))}"'
                              f'{_img_size_attr(str(Path(asset_path).parent), img_name)}/>')
                     for target_id in target_ids:
                         for fn in footnote_map.get(target_id, []):
@@ -3069,8 +4248,8 @@ def _render_popo_body(popo_blocks: list, content_list: list,
                     continue
                 # 资产不可用 -> 回退 HTML 表（失败方向=内容不丢）
             html = ""
-            for cap in caption_map.get(b["id"], []):
-                html += f'<p class="caption"><strong>{_mathmlify(convert(cap))}</strong></p>'
+            for caption_block, cap in caption_map.get(b["id"], []):
+                html += f'<p class="caption"><strong>{_mathmlify(claim_binding(convert(cap), caption_block, cur))}</strong></p>'
             # 表体 HTML 内的 $…$（MinerU 单元格公式）一并转 MathML
             html += _mathmlify(b.get("content", "") or "")
             for fn in footnote_map.get(b["id"], []):
@@ -3088,12 +4267,40 @@ def _render_popo_body(popo_blocks: list, content_list: list,
         seg = claim_binding(seg, b, cur)
         seg = claim_footnotes(seg, b.get("page", 0))
         seg = _mathmlify(seg)
-        if b.get("id") in contd_targets and open_para is not None:
+        source_line_boundary = (
+            open_para is not None and b.get("page", 0) == open_page
+            and (open_block_id in source_line_ids or b.get("id") in source_line_ids)
+            and not _has_unclosed_quote(_visible_text(open_para))
+            and not _visible_text(open_para).rstrip().endswith((":", "："))
+            and (_visible_text(open_para).rstrip().endswith(",")
+                 or _is_lower_continuation(_visible_text(seg))))
+        numbered_note_boundary = (
+            preserve_notes_order and b.get("type") == "text"
+            and b.get("source_label") == "text"
+            and (_FN_MARK.match(_visible_text(seg)) is not None
+                 or _PAREN_NOTE_MARK.match(_visible_text(seg)) is not None))
+        index_block_boundary = (
+            preserve_index_blocks and b.get("type") == "text"
+            and b.get("source_label") == "text")
+        if (b.get("id") in contd_targets and open_para is not None
+                and not _is_bibliographic_label(open_para)
+                and not _is_bibliographic_label(seg)):
             open_para = _dehyphen_join(open_para, seg)
             open_page = b.get("page", open_page)
         elif (open_para is not None and open_chain < _MERGE_CHAIN_MAX
+                and not source_line_boundary
+                and not numbered_note_boundary
+                and not index_block_boundary
+                and not preserve_back_cover_blocks
+                and not (preserve_ref_text_blocks and b.get("source_label") == "ref_text")
+                and (b.get("contd", -1) < 0 or b.get("contd") in contd_block_ids)
+                and open_block_id not in unresolved_contd_sources
+                and (b.get("source_label") != "footer" or b.get("contd", -1) >= 0)
+                and not open_footer_boundary
                 and _rule_merge_ok(open_para, seg,
-                                   b.get("page", 0), open_page)):
+                                   b.get("page", 0), open_page,
+                                   _previous_text_bbox(blocks, block_index), b.get("bbox"),
+                                   open_source)):
             # 规则回捞（病例 018）：LLM contd 未标注/丢失时的信号制兜底
             open_para = _dehyphen_join(open_para, seg)
             open_page = b.get("page", open_page)
@@ -3104,6 +4311,10 @@ def _render_popo_body(popo_blocks: list, content_list: list,
             open_para = seg
             open_page = b.get("page", 0)
             open_chain = 0
+        open_source = seg
+        open_block_id = b.get("id")
+        open_footer_boundary = (b.get("source_label") == "footer"
+                                and b.get("contd", -1) < 0)
 
     flush_style()
     flush_para()
@@ -3144,6 +4355,13 @@ def _unit_heading_html(unit: dict) -> str:
     return _mathmlify(_convert_latex_sup(unit["title"]))
 
 
+def _unit_lead_html(unit: dict) -> str:
+    lead = unit.get("heading_lead")
+    if not lead:
+        return ""
+    return f'<p class="heading-lead" id="lead_{lead["block_id"]}">{lead["html"]}</p>\n'
+
+
 def _emit_popo_body(units: list, book, spine: list, css,
                     chapter_idx: int, lang: str) -> tuple:
     """把 _render_popo_body 的单元写入 EPUB，返回 (body_spine_info, chapter_idx)。
@@ -3170,7 +4388,7 @@ def _emit_popo_body(units: list, book, spine: list, css,
         if unit["kind"] == "divider":
             close_group()
             parts = [
-                f'<h1 class="part-title">{_unit_heading_html(unit)}</h1>'
+                _unit_lead_html(unit) + f'<h1 class="part-title">{_unit_heading_html(unit)}</h1>'
             ] + unit["parts"]
             divider = epub.EpubHtml(
                 title=title_display,
@@ -3192,7 +4410,7 @@ def _emit_popo_body(units: list, book, spine: list, css,
             chapter_idx += 1
         else:
             parts = [
-                f'<h2 class="chapter-title">{_unit_heading_html(unit)}</h2>'
+                _unit_lead_html(unit) + f'<h2 class="chapter-title">{_unit_heading_html(unit)}</h2>'
             ] + unit["parts"]
             file_name = f"chapter_{chapter_idx:03d}.xhtml"
             chapter = epub.EpubHtml(
@@ -3249,7 +4467,7 @@ def _collect_images(content_list: list, images_dir: str) -> list:
     seen = set()
 
     for block in content_list:
-        if block.get("type") != "image":
+        if block.get("type") not in ("image", "chart"):
             continue
         img_path = block.get("img_path", "") or block.get("image_path", "")
         if not img_path:
@@ -3526,17 +4744,23 @@ def generate_epub(
             pages, images_dir, noise_pages, chinese_punct, translations,
             workdir=str(output_dir),
             binding_state=binding_state,
+            preserve_index_lines=fm.get("type") == "toc",
         )
         if not fm_html.strip():
             continue
 
-        fm_label = fm.get("label", fm.get("type", "front"))
+        fm_html = promote_lone_display_math(fm_html)
+        fm_source_title = _explicit_toc_source_title(fm, popo_blocks or content_list)
+        fm_label = _matter_display_label(
+            fm.get("label", fm.get("type", "front")), fm_html, meta.get("language"),
+            fm_source_title, fm.get("type"))
         chapter = epub.EpubHtml(
             title=fm_label,
             file_name=f"front_{i:02d}.xhtml",
             lang="zh",
         )
-        chapter.content = f"<h1>{fm_label}</h1>\n" + promote_lone_display_math(fm_html)
+        chapter.content = _matter_content_with_label(
+            fm_label, fm_html, fm_source_title, fm.get("type"))
         chapter.add_item(css)
         book.add_item(chapter)
         spine.append(chapter)
@@ -3554,6 +4778,8 @@ def generate_epub(
                 images_dir=images_dir,
                 workdir=str(output_dir),
                 binding_state=binding_state,
+                footnote_bindings=footnote_bindings,
+                heading_attachments=structure.get("heading_attachments"),
             )
             logger.info(
                 f"  Popo 渲染: {len(units)} 个单元 "
@@ -3631,6 +4857,8 @@ def generate_epub(
 
     # ── 后页 ──
     for i, bm in enumerate(structure.get("back_matter", [])):
+        if bm.get("keep") is False:
+            continue
         bm_html = _render_pages_html(
             bm.get("page_start", 0),
             bm.get("page_end", 0),
@@ -3638,17 +4866,25 @@ def generate_epub(
             merge=False,
             workdir=str(output_dir),
             binding_state=binding_state,
+            preserve_notes_order=bm.get("type") == "notes",
+            preserve_index_lines=bm.get("type") == "index",
+            preserve_bibliography_contd=bm.get("type") == "bibliography",
+            popo_blocks=popo_blocks,
         )
         if not bm_html.strip():
             continue
 
-        bm_label = bm.get("label", bm.get("type", "back"))
+        bm_html = promote_lone_display_math(bm_html)
+        bm_source_title = _explicit_toc_source_title(bm, popo_blocks or content_list)
+        bm_label = _matter_display_label(
+            bm.get("label", bm.get("type", "back")), bm_html, meta.get("language"),
+            bm_source_title, bm.get("type"))
         chapter = epub.EpubHtml(
             title=bm_label,
             file_name=f"back_{i:02d}.xhtml",
             lang="zh",
         )
-        chapter.content = f"<h1>{bm_label}</h1>\n" + promote_lone_display_math(bm_html)
+        chapter.content = _matter_content_with_label(bm_label, bm_html, bm_source_title)
         chapter.add_item(css)
         book.add_item(chapter)
         spine.append(chapter)

@@ -11,7 +11,7 @@
 | `03-verification.md` | 测试套件、真书回归、QC 体检、暂存副本与书库隔离、产物亲读清单 |
 | `04-cases.md` | FIXLOG 病例分类导读（按缺陷类别索引，链接回 FIXLOG 条目） |
 | `05-build-release.md` | 版本号、PyInstaller 打包、SageRead sidecar 部署、gitignore 卫生 |
-| `06-vlm-pipeline.md` | VLM 逐页读书引擎：调研、成本、风险、T0–T6 测试方案 + **实验报告（全绿通过，§8）** |
+| `06-vlm-pipeline.md` | VLM 逐页读书引擎：调研、成本、风险、T0–T6 测试方案；历史选型实验（§8）与当前图版 artifact／证据门边界（§9） |
 | `07-roadmap-v2.md` | v2.0.0 路线图（用户后话记账：GUI 网页壳重做、设置页、TeX/Markdown 导出） |
 | `08-gui-overhaul.md` | **GUI 重做方案（对齐稿）**：Tauri+sidecar、四页信息架构、设计系统、registry、M1-M4 分期 |
 | `09-stage2-vlm.md` | VLM 专用 Stage 2（stage2_vlm）设计稿 v1（用户已批准）：薄编排、本地映射、共享匹配器/形状栈、交叉校验报告 |
@@ -38,3 +38,16 @@
 结构真值，正文标题是噪声候选，两者之间由一套"锚点匹配 + 形状栈 +
 救援/下沉 + 查重/否决"的规则系桥接。这套规则的全部守卫都必须满足
 "失败方向=不动作"。改之前先读 `02-structure-system.md`。
+
+## BCA 文档分层（2026-11-05）
+
+- **当前状态与开放类**：根 `HANDOFF.md`，新接手先读，不从不同时期的交接快照猜当前状态。
+- **长期产品方向**：`docs/BCA-方向-2026-10-30.md`；**开发端泛化闭环**：`docs/BCA-研发闭环.md`。
+- **内容修复边界**：`docs/BCA-修复边界与责任分层.md`；**工具契约**：`bca/README.md`。
+- **收敛判断**：`docs/BCA-收敛看板-2026-11-01.md`（文件名保留，内容为当前判断）。
+- **重大架构选型**：`docs/adr/`；`0001-bca-agent-runtime-host.md`（宿主）开发端MVP已批准并实跑，GUI／发布采用仍Proposed；`0002-heading-attachments.md`（先导标签归属）方案A已获批准，批准不等于整类验收。
+- **历史证据**：`FIXLOG.md` 与 `docs/BCA-交接-*.md`；单病例或单场次“完成”不代表全局稳定。
+- 代码、能力、门禁或路线变化时，在同一轮同步上述文档，不等待下一次集中清理。
+
+
+开发端自主BCA的可选入口见 [bca_runtime/README](../bca_runtime/README.md)，范围为已批准MVP；当前实跑／未决仍由根HANDOFF维护，GUI默认流程未接入。

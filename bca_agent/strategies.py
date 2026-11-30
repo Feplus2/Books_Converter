@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 
+from bca.registry import call_tool
+
 STRATEGIES = {}
 
 
@@ -332,3 +334,137 @@ class MissingInEpub:
             "checked": checked,
             "recommendation": "按 FIXLOG 对应病例走源码补丁（不在 BCA 产物层权限内），先向用户报告",
         }
+
+
+@strategy
+class FootnoteHighConfidenceBind:
+    """全书唯一 high 且可渲染目标的候选配对；其余保留取证，不猜绑。
+
+    旧 `footnote_bindings.json` 若被检出「结构硬失效」（marker 块/注文块缺失、
+    marker 容器非法或原串不在块、目标非 page_footnote 或开头编号不对应、
+    同 marker 多目标），才在计划里带 `rebuild_invalid=True`（只移出失效行并归档，
+    合法中/高/低置信原样保留）；无硬失效时保持普通追加，永不按旧绑定猜目标。
+    """
+
+    kind = "footnote_high_confidence_bind"
+    description = "全书分批取得唯一 high/page_footnote 候选，原子 footnote_bind" \
+                  "（旧文件有结构硬失效时附带 rebuild_invalid 归档重建）"
+
+    def detect(self, ctx, case, diagnosis):
+        params = case.get("params") or {}
+        batch_size = params.get("batch_size", 100)
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) \
+                or not 1 <= batch_size <= 300:
+            return {"status": "escalate",
+                    "reason": "batch_size 必须是 1–300 的整数，避免被默认 cap 截断"}
+        audit = call_tool("footnote_audit", {
+            "report_unbound": "all", "report_notes_unreferenced": False,
+            "max_findings": 100000}, ctx)
+        if not audit.get("ok"):
+            return {"status": "escalate",
+                    "reason": "脚注审计失败：{}".format(audit.get("error"))}
+        unbound = [finding for finding in audit.get("findings") or []
+                   if finding.get("kind") == "unbound_marker"]
+        if not unbound:
+            return {"status": "noop", "reason": "没有未绑注号，不需要新增绑定"}
+        block_ids = list(dict.fromkeys(
+            finding.get("marker_block_id") for finding in unbound
+            if isinstance(finding.get("marker_block_id"), int)))
+        bindings = []
+        ambiguous = []
+        batches = 0
+        for start in range(0, len(block_ids), batch_size):
+            payload = call_tool("footnote_candidates", {
+                "marker_block_ids": block_ids[start:start + batch_size],
+                "max_markers": 100000,
+                "only_unbound": True}, ctx)
+            if not payload.get("ok"):
+                return {"status": "escalate",
+                        "reason": "候选生成失败：{}".format(payload.get("error"))}
+            if payload.get("truncated") \
+                    or (payload.get("counts") or {}).get("markers_truncated"):
+                return {"status": "escalate",
+                        "reason": "候选结果被 cap 截断；拒绝把部分清单当全书结果"}
+            batches += 1
+            for marker in payload.get("markers") or []:
+                candidates = [candidate for candidate in marker.get("candidates") or []
+                              if candidate.get("confidence") == "high"]
+                if len(candidates) != 1:
+                    if candidates:
+                        ambiguous.append({
+                            "marker_block_id": marker.get("marker_block_id"),
+                            "marker": marker.get("marker"),
+                            "reason": "multiple_high_targets"})
+                    continue
+                candidate = candidates[0]
+                if candidate.get("note_kind") != "page_footnote":
+                    ambiguous.append({
+                        "marker_block_id": marker.get("marker_block_id"),
+                        "marker": marker.get("marker"),
+                        "note_block_id": candidate.get("note_block_id"),
+                        "reason": "target_not_renderable_page_footnote"})
+                    continue
+                bindings.append({
+                    "marker_block_id": marker["marker_block_id"],
+                    "page": marker.get("page"),
+                    "marker": marker["marker"],
+                    "note_block_id": candidate["note_block_id"],
+                    "confidence": "high",
+                    "evidence": candidate.get("evidence"),
+                })
+        if not bindings:
+            return {
+                "status": "escalate",
+                "reason": "没有可机械确认的唯一 high/page_footnote 配对；"
+                          "low/medium/歧义目标必须页图复核，不自动绑定"
+                          "（旧 binding 的结构失效行也不在无新增时清理，保持原样待重建）",
+                "unbound_total": len(unbound), "ambiguous": ambiguous[:50],
+            }
+        # 只读预演：让 footnote_bind 自己判定旧文件有没有「结构硬失效」，
+        # 策略不另写一套失效规则（单一真源），也不据此猜任何新目标。
+        probe = call_tool("footnote_bind", {"bindings": bindings, "dry_run": True}, ctx)
+        if not probe.get("ok"):
+            return {"status": "escalate",
+                    "reason": "rebuild 预演失败：{}".format(probe.get("error"))}
+        rebuild = probe.get("rebuild") or {}
+        invalid_total = rebuild.get("invalid_total") or 0
+        return {
+            "status": "ready", "bindings": bindings,
+            "batches": batches, "unbound_total": len(unbound),
+            "remaining_unbound_total": len(unbound) - len(bindings),
+            "ambiguous": ambiguous[:50],
+            "rebuild_invalid": bool(invalid_total),
+            "rebuild": {
+                "invalid_total": invalid_total,
+                "by_reason": rebuild.get("by_reason") or {},
+                "preserved_total": rebuild.get("preserved_total") or 0,
+                "pending_total": rebuild.get("pending_total") or 0,
+            },
+            "evidence": {
+                "policy": "unique_high_and_page_footnote_only",
+                "low_medium_policy": "preserve_for_page_evidence",
+                "existing_bindings_policy": ("rebuild_invalid_archive_only"
+                                             if invalid_total else "only_unbound_no_rebind"),
+                "batches": batches,
+            },
+        }
+
+    def plan(self, ctx, case, detection):
+        params = {
+            "bindings": detection["bindings"],
+            "reason": "BCA loop/footnote_high_confidence_bind："
+                      "仅唯一 high 且 page_footnote 目标；low/medium/歧义保留页图复核",
+            "evidence": "全书 {} 批候选；唯一 high 配对 {} 条；"
+                        "不改既有绑定，未决 {} 条不猜绑".format(
+                            detection["batches"], len(detection["bindings"]),
+                            detection["remaining_unbound_total"]),
+        }
+        if detection.get("rebuild_invalid"):
+            rebuild = detection.get("rebuild") or {}
+            params["rebuild_invalid"] = True
+            params["evidence"] += (
+                "；旧文件结构硬失效 {} 条（{}）：仅移出并逐字归档，保留 {} 条合法映射，"
+                "pending {} 条不声称已修复".format(
+                    rebuild.get("invalid_total"), rebuild.get("by_reason"),
+                    rebuild.get("preserved_total"), rebuild.get("pending_total")))
+        return [{"tool": "footnote_bind", "params": params}]

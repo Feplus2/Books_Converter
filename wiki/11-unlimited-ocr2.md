@@ -128,12 +128,13 @@ Overall（实心 = MPDocBench 数十页；斜纹 = MarathonDocBench 百页级）
 ### 5.1 事实：托管 API 存在，且文档已写 v2
 
 - 官方文档 [cloud.baidu.com/doc/OCR/s/fmr1p39gb](https://cloud.baidu.com/doc/OCR/s/fmr1p39gb)「文档解析（Unlimited-OCR）」——百度智能云与百度 AI 开放平台**同一套服务**（接口域名就是 `aip.baidubce.com`），产品页 [ai.baidu.com/tech/ocr/doc_parser](https://ai.baidu.com/tech/ocr/doc_parser) 称"同步接入 Unlimited OCR 最新模型"。【官方文档】
+- **申请入口（2026-11-22复核）**：可从[产品页](https://ai.baidu.com/tech/ocr/doc_parser)的 Unlimited-OCR 2「立即使用」进入，或登录[OCR控制台](https://console.bce.baidu.com/ai/#/ai/ocr/overview/index)开通服务并创建应用，取得 API Key／Secret Key；本机两项均未配置，不能把公开额度写成已到账。
 - 接口形态（文档抓取，2026-10-27；该页为 JS 渲染，以下为文档正文）【事实】：
   - 异步任务：提交 `POST https://aip.baidubce.com/rest/2.0/brain/online/v2/unlimited-ocr-parser/task`，轮询 `/task/query`；AK/SK 换 access_token；
-  - 限制：PDF ≤500 页（file_url ≤100MB / base64 ≤50MB），图片 ≤10MB；提交 QPS 2、查询 QPS 5；
-  - 免费：**限时免费**（个人实名 200 页、企业 1000 页额度；以文档为准）；
+  - 限制：PDF ≤500 页（file_url ≤100MB / base64 ≤50MB），图片 ≤10MB；提交 QPS 2、查询 QPS 2（2026-11-22官方文档复核）；
+  - 免费（2026-11-22官方文档复核）：新用户认证后自动下发 **2000页/月** 免费额度；已认证老用户可填写问卷升级策略，以控制台实际额度为准。早期“个人200页／企业1000页”记录已过时；
   - 返回：整份 `markdown_url` + `parse_result_url`（JSON 存 BOS，30 天有效）。
-  - 计费：**没有 Unlimited 专属单价**；产品价格页上的 0.03–0.09 元/页、9 元/千页是"文档解析标准版 / PaddleOCR-VL"产品线，不是 Unlimited。【事实】
+  - 计费（2026-11-22复核）：官方产品页已有 Unlimited-OCR 2 按量后付费入口，实际价格与折扣以控制台页面为准；早期“没有专属单价／只能公测免费”的记录已过时。
 - **"v2 已上线"是文档单方口径**：接口文档开头写"基于最新文心 Unlimited-OCR 2"，但"功能发布记录"末条仍是 2026-07-16、无 10/27 条目，接口无版本参数、无价格表。要当事实用，需先用一次真实调用核对输出质量/页数。【未证实但强线索】
 
 ### 5.2 第三方佐证
@@ -348,5 +349,44 @@ Overall（实心 = MPDocBench 数十页；斜纹 = MarathonDocBench 百页级）
 - **真书联调未做**：本机无百度智能云 AK/SK。待用户提供后按 AGENTS 强制链在 `_regress/` 暂存副本上跑一本 300 页中文书 + 一本英文书，与 MinerU/PaddleOCR A/B（块覆盖 / 目录 / 脚注 / 表格 / 耗时），跑 `qc_book.py` 并亲读产物。
 - 官方文档的 `layouts.type` 列表**未列 footnote/page_footnote**（本地模型 DSL 有）；已做兼容映射，但托管 API 实际返回哪种需真机确认——若注文落在 `footer`，Stage 2 会把脚注当页脚清洗，属高优先验证项。
 - 页面旋转/竖排、`merge_table`（文档提“开启 merge_tables 后生效”，但请求参数表未列该参数）需实测确认；当前未传，跨页表格合并仍依赖 Stage 2。
-- 计费：官方“限时免费（个人实名 200 页 / 企业实名 1000 页测试资源）”，正式单价未公布；规模化前需再查价格页。另：免费资源页写明“公测阶段，暂不支持开通付费，可申请调额”。
+- 计费（2026-11-22复核）：官方接口文档为新认证用户提供2000页/月免费额度，老用户可填写问卷升级；官方产品页已有按量后付费入口，实际额度、单价和折扣以控制台为准。早期“个人200页／企业1000页、正式单价未公布、暂不支持付费”的记录已归档，不再作为当前结论。
 - 未消费字段：`merge_text`/`merge_column`（跨栏/跨页续接标记）、`page_angle`（旋转页 bbox 是否在矫正后坐标系未证实）、`cost_page_num`（已打日志核对计费页数）；是否映射给 Stage 2 待真机样张评估。
+
+
+### 2026-11-15 新书输入前的引擎核查
+
+本机 `UNLIMITED_OCR_AK`／`UNLIMITED_OCR_SK` 仍均未配置，因此没有进行Unlimited OCR2真书联调；不得把小样或旧单测写成该引擎真书通过。新书OCR小样采用既有MinerU云端 `vlm` 通道（`mineru-open-sdk 0.2.5`），不是已证实的MinerU4。官方SDK仍只列 `vlm/pipeline/html`，MinerU 4.x更新日志描述本地版本，API `/api/v4` 不是模型版本证明。详见 `_regress/holdout-next/ocr-probes/REPORT.md`；小样只验OCR输入质量，不替代整书强制链。
+
+## 15. Unlimited OCR 2 首次真实调用（2026-11-22）
+
+用户已提供 Books_Converter 应用的 API Key／Secret Key；本轮仅注入对应进程，不把密钥写入仓库配置、文档或验收 JSON。真实四页小样来自《数学分析》PDF p10、p11、p156、p157，独立保存于 `unlimited-smoke/`，没有覆盖原PDF或旧baseline。
+
+- 调用成功，计费4页，约26秒，107个内容块；`tests/test_stage1_unlimited_ocr.py` 17项通过。
+- p10的第十章／第十一章及附录目录实际读出；p11的“十、含有反三角函数的形式”“部分习题答案与提示”“索引”“微积分学简史”等旧漏行均返回。
+- 图6-17的四个子图分别返回并带（1）–（4）关系，主Agent已逐张与源页核对一致；公式以equation块返回，不把四页读回外推为全书公式正确。
+- 证据 `unlimited-smoke/{smoke-result,readback-review}.json`。原生引擎Markdown可能含临时签名图片URL，不复制进长期报告；日志经Redactor处理。
+- 两本整书转换已另在 `unlimited-books/` 启动，结果尚待完成与QC／三格式亲读。四页成功不解除DeepSeek BCA的既有阻断，不恢复原Goal，不称整书或缺陷类收敛。
+
+DeepSeek `400 Content Exists Risk` 的官方含义是[输入或输出未通过内容审核](https://api-docs.deepseek.com/guides/safety/)，输入也包括工具结果等会话内容；不是余额不足或服务器崩溃的直接证据，现有响应未给出具体触发片段。它与本节的OCR调用是不同链路。
+
+## 16. 整本转换与导出缓存修复（2026-11-22）
+
+福柯与数学的整本Unlimited管线均退出0，分别约629秒与1377秒，原PDF与旧baseline不变。福柯首次MD／TeX缺全部正文，定位到 `stage3_export.py` 的缓存与图片目录候选清单漏掉 `unlimited_ocr`：structure.engine=hybrid时选不到真实缓存，页数归0并被后页截断，不是OCR漏识别。已仅补齐既有候选与回退清单，不改OCR或结构语义。三项真实结构测试先RED后GREEN，15项修复／98项导出／17项provider／十一项强制462项全通过，详见 `unlimited-books/cache-selection-red-r2.log`、`cache-selection-green.log` 和 `unlimited-books/validation/summary.json`。
+
+复用缓存重渲后，福柯MD缺块由1143降至200、标题140→4，TeX由1143→39、141→5，四部正文与注文已读回；EPUB仍40／4。数学缺块34／41／64及标题3／69／69没有下降，但第十章／第十一章、目录末行与公式已实际读到，不以计数冒充收益。福柯 `front_matter_overlap:p7`、幻影标题和运行页眉入正文，数学11条未锚目录、22个无目录标题、15空章与格式差异仍开放，整书不接受。
+
+验收必须读真实 `product_dir`：撞名后实际交付在 `fixed/{slug} (1)`，源副本 `fixed/{slug}` 不是新交付；纯交付目录不带Stage1，不能直接QC。最终使用 `delivery/{slug}` 组合源数据与真实交付，结果 `fixed/{slug}-delivery-audit.json`。旧 `fixed/{slug}-result.json` 已标superseded，汇总 `unlimited-books/acceptance-summary.json`。这只证明Unlimited接入及导出修复，不恢复原DeepSeek Goal或关闭其它缺陷类。
+
+## 17. 上标空白形式与注文验收边界（2026-11-22）
+
+两本真实原稿证明Unlimited会输出 `$ ^{…} $` 形式的注记。`bca/footnote_tools.py` 的候选扫描与注文开头识别现允许这种外层空白，普通数学式不因此变成注记；数学p78的圈码①与页底注已直接核对，福柯正文星号／方括号也有同型证据。候选仍需逐页复核，正文枚举、`text_run` 和跨章同号不得直接绑定。
+
+Stage3全局显示放宽经数学实物反证后撤回，**不能把候选识别提升为默认三格式支持**。福柯仅对4个原页直证标记做受控空白归一，另恢复3条章末注角色，最终5条链接在EPUB／MD均无悬空、TeX原位置有 `\footnote`；注[2]后半句仍未并入。数学原稿异常DOM使MD定义缺失，无绑定原稿亦复现，p78不能记为修复完成。原始PDF／baseline／Unlimited缓存均不改，详见 `wiki/03-verification.md` 与FIXLOG病例389；最终16文件787项含11强制链全0，整书与注文类不收敛。第一次最终fresh遇DeepSeek400后，新会话fresh=`b16797eb5d3f41adb5530081a41cdc7c`／readout=`346e6d61b6a749c68a6dd8d1e0c33e04` completed，独立确认5条有效链接、四部十章与29nav／0断链；35个work／frozen一致、零成功写入、当前代码指纹无差异。
+
+## 18. 配额、绑定渲染与改用MinerU（2026-11-25）
+
+ guns使用Unlimited完成整本后，默认脚注绑定暴露一条集成回退：原块 `$ ^{①} $` 未先归一，经MathML生成后，binding的裸①字符串替换把noteref标签塞进数学节点。baseline为干净MathML，默认XHTML／MD／fresh均证实；这不是“Unlimited识别质量差”的直接证据，而是Stage3转换与绑定顺序问题，详见 `switch-pair/guns-mathml-binding-diagnosis.json`。第二书证据未齐时不改生产规则。
+
+xiangtu首片250页复用旧云端任务，第二片250页成功；末45页提交返回 `282005 quota exceed error`，前两片500页／2729块保持，三个无块页均经原图确认为空白。官方[价格页](https://cloud.baidu.com/doc/OCR/s/tlrzzplc1)当前为实名新用户2000页／月免费，超额限时0.02元／页；[接口文档](https://cloud.baidu.com/doc/OCR/s/fmr1p39gb)与[产品页](https://ai.baidu.com/tech/ocr/doc_parser)均有按量后付费入口。模型权重／MIT许可与托管API额度是不同事物。
+
+用户明确认为持续整书成本不合适并改用MinerU。当前不再发起Unlimited调用，xiangtu以MinerU整本生成固定草稿，**不把Unlimited前500页与MinerU末45页拼接**；旧产物只作对照，guns既有Unlimited验收保持。解除的是成本阻断，不是转换质量收益，后续默认BCA／fresh与共享根因门槛不变。

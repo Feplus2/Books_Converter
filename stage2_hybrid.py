@@ -22,6 +22,7 @@ from openai import OpenAI
 
 import popo
 from popo import inference as pi
+from popo.convert import _link_nested_footnotes
 from config import CHUNK_SIZE, DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
 from llm_thinking import chat_create
 from stage2_common import finish_structure, save_structure  # noqa: F401  (re-export)
@@ -136,6 +137,30 @@ def _run_chunks(task: str, chunks_data: list, prompt_builder, parser,
     return results
 
 
+def _contd_pair_indices(pair, block_count, candidate_pairs=None, source_text=None):
+    """校验索引；前向pair须属原候选，短句续写与backwards/self保留旧行为。"""
+    if not isinstance(pair, dict):
+        return None
+    source = pair.get("src_id")
+    target = pair.get("tgt_id")
+    if (isinstance(source, bool) or isinstance(target, bool)
+            or not isinstance(source, int) or not isinstance(target, int)):
+        return None
+    if not (0 <= source < block_count and 0 <= target < block_count):
+        return None
+    if candidate_pairs is not None and source < target and candidate_pairs.get(source) != target:
+        trimmed = source_text.strip() if isinstance(source_text, str) else ""
+        short_unterminated = bool(
+            isinstance(source_text, str) and len(source_text) < 10 and trimmed
+            and trimmed[-1] not in pi.termination_chars
+            and not (len(trimmed) > 1 and trimmed[-1] in pi.close_chars
+                     and trimmed[-2] in pi.termination_chars)
+            and not pi._TERMINAL_NOTE_SUP_END.search(trimmed))
+        if not short_unterminated:
+            return None
+    return source, target
+
+
 def run_inference_hybrid(content_list: list, book_name: str,
                          progress=None, chunk_size: int = CHUNK_SIZE) -> list:
     """DeepSeek 版四项后处理：输出与 popo.run_inference 同构的标注 blocks。"""
@@ -164,8 +189,10 @@ def run_inference_hybrid(content_list: list, book_name: str,
         block["image"] = -1
         if block["type"] == "table":
             block["table_merge"] = -1
+    nested_footnote_ids = _link_nested_footnotes(doc_blocks)
 
     # ── 候选筛选（popo 启发式，本地免费） ──
+    _, candidate_contd_pairs = pi._contd_candidate_pairs(doc_blocks)
     contd = pi.add_contd(pi.filter_contd(doc_blocks))
     title = pi.add_title(pi.filter_title(doc_blocks))
     image_judge_blocks, large_block_linking = pi.filter_image(doc_blocks)
@@ -258,12 +285,61 @@ def run_inference_hybrid(content_list: list, book_name: str,
                 image_pairs.append(pair)
 
     # ── 结果回写（与 popo 相同） ──
-    for pair in contd_pairs:
-        try:
-            doc_blocks[pair["src_id"]]["contd"] = pair["tgt_id"] + 1
-        except Exception:
-            pass
+    # 本函数初始化全部 contd=-1，豁免只来自实际采纳的 pair。
+    accepted_contd_targets = set()
+    pending_contd_pairs = list(contd_pairs)
+    while pending_contd_pairs:
+        progressed = False
+        deferred = []
+        for pair in pending_contd_pairs:
+            raw_source = pair.get("src_id")
+            source_text = (doc_blocks[raw_source]["content"]
+                           if type(raw_source) is int and 0 <= raw_source < len(doc_blocks)
+                           else None)
+            indices = _contd_pair_indices(pair, len(doc_blocks), candidate_contd_pairs,
+                                          source_text)
+            if indices is None:
+                logger.info("  跨页拼接丢弃非法pair: %r（块数=%d，索引越界或不在原始候选关系）", pair, len(doc_blocks))
+                continue
+            source, target = indices
+            try:
+                blockers = pi.independent_text_between(
+                    doc_blocks, source, target, accepted_contd_targets)
+                if blockers:
+                    deferred.append(pair)
+                    continue
+                doc_blocks[source]["contd"] = target + 1
+                accepted_contd_targets.add(target + 1)
+                progressed = True
+            except Exception as exc:
+                logger.info("  跨页拼接丢弃异常pair: %r（%s: %s）",
+                            pair, type(exc).__name__, exc)
+        if not progressed:
+            for pair in deferred:
+                raw_source = pair.get("src_id")
+                source_text = (doc_blocks[raw_source]["content"]
+                               if type(raw_source) is int and 0 <= raw_source < len(doc_blocks)
+                               else None)
+                indices = _contd_pair_indices(pair, len(doc_blocks), candidate_contd_pairs,
+                                              source_text)
+                if indices is None:
+                    logger.info("  跨页拼接最终检查丢弃失效pair: %r", pair)
+                    continue
+                source, target = indices
+                try:
+                    blockers = pi.independent_text_between(
+                        doc_blocks, source, target, accepted_contd_targets)
+                    logger.info(
+                        "  跨页拼接跳过越过独立正文或真实标题的声明: %s → %s（中间块 %s）",
+                        source + 1, target + 1, blockers)
+                except Exception as exc:
+                    logger.info("  跨页拼接最终检查异常pair: %r（%s: %s）",
+                                pair, type(exc).__name__, exc)
+            break
+        pending_contd_pairs = deferred
     for pair in image_pairs:
+        if pair["src_id"] + 1 in nested_footnote_ids:
+            continue
         try:
             doc_blocks[pair["src_id"]]["image"] = pair["tgt_id"] + 1
         except Exception:
@@ -274,6 +350,8 @@ def run_inference_hybrid(content_list: list, book_name: str,
         except Exception:
             pass
     for src, tgt in large_block_linking.items():
+        if src + 1 in nested_footnote_ids:
+            continue
         doc_blocks[src]["image"] = tgt + 1
 
     # ── 任务 4/4: 跨页表格合并 ──

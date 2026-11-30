@@ -4,7 +4,9 @@
 > 手搓一批自己想用、用着顺手的工具，边用边写工作流；站起来时 BCA 就成了。**
 > "就像家的装修不是设计师设计出来的，而是屋主生活出来的。"
 > 本页是第一次"坐进去"的产物：工具清单 + 设计原则 + 修复 playbook + 推进方式。
-> 状态：**草案，供讨论**；工具名/接口都还能改。方向文档见 `docs/BCA-方向-2026-10-30.md`。
+> 状态：**历史设计草案（2026-10-30）**，记录工具从真实修书需求中沉淀的方法，不是现行接口。
+> 当前 30 个工具的准确名称、参数与返回以 `bca/README.md` 和 `python -m bca describe <tool>` 为准；
+> 本文旧工具名与“下一批”想法不得直接当已实现能力或新任务执行。方向文档见 `docs/BCA-方向-2026-10-30.md`。
 
 ## 0. 方法（怎么"住"出来）
 
@@ -472,6 +474,10 @@ quote_scan 是**显示层近似巡检**（EPUB 直/弯混用按 DoD 只记 info�
 | 块/结构写 | popo_list / popo_diff_stage1 / popo_update(op=update\|unescape；style/style_group) / popo_insert / popo_remove / structure_get / structure_set | unescape 降级为 op；风格写入扩白名单；读写分离保留 |
 | 渲染/产物 | render_outputs(formats=epub/md/tex) / epub_inspect(mode=nav\|validate\|locate) | 合并两对，且 render_outputs 一次调用固定 epub→md→tex（防 md/tex 过期） |
 | 巡检/判卷 | readability_scan(checks=[running_head/chapter_boundary/note_block/quote/readability_sample]) / diagnose / verify / check_format_consistency / compare_epub_text | 5 巡检→1；**diagnose/verify、check_format_consistency/compare_epub_text 质量门拆回独立**（语义/输入/生命周期不同，硬合并会让契约变糊） |
+
+- **2026-11-05 contd 写守卫补充**：`popo_update` / stage1 `popo_insert` 只接受 `contd=-1` 或实际存在块 id；`popo_remove` 新增 `clear_contd`（默认 false）与 `dangling_contd` 预览。未授权时在快照/归档/写盘/审计前拒绝；显式授权后仅清入边且清引用与删块同一原子写、同一快照、同一审计，绝不自动重连。自指/环不校验；`table_merge`、`render_as_image.block_ids` 尚未处理，详见 FIXLOG 128。
+
+- **2026-11-05 contd_chain 第 15 项只读检查**：`readability_scan(checks=["contd_chain"])` 报 `dangling(high)` / `blocked(high)` / `unsupported(medium)`，不改盘。判据复用 stage3 helper 做全文档段落状态机 + 按 unit 第二遍合并；规则回捞的中间文本不误报、style 容器会报、passive 块不作 killer 归因，无资产 image/table 边界明示。41 个 contd_chain 用例及独立预言机验证通过；候选仍需页图判断，不能直接当自动修复指令。
 
 - **质量门自审结论**：保留 6 组合并（snapshot / pdf_text / stage1 / epub_inspect / render_outputs / readability_scan / popo_update op）：语义自然、参数共享、旧契约平铺保留；拆回 2 组（diagnose/verify、check_format_consistency/compare_epub_text）：union 参数互斥、语义混杂。
 - **能力不丢**：17 个旧工具名移除并逐名断言“未知工具”；每条旧能力都有迁移测试（映射矩阵见 `bca/README.md`、`_regress/agent-runs/bca-live-005/toolsmith/REPORT.md` §3）；测试 266 → **323 全绿**（未删/未弱化旧断言）。

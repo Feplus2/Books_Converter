@@ -3,7 +3,7 @@
 
 覆盖：插入 Stage1 不存在的合成块（title/text）、新块 id=max+1 绝不复用、
 字段契约（title 写 title_level / bbox=null / source_label=bca_insert_text /
-source_id 可追溯）、before_id/after_id/position(start|end) 定位与多条目顺序、
+source_id 可追溯、_bca_insert_anchor 保留真实定位关系）、before_id/after_id/position(start|end) 定位与多条目顺序、
 同页同 type 同内容去重护栏（skipped 不报错）、dry_run 默认不写盘、真写前
 自动快照 + 审计日志、all-or-nothing 失败方向（资料全量与逐条用例）、不自动
 重渲染、返回契约字段齐全。
@@ -203,12 +203,16 @@ class PopoInsertTextTest(unittest.TestCase):
         self.assertEqual(title["source_label"], "bca_insert_text")
         self.assertEqual(title["source_id"],
                          "{}:bca_insert_text:p1:i0".format(BOOK))
+        self.assertEqual(title.get("_bca_insert_anchor"),
+                         {"direction": "before", "anchor_id": 2})
 
         text = by_id[7]
         self.assertEqual(text["type"], "text")
         self.assertEqual(text["level"], -1)
         self.assertNotIn("title_level", text)
         self.assertEqual(text["source_label"], "bca_insert_text")
+        self.assertEqual(text.get("_bca_insert_anchor"),
+                         {"direction": "after", "anchor_id": 4})
 
         # 位置：id6 在 id2 之前；id7 在 id4 之后
         order = [block["id"] for block in saved]
@@ -255,6 +259,11 @@ class PopoInsertTextTest(unittest.TestCase):
         self.assertEqual(contents, ["第一章", "第一章正文。", "页首补文甲",
                                     "页首补文乙", "第二章", "第二章第一段。",
                                     "第二章第二段。", "页末补注甲", "页末补注乙"])
+        by_id = {block["id"]: block for block in saved}
+        for new_id, direction in ((6, "before"), (7, "before"),
+                                  (8, "after"), (9, "after")):
+            self.assertEqual(by_id[new_id].get("_bca_insert_anchor"),
+                             {"direction": direction, "anchor_id": None})
 
     # ── 去重护栏 ──
 

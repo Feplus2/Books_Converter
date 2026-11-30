@@ -111,37 +111,49 @@ def _finish(journal, result):
         "journal": str(journal.path),
         "result": result,
     }
+    out["products_stale"] = bool(result.get("products_stale"))
     out_path = journal.dir / (str(result.get("case_id")) + ".result.json")
     try:
         out_path.write_text(
             json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except OSError:
         pass
-    journal.write("case_end", status=result.get("status"))
+    journal.write("case_end", status=result.get("status"),
+                  products_stale=out["products_stale"])
     return out
 
 
 def _escalate(ctx, journal, result, reason, **extra):
+    if result.get("rollback") is not None:
+        result["products_stale"] = True
+        reason += "；产物可能过期，须重渲后才能打包/交付"
     result.update(status="escalate", needs_human=True, reason=reason)
     result.update(extra)
-    journal.write("escalate", reason=reason)
+    journal.write("escalate", reason=reason,
+                  products_stale=bool(result.get("products_stale")))
     return _finish(journal, result)
 
 
 def _rollback(ctx, journal, budget, snapshot, reason):
+    journal.write("products_stale", snapshot=snapshot, reason=reason,
+                  note="JSON 源回滚不代替产物重渲；失败产物不得打包/交付")
     if not snapshot:
         journal.write("rollback_skipped", reason=reason)
-        return None
+        return {"ok": False, "error": "rollback_skipped", "products_stale": True}
     try:
         budget.tick()
         result = call_tool(
             "snapshot", {"action": "rollback", "snapshot": snapshot, "dry_run": False}, ctx)
+        result["products_stale"] = True
         journal.write("rollback", snapshot=snapshot, reason=reason,
-                      ok=bool(result.get("ok")), error=result.get("error"))
+                      ok=bool(result.get("ok")), error=result.get("error"),
+                      products_stale=True)
         return result
     except BudgetExceeded:
-        journal.write("rollback_budget_exceeded", snapshot=snapshot, reason=reason)
-        return None
+        journal.write("rollback_budget_exceeded", snapshot=snapshot, reason=reason,
+                      products_stale=True)
+        return {"ok": False, "error": "rollback_budget_exceeded",
+                "products_stale": True}
 
 
 def run_case(ctx, case, apply=False):

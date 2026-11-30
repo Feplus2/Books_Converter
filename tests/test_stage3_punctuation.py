@@ -28,6 +28,16 @@ class PunctuationLatinGuardTest(unittest.TestCase):
         self.assertIn("e.g.", out)
         self.assertNotIn("U。S。", out)
 
+    def test_cyrillic_and_greek_initials_keep_dot(self):
+        source = "① A. Φ. 基谢廖夫、Э. М. 夏金主编：《20世纪祖国现代史》，第421页。"
+        self.assertEqual(_convert_punctuation(source), source)
+        self.assertEqual(_convert_punctuation(_convert_punctuation(source)), source)
+
+    def test_roman_numeral_dot_before_cjk_or_marker_kept(self):
+        source = "I. ①苏… Ⅱ. ①陈… ②吴… Ⅲ. ①苏联—历史—研究 IV. ①K512.507"
+        self.assertEqual(_convert_punctuation(source), source)
+        self.assertEqual(_convert_punctuation("第四章后的 IV. ①"), "第四章后的 IV. ①")
+
     def test_decimal_keep_dot(self):
         s = "圆周率约等于 3.14，不是 3。14"
         out = _convert_punctuation(s)
@@ -64,6 +74,33 @@ class PunctuationLatinGuardTest(unittest.TestCase):
         s = "见 https://example.com/a.b?x=1 这个网址."
         out = _convert_punctuation(s)
         self.assertIn("https://example.com/a.b?x=1", out)
+    def test_toc_dot_leaders_preserved_and_idempotent(self):
+        source = ("目录\n彩插....2\n第二部分 受管理的市场化....21\n"
+                  "第二节 法人的分类 ..... 153")
+        first = _convert_punctuation(source)
+        self.assertEqual(first, source)
+        self.assertEqual(_convert_punctuation(first), source)
+
+    def test_toc_latin_acronym_colon_preserved_only_on_leader_lines(self):
+        source = "目录\n第十章 WTO: 龙来了....155\n他说: 中文"
+        first = _convert_punctuation(source)
+        self.assertIn("第十章 WTO: 龙来了....155", first)
+        self.assertIn("他说： 中文", first)
+        self.assertEqual(_convert_punctuation(first), first)
+        self.assertEqual(_convert_punctuation("第十章 WTO：龙来了....155"),
+                         "第十章 WTO：龙来了....155")
+        self.assertEqual(_convert_punctuation("正文提到 WTO: 龙来了"),
+                         "正文提到 WTO： 龙来了")
+
+    def test_non_leader_ellipsis_and_sentence_period_keep_existing_behavior(self):
+        self.assertEqual(_convert_punctuation("他说...."), "他说。。..")
+        self.assertEqual(_convert_punctuation("这句话在中文里结束."), "这句话在中文里结束。")
+
+    def test_dot_leader_guard_does_not_change_url_or_latin_context(self):
+        source = "网址 www.example.com\n作者 Robert H. Jacobs"
+        result = _convert_punctuation(source)
+        self.assertIn("www.example.com", result)
+        self.assertIn("Robert H. Jacobs", result)
 
 
 if __name__ == "__main__":

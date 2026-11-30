@@ -3,7 +3,7 @@
 
 覆盖：
 - _display_title：$^{①}$→①、白名单裸 ^{26}→26、剥 HTML、数学区/转义混排不动；
-- _convert_latex_sup：LaTeX 上标 + 裸上标白名单；数学区/非白名单/转义混排不动；
+- _convert_latex_sup：紧凑 LaTeX 上标 + 裸上标白名单；外层空白形式不做全局转换；数学区/非白名单/转义混排不动；
 - _render_pages_html：前后页 page_footnote 不再被丢（P5），注文进入 HTML；
 - _render_popo_body：单元带 title_display（EPUB nav/<title> 用）；
 - stage3_export.render_unit_md / render_unit_tex：标题走显示层（P3a）；
@@ -51,6 +51,14 @@ class DisplayTitleTest(unittest.TestCase):
 class ConvertLatexSupTest(unittest.TestCase):
     def test_latex_sup_converted(self):
         self.assertEqual(s3._convert_latex_sup("文 $^{①}$ 注"), "文 <sup>①</sup> 注")
+
+    def test_spaced_latex_sup_not_converted_globally(self):
+        src = "(ii) f 在点 $ x_{0} $ 有定义且极限 $ \\lim_{x\\to x_{0}}f(x) $ 存在 $ ^{①} $，但。"
+        self.assertEqual(s3._convert_latex_sup(src), src)
+        title = "二、旋转曲面的面积 $ ^{①} $"
+        self.assertEqual(s3._display_title(title), title)
+        self.assertIsNone(s3._fn_marker_of("$ ^{*} $ 贝卡利亚注"))
+        self.assertEqual(s3._fn_marker_of("$^{*}$ 贝卡利亚注"), "*")
 
     def test_bare_sup_converted(self):
         self.assertEqual(s3._convert_latex_sup("结尾 ^{26}"), "结尾 <sup>26</sup>")

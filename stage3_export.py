@@ -35,6 +35,19 @@ LANG_SUFFIX = {"zh": "cn", "ja": "jp", "en": "en"}
 #: 裁掉约 5%（jixie 实战发现，FIXLOG 118）；普通宽图行为不变（width 先满足）。
 _TEX_IMG_OPTIONS = "width=\\linewidth,height=0.92\\textheight,keepaspectratio"
 
+
+def _tex_img_options_for_event(event: tuple) -> str:
+    """仅采用 Popo 资产已核的归一化小图宽度，其余图片沿用统一尺寸。"""
+    if len(event) <= 4 or event[4] is None:
+        return _TEX_IMG_OPTIONS
+    try:
+        width = float(event[4])
+    except (TypeError, ValueError):
+        return _TEX_IMG_OPTIONS
+    if not 0 < width <= 0.25:
+        return _TEX_IMG_OPTIONS
+    return f"width={width:.6f}\\linewidth,height=0.92\\textheight,keepaspectratio"
+
 # ---------------------------------------------------------------------------
 # 单元构建（复用 stage3 全部语义判定）
 # ---------------------------------------------------------------------------
@@ -58,11 +71,11 @@ def _resolve_images_dir(work_dir: Path, structure: dict) -> str:
     images/ 时会把 images_dir 指到不存在的目录 → md/tex 图片全部漏拷（圣殿实测
     tex 缺 p004/p006 图、md/tex images 仅封面）。现按 build_units 的缓存口径：
     跳过无 content_list/markdown 的空壳引擎目录，只取有 images/ 的引擎；若全部
-    引擎都无 images/，回退到常见引擎目录（paddleocr/mineru/vlm）第一个存在者。
+    引擎都无 images/，回退到常见引擎目录（paddleocr/mineru/vlm/unlimited_ocr）第一个存在者。
     失败方向=返回空串（调用方只拷 assets/，绝不指向错误目录）。
     """
     work_dir = Path(work_dir)
-    candidates = [structure.get("engine") or "", "vlm", "mineru", "paddleocr"]
+    candidates = [structure.get("engine") or "", "vlm", "mineru", "paddleocr", "unlimited_ocr"]
     found_engine_cache = False
     for eng in candidates:
         if not eng:
@@ -79,7 +92,7 @@ def _resolve_images_dir(work_dir: Path, structure: dict) -> str:
             return str(images)
     if not found_engine_cache:
         # 无任何可用缓存时按已知引擎目录兜底（失败方向=空串）
-        for eng in ("paddleocr", "mineru", "vlm"):
+        for eng in ("paddleocr", "mineru", "vlm", "unlimited_ocr"):
             images = work_dir / eng / "images"
             if images.is_dir():
                 return str(images)
@@ -99,7 +112,7 @@ def _select_engine_cache(work_dir: Path, structure: dict, popo_blocks,
     块时保持原顺序第一个（失败方向=旧行为不变）。
     返回 (content_list, images_dir, engine)。
     """
-    order = [structure.get("engine") or "", "vlm", "mineru", "paddleocr"]
+    order = [structure.get("engine") or "", "vlm", "mineru", "paddleocr", "unlimited_ocr"]
     popo_all = popo_blocks if isinstance(popo_blocks, list) else []
     image_blocks = [b for b in popo_all
                     if isinstance(b, dict) and b.get("type") == "image"]
@@ -171,6 +184,25 @@ def _select_engine_cache(work_dir: Path, structure: dict, popo_blocks,
     return chosen[1]["content_list"], chosen[1]["images_dir"], chosen[0]
 
 
+def _chapter_note_scopes(work_dir: Path, popo_blocks: list) -> dict:
+    """只提供有章界证据的注节范围；分析失败时保持旧末尾兜底。"""
+    if not any(isinstance(block, dict) and block.get("type") == "page_footnote"
+               for block in popo_blocks):
+        return {}
+    from bca.context import BcaContext, BcaError
+    from bca.footnote_tools import _analyze
+    try:
+        analysis = _analyze(BcaContext(work_dir, work_dir.parent))
+    except (ImportError, BcaError):
+        return {}
+    return {
+        block_id: section["scope"]
+        for section in analysis["sections"]
+        if section.get("scope") == "chapter_end"
+        for block_id in section.get("block_ids") or []
+    }
+
+
 def build_units(work_dir: str | Path, use_translations: bool = True,
                 zh_override: bool | None = None,
                 footnote_bindings: dict | None = None,
@@ -182,7 +214,8 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
 
     footnote_bindings：脚注 binding（None=从 <work_dir>/footnote_bindings.json
     读取；无文件/坏文件 → 旧行为逐字节不变）。binding 注文在 marker 所在单元
-    渲染一次，原位置抑制；未被认领的注文追加到最后一个单元兜底（内容不丢）。"""
+    渲染一次，原位置抑制；未被认领的注文追加到最后一个单元兜底（内容不丢）。
+    显式 notes／章末注节的 orphanfn 在 MD/TeX 按事件原位置输出，不再统一延迟到单元末尾。"""
     import stage3_epub as s3
     work_dir = Path(work_dir)
     structure = json.loads((work_dir / "structure.json").read_text(encoding="utf-8"))
@@ -190,6 +223,7 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
     popo_blocks = json.loads((work_dir / blocks_file).read_text(encoding="utf-8")) if blocks_file else []
     content_list, images_dir, _chosen_engine = _select_engine_cache(
         work_dir, structure, popo_blocks, prefer_engine=engine)
+    note_section_scopes = _chapter_note_scopes(work_dir, popo_blocks)
     translations = None
     tfile = work_dir / "translations.json"
     if use_translations and tfile.is_file():
@@ -232,27 +266,87 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
         else:
             logger.info("  脚注 binding: 无可消费条目（走旧行为）")
 
+    def _preserve_explicit_matter_lines(parts: list, matter_type: str) -> list:
+        if matter_type not in ("index", "toc"):
+            return parts
+        marked = []
+        for part in parts:
+            if part.startswith("<p>") and "\n" in _inline_html_to_text(part):
+                part = part.replace("<p>", '<p class="index-lines">', 1)
+            marked.append(part)
+        return marked
+
     def _extra_units(entries: list, default_label: str, matter: str) -> list:
-        """前页/后页（前言、版权页、附录等 keep=true 条目）→ 单元。
-        每个条目并成一个以 label 命名的单元（内容不丢，封面 keep=false 跳过）。
-        matter：front/back——仅导出层用于 md 标题层级，EPUB 渲染不消费。"""
+        """前页/后页 → 单元；显式 keep=false 与 EPUB 一致排除。
+        front 缺省仍需 keep=true，back 缺省沿用 EPUB 的保留行为。
+        matter：front/back——仅导出层用于 md 标题层级。
+        后页非 Notes 的首个真实源标题保留；英文前页的纯ASCII源标题同样保留；
+        显式 Notes 的精确 NOTES 首单元在有子节或正文时保留；
+        显式toc的源标题须有首块层级证据；非ASCII还须与label压白同文，其他以label兜底。"""
         out = []
         for it in entries:
-            if not it.get("keep"):
+            if it.get("keep") is False or (matter == "front" and not it.get("keep")):
                 continue
             label = it.get("label") or default_label
             us = s3._render_popo_body(
                 popo_blocks, content_list,
                 int(it.get("page_start", 0)), int(it.get("page_end", 0)),
                 zh, label, toc_entries=None, translations=translations,
-                workdir=str(work_dir), binding_state=binding_state)
+                workdir=str(work_dir), binding_state=binding_state,
+                note_section_scopes=note_section_scopes,
+                preserve_notes_order=it.get("type") == "notes",
+                preserve_ref_text_blocks=it.get("type") == "bibliography",
+                preserve_back_cover_blocks=it.get("type") == "back_cover",
+                preserve_index_blocks=it.get("type") == "index")
             if not us:
                 continue
             u = us[0]
-            for extra in us[1:]:
-                u["parts"].extend(extra.get("parts", []))
-            u["kind"], u["title"] = "chapter", label
-            u["title_display"] = s3._display_title(label)
+            source_notes_title = (
+                it.get("type") == "notes"
+                and u.get("title", "").strip().casefold() == "notes"
+                and (len(us) > 1 or bool(u.get("parts")))
+            )
+            if it.get("type") == "notes":
+                parts = []
+                for section in us:
+                    title = section.get("title_display") or s3._display_title(
+                        section.get("title", ""))
+                    if section.get("parts") and title and title != label:
+                        parts.append(f"<h3>{s3._escape_html_text(str(title))}</h3>")
+                    parts.extend(section.get("parts", []))
+                u["parts"] = parts
+            else:
+                for extra in us[1:]:
+                    u["parts"].extend(extra.get("parts", []))
+            if it.get("type") == "notes":
+                u["notes_in_place"] = True
+            source_title = str(u.get("title") or "").strip()
+            keep_source_title = (
+                matter == "back" and bool(u.get("title"))
+                and (it.get("type") != "notes" or source_notes_title)
+            ) or (
+                matter == "front" and not zh and source_title.isascii()
+                and bool(source_title)
+                and any("\u4e00" <= char <= "\u9fff" for char in str(label))
+            )
+            u["parts"] = _preserve_explicit_matter_lines(u["parts"], it.get("type"))
+            u["kind"] = "chapter"
+            toc_source_title = s3._explicit_toc_source_title(it, popo_blocks)
+            if (toc_source_title and u.get("parts")
+                    and any("\u4e00" <= char <= "\u9fff" for char in str(label))
+                    and (not zh or s3._same_matter_label(label, toc_source_title))):
+                promoted = s3._promote_matter_source_title(
+                    u["parts"][0], toc_source_title)
+                if promoted != u["parts"][0]:
+                    u["parts"][0] = promoted
+                    u["title"] = toc_source_title
+                    u["title_display"] = s3._display_title(toc_source_title)
+                    keep_source_title = True
+            if not keep_source_title:
+                if not zh:
+                    label = s3._MATTER_ROLE_LABELS_EN.get(it.get("type"), label)
+                u["title"] = label
+                u["title_display"] = s3._display_title(label)
             u["matter"] = matter
             out.append(u)
         return out
@@ -265,6 +359,9 @@ def build_units(work_dir: str | Path, use_translations: bool = True,
         toc_entries=structure.get("toc_entries"),
         translations=translations,
         workdir=str(work_dir), binding_state=binding_state,
+        footnote_bindings=footnote_bindings,
+        heading_attachments=structure.get("heading_attachments"),
+        note_section_scopes=note_section_scopes,
     )
     units += _extra_units(structure.get("back_matter", []), "后页", "back")
     for u in units:
@@ -652,8 +749,10 @@ def _expand_table_grid(table_node) -> list:
 
 def _walk(node, events: list, in_footnotes: bool = False) -> None:
     """把章级 HTML 走成事件流：[("h", level, text)]/[("p", html)]/[("math", display, latex)]/
-    [("img", src, alt)]/[("table", rows)]/[("fnref", fid, label)]/[("fndef", fid, text)]/
-    [("quote", text)]/[("li", text, ordered, idx)]… 块级粒度，p 内联 html 保留给发射器。"""
+    [("img", src, alt, inline?, popo_width_fraction?)]/[("table", rows)]/
+    [("fnref", fid, label)]/[("fndef", fid, text)]/
+    [("quote", text)]/[("li", text, ordered, idx)]… 块级粒度，p 内联 html 保留给发射器；
+    段内直接 img 按原位置提升为图片事件，两侧内联内容仍走原通道。"""
     from bs4 import BeautifulSoup, NavigableString, Tag
 
     if isinstance(node, NavigableString):
@@ -663,13 +762,20 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
     name = node.name
     if name in ("h1", "h2", "h3", "h4", "h5", "h6"):
         # 标题内 marker 被 binding 转成 noteref 时走 h_inline（保留内联通道，
-        # md 才能发射 [^id]）；无 noteref 的标题严格走旧口径（逐字节不变）。
+        # md 才能发射 [^id]）；无 noteref 的纯文本标题严格走旧口径（逐字节不变）。
+        # 无 noteref 的数学标题另走 h_math，避免 get_text 同时取出 MathML
+        # 可见文本与 annotation x-tex 源码。
         has_noteref = node.find(
             lambda tag: tag.name == "a"
             and "noteref" in (tag.get("epub:type") or "")) is not None
         if has_noteref:
             events.append((
                 "h_inline", int(name[1]),
+                "".join(str(child) for child in node.children),
+                _text_of(node).strip()))
+        elif node.find("math") is not None:
+            events.append((
+                "h_math", int(name[1]),
                 "".join(str(child) for child in node.children),
                 _text_of(node).strip()))
         else:
@@ -691,7 +797,8 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
         display = node.get("display") == "block"
         events.append(("math", display, latex))
     elif name == "img":
-        events.append(("img", node.get("src", ""), node.get("alt", "")))
+        events.append(("img", node.get("src", ""), node.get("alt", ""), None,
+                       node.get("data-popo-width-frac")))
     elif name == "table":
         # 单元格走内联通道：$...$/math 提取 alttext（否则 get_text 把公式
         # 压成扁平 unicode——高数导数公式表实测），fnref 一并占位。
@@ -722,7 +829,30 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
         if name == "p" and "caption" in (node.get("class") or []):
             events.append(("caption", html_inner))
             return
+        if name == "p" and "index-lines" in (node.get("class") or []):
+            events.append(("p_lines", html_inner))
+            return
         kind = {"p": "p", "blockquote": "quote", "li": "li"}[name]
+        if name == "p" and any(isinstance(child, Tag) and child.name == "img"
+                               for child in node.children):
+            inline_parts = []
+            for child in node.children:
+                if isinstance(child, Tag) and child.name == "span" and "caption" in (child.get("class") or []):
+                    if inline_parts:
+                        events.append((kind, "".join(inline_parts), "split"))
+                        inline_parts = []
+                    events.append(("caption", "".join(str(c) for c in child.children), "inline"))
+                elif isinstance(child, Tag) and child.name == "img":
+                    if inline_parts:
+                        events.append((kind, "".join(inline_parts), "split"))
+                        inline_parts = []
+                    events.append(("img", child.get("src", ""), child.get("alt", ""), "inline",
+                                   child.get("data-popo-width-frac")))
+                else:
+                    inline_parts.append(str(child))
+            if inline_parts:
+                events.append((kind, "".join(inline_parts), "split"))
+            return
         events.append((kind, html_inner))
     else:
         for c in node.children:
@@ -732,7 +862,8 @@ def _walk(node, events: list, in_footnotes: bool = False) -> None:
 def _inline_html_to_text(s: str) -> str:
     """段落内联 HTML → 含占位的文本：
     <math> → \\x00MATHI/B latex \\x00；noteref 链接 → \\x00FNREF fid \\x00；
-    其余标签剥壳留文字。占位在发射器各自的转义**之后**替换（防 LaTeX 源码
+    序数sup后缀 → \\x00SUP suffix \\x00；其余标签剥壳留文字。
+    占位在发射器各自的转义**之后**替换（防 LaTeX 源码
     被 tex_escape 摧毁——初版教训）。"""
     from bs4 import BeautifulSoup
     soup = BeautifulSoup(s, "html.parser")
@@ -740,16 +871,21 @@ def _inline_html_to_text(s: str) -> str:
         latex = _clean_latex(m.get("alttext", ""))
         kind = "MATHB" if m.get("display") == "block" else "MATHI"
         m.replace_with(f"\x00{kind}\x00{latex}\x00")
+    for sup in soup.find_all("sup"):
+        value = sup.get_text().strip()
+        if value.casefold() in ("st", "nd", "rd", "th"):
+            sup.replace_with(f"\x00SUP\x00{value}\x00")
     for a in soup.find_all("a"):
         href = a.get("href", "")
         if "noteref" in (a.get("epub:type") or ""):
             a.replace_with(f"\x00FNREF\x00{href.removeprefix('#fn_')}\x00")
         else:
             a.replace_with(a.get_text())
-    return soup.get_text()
+    return re.sub(r"(\d)\s+\x00SUP\x00",
+                  lambda match: match.group(1) + "\x00SUP\x00", soup.get_text())
 
 
-_MARK_RE = re.compile(r"\x00(MATHI|MATHB|FNREF)\x00(.*?)\x00", re.S)
+_MARK_RE = re.compile(r"\x00(MATHI|MATHB|FNREF|SUP)\x00(.*?)\x00", re.S)
 
 # md 围栏代码块内容的换行占位符：render_unit_md 末尾会把连续空行折叠
 # （旧行为），代码块内容必须逐行原样，故先占位、拼接折叠后再还原。
@@ -811,6 +947,8 @@ def _emit_tokens_md(txt: str, inline_only: bool = False) -> str:
             # 空行环绕成独立段落——否则 Typora/GFM 把行内 $$ 退化为源码/行内
             # （实测：记作 $$…$$ 其中 被渲染成左对齐小字甚至源码块）
             return f"\n\n$${body}$$\n\n"
+        if kind == "SUP":
+            return f"<sup>{body}</sup>"
         return f"[^{body}]"
     out = []
     last = 0
@@ -824,11 +962,11 @@ def _emit_tokens_md(txt: str, inline_only: bool = False) -> str:
 
 def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> str:
     parts = _MARK_RE.split(txt)
-    # 成对 ASCII 双引号可能跨 math 段（如 "the value $x$"）：先对整段文本
-    # 统计总数，偶数才按顺序交替转换文本段；奇数整段不动作（失败方向），
-    # math 占位符内部一律不碰（数学区引号不动，病例 071）
+    # 偶数 ASCII 双引号沿用原交替转换；奇数仅按上下文明确的开／闭方向转换，
+    # 英寸等歧义保持原字符。math 占位符内部一律不碰（病例 071）。
     quote_total = sum(p.count('"') for p in parts[0::3])
-    convert_quotes = quote_total > 0 and quote_total % 2 == 0
+    convert_quotes = quote_total > 0
+    positional_quotes = quote_total % 2 == 1
     quote_open = True
 
     def _escape_text(seg: str) -> str:
@@ -836,14 +974,14 @@ def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> st
         # task-11 B：正文纯文本段的段首 "\- " 工件归一（数学占位段不走这里）
         seg = _normalize_text_artifacts(seg)
         if convert_quotes:
-            seg, quote_open = _tex_quotes_span(seg, quote_open)
+            seg, quote_open = _tex_quotes_span(seg, quote_open, positional=positional_quotes)
         return _tex_escape(seg)
 
     out = []
     # split 结果：[text, kind, body, text, kind, body, ...]
     i = 0
     while i < len(parts):
-        if i + 2 <= len(parts) - 1 and parts[i + 1] in ("MATHI", "MATHB", "FNREF"):
+        if i + 2 <= len(parts) - 1 and parts[i + 1] in ("MATHI", "MATHB", "FNREF", "SUP"):
             out.append(_escape_text(parts[i]))
             kind, body = parts[i + 1], parts[i + 2]
             if kind == "MATHI":
@@ -855,6 +993,8 @@ def _emit_tokens_tex(txt: str, fns: dict[str, str], in_cell: bool = False) -> st
                     out.append(f"${_tex_math_sanitize(body)}$")
                 else:
                     out.append(f"\n\\[{_tex_math_sanitize(body)}\\]\n")
+            elif kind == "SUP":
+                out.append(f"\\textsuperscript{{{body}}}")
             else:
                 # task-11 A：注文含 MathML 占位时走 token 通道（否则 x-tex 源码
                 # 与 MathML 文本双重输出）；纯文本逐字节沿用旧口径（含 B 归一）。
@@ -910,7 +1050,8 @@ def _notes_label(lang: str) -> str:
 
 def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
                    img_prefix: str = "", title_level: int = 2) -> str:
-    """一个单元 → Markdown 文本。脚注定义收章末（[^N]: … 语法）。
+    """一个单元 → Markdown 文本。脚注定义收章末（[^N]: … 语法）；
+    显式 notes／章末注节的 orphanfn 按原编号原位输出。
     img_prefix：分章形态下章节文件在 chapters/ 子目录，图片链接需 '../'
     上溯到包级 images/（分章 md 全部图片加载失败实测）。"""
     from bs4 import BeautifulSoup
@@ -925,6 +1066,9 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
     # 定义随本章 aside 的 fndef 发一次。无 binding 时该字段不存在，逐字节不变）
     title_refs = "".join(f"[^{fn_id}]" for fn_id in
                          unit.get("title_noteref_ids") or [])
+    if unit.get("heading_lead"):
+        lead = _emit_tokens_md(_inline_html_to_text(unit["heading_lead"]["html"]))
+        out.append(f"\n{lead}\n")
     out.append(f"\n{'#' * title_level} {title_display}{title_refs}\n")
     events: list = []
     soup = BeautifulSoup(_unit_html(unit), "html.parser")
@@ -953,6 +1097,13 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
             t = inline(ev[2]).strip()
             if t:
                 out.append(f"\n{'#' * level} {t}\n")
+        elif ev[0] == "h_math":
+            if re.sub(r"\s+", "", ev[3]) == title_key:
+                continue
+            level = min(max(2, title_level + int(ev[1]) - 2), 6)
+            t = inline(ev[2]).strip()
+            if t:
+                out.append(f"\n{'#' * level} {t}\n")
         elif ev[0] == "caption":
             # 图注/表注：md 用斜体独占段（与正文区分；内容不丢）
             t = inline(ev[1]).strip()
@@ -962,6 +1113,10 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
             t = inline(ev[1]).strip()
             if t:
                 out.append(t + "\n")
+        elif ev[0] == "p_lines":
+            t = inline(ev[1]).strip()
+            if t:
+                out.append(t.replace("\n", "  \n") + "\n")
         elif ev[0] == "quote":
             t = inline(ev[1]).strip()
             out.append("> " + t.replace("\n", "\n> ") + "\n")
@@ -1015,7 +1170,10 @@ def render_unit_md(unit: dict, dialect: str = "gfm", lang: str = "zh",
         elif ev[0] == "fndef":
             fndefs.append((ev[1], ev[2]))
         elif ev[0] == "orphanfn":
-            orphans.append(ev[1])
+            if unit.get("notes_in_place"):
+                out.append(_emit_note_md(ev[1]) + "\n")
+            else:
+                orphans.append(ev[1])
     if fndefs:
         out.append("\n---\n")
         for fid, text in fndefs:
@@ -1092,18 +1250,32 @@ def _tex_quotes(s: str) -> str:
     return _tex_quotes_span(s, True)[0]
 
 
-def _tex_quotes_span(s: str, opening: bool) -> tuple[str, bool]:
-    """按开口状态交替转换一段文本的双引号，返回 (结果, 余下状态)。
-
-    正文被 math 占位符切成多段：逐段独立统计奇偶会误判（"the value $x$"
-    的开口/闭口分属两段），故 _emit_tokens_tex 先整段统计总数（偶数才转），
-    再按顺序跨段共享本函数的开口状态。失败方向 = 不动作。
-    """
+def _tex_quotes_span(s: str, opening: bool, *, positional: bool = False) -> tuple[str, bool]:
+    """偶数引号按原状态交替转换；positional 时仅处理方向明确的奇数引号。"""
+    if not positional or s.count('"') % 2 == 0:
+        out = []
+        for ch in s:
+            if ch == '"':
+                out.append(_TEX_QUOTE_OPEN if opening else _TEX_QUOTE_CLOSE)
+                opening = not opening
+            else:
+                out.append(ch)
+        return "".join(out), opening
     out = []
-    for ch in s:
-        if ch == '"':
-            out.append(_TEX_QUOTE_OPEN if opening else _TEX_QUOTE_CLOSE)
-            opening = not opening
+    for index, ch in enumerate(s):
+        if ch != '"':
+            out.append(ch)
+            continue
+        before = s[index - 1] if index else ""
+        after = s[index + 1] if index + 1 < len(s) else ""
+        is_open = ((not before or before.isspace() or before in "([{—–")
+                   and bool(after) and not after.isspace())
+        is_close = ((not after or after.isspace() or after in ".,!?;:)]}—–-")
+                    and bool(before) and not before.isspace() and not before.isdigit())
+        if is_open and not is_close:
+            out.append(_TEX_QUOTE_OPEN)
+        elif is_close and not is_open:
+            out.append(_TEX_QUOTE_CLOSE)
         else:
             out.append(ch)
     return "".join(out), opening
@@ -1128,6 +1300,16 @@ def _tex_title_escape(s: str) -> str:
     return (_tex_escape(m.group(1), quotes=True) + r"\hspace{0.45em}"
             + _tex_escape(s[m.end():], quotes=True))
 
+def _tex_math_title_tokens(html_text: str, fns: dict[str, str]) -> str:
+    """数学标题走内联 token 通道，同时保留既有章号间距规则。"""
+    txt = _inline_html_to_text(html_text)
+    match = _TEX_TITLE_NUMBER_RE.match(txt)
+    if not match:
+        return _emit_tokens_tex(txt, fns)
+    return (_tex_title_escape(txt[:match.end()])
+            + _emit_tokens_tex(txt[match.end():], fns))
+
+
 def _tex_escape(s: str, *, quotes: bool = False) -> str:
     # quotes=True：单串路径（标题/作者/caption/脚注）整串成对转换；正文由
     # _emit_tokens_tex 跨 math 段统一处理，此处不得二次转换（否则半对引号）
@@ -1149,7 +1331,7 @@ def _referenced_fids(events):
 
     for ev in events:
         kind = ev[0]
-        if kind in ("p", "quote", "li"):
+        if kind in ("p", "quote", "li", "caption"):
             scan(_inline_html_to_text(ev[1]))
         elif kind == "epigraph":
             for line in ev[1]:
@@ -1175,16 +1357,35 @@ def _drop_duplicate_img_captions(events):
 
     现状：popo image 块同时发射 <img alt=cap> 与 <p><small>cap</small></p>。
     EPUB alt 不可见无重复；TeX 的 \caption* 与图注段都会显示 → 图题重复两行。
-    失败方向=不变：alt 为空 / 下一事件不是段 / 文本不同 → 原样保留。
+    段内图片的普通 caption 在图内保留 alt，抑制同原段落中同文的重复 caption 事件；
+    带 noteref 的 caption 保留独立事件及链接，不只留纯文本 alt；
+    去重只清空alt，inline与已核小幅Popo资产宽度元数据随事件保留。
+    失败方向=不变：alt 为空 / 找不到对应 caption / 文本不同 → 原样保留。
     """
+    covered_caption_indexes = set()
     out = []
     for i, ev in enumerate(events):
-        if (ev[0] == "img" and i + 1 < len(events)
-                and events[i + 1][0] in ("p", "caption")):
+        if i in covered_caption_indexes:
+            continue
+        if ev[0] == "img":
             alt = _squash_plain(ev[2]) if len(ev) > 2 else ""
-            caption = _squash_plain(events[i + 1][1])
-            if alt and alt == caption:
-                out.append(("img", ev[1], ""))
+            if alt and len(ev) > 3 and ev[3] == "inline":
+                next_index = next((j for j, following in enumerate(events[i + 1:], i + 1)
+                                   if not (following[0] == "p" and len(following) > 2
+                                           and following[2] == "split")
+                                   and not (following[0] == "img" and len(following) > 3
+                                            and following[3] == "inline")), None)
+                if (next_index is not None and events[next_index][0] == "caption"
+                        and alt == _squash_plain(events[next_index][1])):
+                    if 'epub:type="noteref"' in events[next_index][1]:
+                        out.append(("img", ev[1], "", *ev[3:]))
+                    else:
+                        out.append(ev)
+                        covered_caption_indexes.add(next_index)
+                    continue
+            if (i + 1 < len(events) and events[i + 1][0] in ("p", "caption")
+                    and alt and alt == _squash_plain(events[i + 1][1])):
+                out.append(("img", ev[1], "", *ev[3:]))
                 continue
         out.append(ev)
     return out
@@ -1196,6 +1397,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     B1 hanyu 实证：脚注引用可能落在数学块内（HTML 里变成 \textcircled{1} 而非
     noteref），此时 fndef 无 FNREF 对应。若只按引用发射，该条脚注内容会从 TeX
     静默消失（EPUB/md 完整）→ 章末"注释"列表兜底，内容不丢（失败方向=多列不少列）。
+    显式 notes／章末注节的 orphanfn 在单元标题之后按事件原位置输出，不走该兜底。
     """
     from bs4 import BeautifulSoup
     out = []
@@ -1212,7 +1414,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
     for ev in events:
         if ev[0] == "fndef":
             fns[ev[1]] = ev[2]
-        elif ev[0] == "orphanfn":
+        elif ev[0] == "orphanfn" and not unit.get("notes_in_place"):
             orphans.append(ev[1])
     # 标题携带书自身编号（"第二章 导数与微分"），一律星号命令+手动入 TOC，
     # 杜绝自动编号叠加成"第二章 第二章"（页眉/目录双重编号实测）
@@ -1226,6 +1428,15 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
         t = _tex_title_escape(title_display)
         out.append(f"\\chapter*{{{t}}}\n\\addcontentsline{{toc}}{{chapter}}{{{t}}}\n"
                    f"\\markboth{{{t}}}{{}}\n")
+
+    if unit.get("heading_lead"):
+        # chapter/part clear the page before typesetting their argument. A
+        # separate paragraph before the command would strand the lead on the
+        # preceding page. Only the displayed argument changes, never the TOC.
+        lead = _emit_tokens_tex(_inline_html_to_text(unit["heading_lead"]["html"]), fns)
+        prefix = "{\\normalfont\\normalsize " + lead + "\\newline}\\medskip "
+        command = "\\part*{" if unit.get("kind") == "divider" else "\\chapter*{"
+        out[-1] = out[-1].replace(command, command + prefix, 1)
 
     def inline(s: str) -> str:
         return _emit_tokens_tex(_inline_html_to_text(s), fns)
@@ -1253,6 +1464,15 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             if cmd in ("section", "subsection"):
                 line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"
             out.append(line)
+        elif ev[0] == "h_math":
+            if re.sub(r"\s+", "", ev[3]) == title_key:
+                continue
+            cmd = _TEX_LEVEL.get(min(ev[1], 5), "paragraph")
+            t = _tex_math_title_tokens(ev[2], fns)
+            line = f"\\{cmd}*{{{t}}}\n"
+            if cmd in ("section", "subsection"):
+                line += f"\\addcontentsline{{toc}}{{{cmd}}}{{{t}}}\n"
+            out.append(line)
         elif ev[0] == "caption":
             # 图注/表注：TeX 居中+小字号（\small），与正文段落区分；
             # 失败方向=内容照常输出（不在渲染层吞图注）
@@ -1263,6 +1483,10 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             t = inline(ev[1]).strip()
             if t:
                 out.append(t + "\n")
+        elif ev[0] == "p_lines":
+            t = inline(ev[1]).strip()
+            if t:
+                out.append(t.replace("\n", " " + "\\\\" + "\n") + "\n")
         elif ev[0] == "quote":
             out.append("\\begin{quote}\n" + inline(ev[1]).strip() + "\n\\end{quote}\n")
         elif ev[0] == "epigraph":
@@ -1300,6 +1524,8 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
                            + "\n\\end{quote}\n")
             else:
                 out.append("\\begin{verbatim}\n" + text + "\n\\end{verbatim}\n")
+        elif ev[0] == "orphanfn" and unit.get("notes_in_place"):
+            out.append(_emit_note_tex(ev[1], fns) + "\n")
         elif ev[0] == "li":
             out.append("\\begin{itemize}\n\\item " + inline(ev[1]).strip() + "\n\\end{itemize}\n")
         elif ev[0] == "math":
@@ -1312,7 +1538,7 @@ def render_unit_tex(unit: dict, lang: str = "zh") -> str:
             # [H] 精确就位 + \caption*（书自带图号"图 1-7"，自动编号叠加成
             # "图 11: 图 1-7" 实测；caption 宏包提供星号形式）
             out.append("\\begin{figure}[H]\n\\centering\n"
-                       f"\\includegraphics[{_TEX_IMG_OPTIONS}]{{{src}}}\n{cap}\n\\end{{figure}}\n")
+                       f"\\includegraphics[{_tex_img_options_for_event(ev)}]{{{src}}}\n{cap}\n\\end{{figure}}\n")
         elif ev[0] == "table":
             rows = ev[1]
             ncol = max(len(r) for r in rows)
@@ -1488,9 +1714,9 @@ _TEX_PREAMBLE_EN = r"""% !TeX program = xelatex
   \IfFontExistsTF{Liberation Serif}{\setmainfont{Liberation Serif}}{%
     \IfFontExistsTF{Noto Serif}{\setmainfont{Noto Serif}}{}}}
 \usepackage{xeCJK}
-\IfFontExistsTF{Yu Gothic}{\setCJKmainfont{Yu Gothic}}{%
+\IfFontExistsTF{SimSun}{\setCJKmainfont{SimSun}}{%
   \IfFontExistsTF{Microsoft YaHei}{\setCJKmainfont{Microsoft YaHei}}{%
-    \IfFontExistsTF{SimSun}{\setCJKmainfont{SimSun}}{%
+    \IfFontExistsTF{Yu Gothic}{\setCJKmainfont{Yu Gothic}}{%
       \IfFontExistsTF{Noto Sans CJK SC}{\setCJKmainfont{Noto Sans CJK SC}}{}}}}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}

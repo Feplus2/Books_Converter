@@ -333,5 +333,79 @@ ok(_normalize_title("III. The Spiritual Dimension")
 ok(_normalize_title("3.14 节") != _normalize_title("314 节"),
    "小数形 '3.14' 不被误归")
 
+print("18. 重页丢弃需要同文同版证据（病例 310）")
+from stage2_common import _drop_duplicate_pages  # noqa
+
+blocks18 = [
+    {"page": 1, "type": "text", "content": "THE",
+     "bbox": [0.385, 0.022, 0.614, 0.162]},
+    {"page": 1, "type": "title", "content": "CHINA MODEL",
+     "bbox": [0.240, 0.327, 0.782, 0.699]},
+    {"page": 1, "type": "text",
+     "content": "Political Meritocracy and the Limits of Democracy",
+     "bbox": [0.249, 0.723, 0.761, 0.836]},
+    {"page": 1, "type": "text", "content": "DANIEL A. BELL",
+     "bbox": [0.294, 0.890, 0.721, 0.963]},
+    {"page": 4, "type": "title", "content": "THE CHINA MODEL",
+     "bbox": [0.362, 0.124, 0.628, 0.460]},
+    {"page": 4, "type": "text",
+     "content": "Political Meritocracy\nand the Limits\nof Democracy",
+     "bbox": [0.324, 0.493, 0.664, 0.614]},
+    {"page": 4, "type": "title", "content": "DANIEL A. BELL",
+     "bbox": [0.335, 0.674, 0.653, 0.732]},
+    # 原页的短出版社footer在转换层被过滤，不进入重页检测的文本集合。
+]
+kept18 = _drop_duplicate_pages(blocks18)
+ok(len(kept18) == len(blocks18) and {b["page"] for b in kept18} == {1, 4},
+   "真实P1／P4同文但标题分块与版式不同，书名页不丢")
+true_repeat18 = blocks18[4:] + [{**b, "page": 5} for b in blocks18[4:]]
+kept_repeat18 = _drop_duplicate_pages(true_repeat18)
+ok([b["page"] for b in kept_repeat18] == [4, 4, 4],
+   "真实书名页块原样重复且同版，后页仍丢")
+missing_or_invalid18 = [None, [0.136, 0.875, 0.848, 0.849],
+                        [0.136, 0.849, 0.136, 0.875],
+                        [0.136, 0.849, 1.848, 0.875],
+                        [0.136, 0.849, float("nan"), 0.875]]
+geometry_negative18 = []
+for bad_bbox18 in missing_or_invalid18:
+    q18 = [{**b, "page": 5} for b in blocks18[4:]]
+    q18[0]["bbox"] = bad_bbox18
+    geometry_negative18.append(len(_drop_duplicate_pages(blocks18[4:] + q18)) == 6)
+ok(all(geometry_negative18), "缺失／逆序／零面积／越界／非有限bbox均不删页")
+
+body18 = ("期间的计算方法包括历法计算法与自然计算法。历法计算法是指依据公历法而为计算的方法。"
+          "例如，1个月就是从该月的第一日算至日历上的该月最后一日，1年就是从该年的1月1日算至12月31日。"
+          "月有大小，年有平闰，均依历法确定。自然计算法是指按实际时间精确计算的方法。1日为24小时，"
+          "1星期为7日，1个月为30日，1年为365日。月不分大小，年不分平闰。②")
+note1_18 = "① 参见史尚宽：《民法总论》，中国政法大学出版社2000年版，第610页。"
+note2_18 = "② 参见王泽鉴：《民法总则》(2022年重排版)，北京大学出版社2022年版，第528页。"
+real_repeat18 = [
+    {"page": 555, "type": "title", "content": "一、期间的计算方法",
+     "bbox": [0.154, 0.667, 0.378, 0.688]},
+    {"page": 555, "type": "text", "content": body18,
+     "bbox": [0.107, 0.704, 0.859, 0.856]},
+    {"page": 555, "type": "page_footnote", "content": note1_18 + "\n" + note2_18,
+     "bbox": [0.142, 0.886, 0.852, 0.922]},
+    {"page": 557, "type": "title", "content": "一、期间的计算方法",
+     "bbox": [0.154, 0.667, 0.378, 0.688]},
+    {"page": 557, "type": "text", "content": body18,
+     "bbox": [0.104, 0.705, 0.859, 0.856]},
+    {"page": 557, "type": "page_footnote",
+     "content": "① 参见史尚宽：《民法总论》，中国政法大学出版社 2000 年版，第 610 页。",
+     "bbox": [0.142, 0.886, 0.745, 0.904]},
+    {"page": 557, "type": "page_footnote", "content": note2_18,
+     "bbox": [0.142, 0.904, 0.847, 0.922]},
+]
+ok([b["page"] for b in _drop_duplicate_pages(real_repeat18)] == [555, 555, 555],
+   "真实重页允许轻微坐标差与连续脚注拆分，后页仍丢")
+missing_mark18 = [
+    {"page": 74, "type": "title", "content": "原书缺页",
+     "bbox": [0.112, 0.073, 0.556, 0.149]},
+    {"page": 75, "type": "title", "content": "原书缺页",
+     "bbox": [0.117, 0.060, 0.559, 0.138]},
+]
+ok(len(_drop_duplicate_pages(missing_mark18)) == 2,
+   "两个不同缺页标记只有一个文字块，不冒充真实重页")
+
 print(f"\n{passed} 过 / {failed} 挂")
 sys.exit(1 if failed else 0)

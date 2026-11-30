@@ -1,0 +1,3 @@
+# Optional developer host; install beside the normal Books_Converter dependencies.
+deepseek-harness-sdk==0.2.1rc2
+mcp==2.3.0

@@ -2,7 +2,9 @@
 
 - structure_get：读 <workdir>/structure.json（不写盘，可按顶层键/toc 区间截取）；
 - structure_set：受控改结构树。只允许根键 toc_entries / metadata / front_matter /
-  back_matter / noise_ranges；path 必须已存在（禁止新增数组元素/未知字段）；
+  back_matter / noise_ranges / heading_attachments；原路径必须已存在。
+  heading_attachments仅整根替换（可首次创建/置空），严格校验身份、证据和冲突；
+  证据封存书内hash资产，快照记录新增资产，事务异常回退；
   全量校验通过才一次性应用（all-or-nothing）；dry_run 默认 true，真写前自动快照。
 - structure_rebuild：以当前 popo 块表为唯一输入，确定性重建 structure.json 的
   tree（解决审计 H3：BCA 改过块表后 tree 旧化）。只替换 tree 一个键，其它键原样
@@ -17,6 +19,10 @@ from __future__ import annotations
 
 import copy
 import re
+from pathlib import Path
+
+from heading_attachments import (validate_heading_attachments, checked_sealed_evidence,
+                                 sealed_evidence_path, EVIDENCE_DIR)
 
 from .context import BcaError, write_json_atomic
 from .pdf_tools import squash_fold
@@ -32,6 +38,7 @@ _ROOT_KEYS = (
     "front_matter",
     "back_matter",
     "noise_ranges",
+    "heading_attachments",
 )
 
 # structure_get 默认返回的顶层键（缺失时给空值，方便 LLM 判断）
@@ -43,6 +50,7 @@ _GET_KEYS = (
     "front_matter",
     "back_matter",
     "noise_ranges",
+    "heading_attachments",
 )
 
 _ROOT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)")
@@ -172,6 +180,7 @@ def _check_no_overlap(paths):
         "front_matter": "list[{type, label, page_start, page_end, keep}]",
         "back_matter": "list[{type, label, page_start, page_end}]",
         "noise_ranges": "list",
+        "heading_attachments": "list：显式先导标签关系，未建字段时默认空列表",
         "available_top_keys": "list[str]",
     },
     tags=("structure", "read"),
@@ -216,7 +225,7 @@ def structure_get(ctx, params):
             value = value if isinstance(value, list) else []
             if start is not None:
                 value = value[start:end + 1]
-        elif key in ("front_matter", "back_matter", "noise_ranges"):
+        elif key in ("front_matter", "back_matter", "noise_ranges", "heading_attachments"):
             value = value if isinstance(value, list) else []
         elif key == "metadata":
             value = value if isinstance(value, dict) else {}
@@ -231,10 +240,16 @@ def structure_get(ctx, params):
 
 @tool(
     name="structure_set",
-    summary="受控修改 structure.json（目录/前后页/metadata/noise_ranges）",
+    summary="受控修改结构；heading_attachments可声明同页相邻先导标签属于既有部/章标题",
     params={
         "updates": {"type": "list[{path, value}]", "required": True,
-                    "desc": "要改的路径与值，path 必须已存在，例：toc_entries[41].text"},
+                    "desc": "原路径须存在；heading_attachments仅整根列表替换(可首次创建/置空删除)。"
+                            "每项{version:1,source_id,target_source_id,source_sha256,target_sha256,page,"
+                            "layout:single_column_horizontal,note,evidence:{kind:page_image,path,sha256,page}}。"
+                            "身份/hash从popo_list读取；先读源页。限同页相邻双块、标签在主标题上方，"
+                            "正文部/章目标，禁止contd/绑定/样式/锚定冲突；保留原文字块，"
+                            "可直接引用type=title的标签，无需先降级；不要改source_label/type/level来配合关系。"
+                            "三格式将标签置于主标题前，不另建nav。页图路径限run_dir，真写封存书内证据。"},
         "reason": {"type": "str", "required": True, "desc": "为什么改（写审计日志）"},
         "dry_run": {"type": "bool", "required": False,
                     "desc": "true 只预览 diff 不写盘（默认 true）"},
@@ -267,34 +282,107 @@ def structure_set(ctx, params):
         if "path" not in update or "value" not in update:
             raise BcaError("updates[{}] 必须同时有 path 和 value".format(i))
         parts = _parse_structure_path(update["path"])
+        if parts[0] == "heading_attachments" and len(parts) != 1:
+            raise BcaError("heading_attachments 只允许整根列表替换")
         if update["path"] in seen:
             raise BcaError("updates 中 path 重复: {!r}".format(update["path"]))
         seen.add(update["path"])
         parsed.append((update["path"], parts, update["value"]))
     _check_no_overlap([p[0] for p in parsed])
 
+    ctx.invalidate()
     data = copy.deepcopy(ctx.structure)
 
     # 全量校验 + 生成 diff（在副本上；任何一条非法都不落盘、不写快照）
     changes = []
     for path, parts, value in parsed:
-        before = copy.deepcopy(_get_leaf(data, parts, path))
+        before = (copy.deepcopy(data.get("heading_attachments", []))
+                  if parts == ["heading_attachments"] else
+                  copy.deepcopy(_get_leaf(data, parts, path)))
         _set_leaf(data, parts, copy.deepcopy(value))
         changes.append({"path": path, "before": before, "after": value})
+
+    # Resolve all declarations before any snapshot or book file write, including
+    # changes to body boundaries/toc in the same request.
+    assets = {}
+    if data.get("heading_attachments") or "heading_attachments" in seen:
+        from .heading_attachments import heading_inputs
+        from .evidence import checked_page_evidence
+        def check_evidence(raw, page):
+            if isinstance(raw, dict) and str(raw.get("path", "")).startswith(EVIDENCE_DIR + "/"):
+                return checked_sealed_evidence(raw, page, str(ctx.workdir))
+            checked = checked_page_evidence(ctx, raw, "heading")
+            if checked["page"] != page:
+                raise ValueError("heading evidence page mismatch")
+            # Read and hash once more before sealing; a replaced artifact must
+            # not turn a prior successful check into accepted wrong evidence.
+            import hashlib
+            payload = Path(checked["resolved_path"]).read_bytes()
+            if hashlib.sha256(payload).hexdigest() != checked["sha256"]:
+                raise ValueError("heading evidence changed while reading")
+            dest = sealed_evidence_path(str(ctx.workdir), checked["sha256"])
+            if dest.exists() and dest.read_bytes() != payload:
+                raise ValueError("sealed heading evidence conflicts")
+            assets[dest] = payload
+            return {"kind": "page_image", "path": dest.relative_to(ctx.workdir).as_posix(),
+                    "sha256": checked["sha256"], "page": page}
+        try:
+            records = data.get("heading_attachments", [])
+            if records == []:
+                data["heading_attachments"] = []
+            else:
+                bs, lo, hi, toc, wd, bindings = heading_inputs(ctx, data)
+                _, data["heading_attachments"] = validate_heading_attachments(
+                    bs, records, lo, hi, toc, wd, bindings, check_evidence)
+            for item in changes:
+                if item["path"] == "heading_attachments":
+                    item["after"] = copy.deepcopy(data["heading_attachments"])
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise BcaError("heading_attachments: {}".format(exc), needs_human=True) from exc
 
     if dry_run:
         return {"dry_run": True, "changes": changes, "backup": None,
                 "written": False}
 
     # 真写：快照 -> 原子写 -> 失效缓存 -> 审计
+    new_assets = [path for path in assets if not path.exists()]
     snapshot = create_snapshot(
-        ctx, label="structure_set", files=[_STRUCTURE_NAME])
-    write_json_atomic(ctx.structure_path, data)
+        ctx, label="structure_set", files=[_STRUCTURE_NAME] +
+        [path.relative_to(ctx.workdir).as_posix() for path in new_assets], allow_missing=True)
+    before_bytes = ctx.structure_path.read_bytes()
+    tmp_path = ctx.structure_path.with_name(ctx.structure_path.name + ".tmp")
+    tmp_existed = tmp_path.exists()
+    audit_path = ctx.action_log_path
+    audit_before = audit_path.read_bytes() if audit_path.exists() else None
+    created_assets = []
+    try:
+        for path in new_assets:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                created_assets.append(path)
+                stream.write(assets[path])
+        write_json_atomic(ctx.structure_path, data)
+        ctx.invalidate()
+        ctx.record_action(
+            "structure_set", {"reason": reason, "paths": [p[0] for p in parsed]},
+            "改 structure.json: {} 处（{}）".format(len(changes), reason),
+            extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
+    except OSError as exc:
+        # The structure writer may fail after replace (fault injection). Restore
+        # exactly the inherited bytes and only remove this transaction's assets.
+        if ctx.structure_path.read_bytes() != before_bytes:
+            ctx.structure_path.write_bytes(before_bytes)
+        for path in created_assets:
+            path.unlink(missing_ok=True)
+        if not tmp_existed:
+            tmp_path.unlink(missing_ok=True)
+        if audit_before is None:
+            audit_path.unlink(missing_ok=True)
+        else:
+            audit_path.write_bytes(audit_before)
+        ctx.invalidate()
+        raise BcaError("structure_set事务失败，已回退: {}".format(exc), needs_human=True) from exc
     ctx.invalidate()
-    ctx.record_action(
-        "structure_set", {"reason": reason, "paths": [p[0] for p in parsed]},
-        "改 structure.json: {} 处（{}）".format(len(changes), reason),
-        extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
     return {"dry_run": False, "changes": changes,
             "backup": snapshot["snapshot"], "written": True,
             "backup_dir": snapshot["dir"]}

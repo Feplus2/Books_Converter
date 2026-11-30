@@ -11,7 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from stage3_export import (_resolve_images_dir, export_book, render_unit_tex)
+from stage3_export import (_resolve_images_dir, _select_engine_cache, build_units,
+                           export_book, render_unit_tex)
 
 # 1x1 PNG（最小合法图片字节；仅用于 _copy_images 复制断言，不解码）
 _PNG = bytes.fromhex(
@@ -45,6 +46,64 @@ def _make_workdir(root: Path, *, with_paddle_images=True, with_paddle_cache=True
         (paddle / "images").mkdir(exist_ok=True)
         (paddle / "images" / "a.png").write_bytes(_PNG)
     return root
+
+
+def _make_unlimited_workdir(root: Path):
+    root = _make_workdir(root, with_paddle_images=False, with_paddle_cache=False)
+    cache = root / "unlimited_ocr"
+    (cache / "images").mkdir(parents=True)
+    rows = [
+        {"type": "text", "page_idx": 2, "text": "第一章 测试", "text_level": 2,
+         "bbox": [0, 0, 100, 100]},
+        {"type": "text", "page_idx": 2, "text": "正文需要保留", "bbox": [0, 100, 100, 200]},
+        {"type": "image", "page_idx": 2, "img_path": "p002_002.png", "bbox": [0, 200, 100, 300]},
+    ]
+    (cache / "book_content_list.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    (cache / "book.md").write_text("第一章 测试\n\n正文需要保留", encoding="utf-8")
+    (cache / "images" / "p002_002.png").write_bytes(_PNG)
+    (root / "stage1_engine.json").write_text(json.dumps({"engine": "unlimited_ocr"}), encoding="utf-8")
+    popo = [
+        {"id": 0, "type": "title", "content": "第一部分 测试", "page": 2, "level": 1,
+         "source_id": "book:part", "source_label": "text", "contd": -1},
+        {"id": 1, "type": "title", "content": "第一章 测试", "page": 3, "level": 2,
+         "source_id": "book:0", "source_label": "text", "contd": -1},
+        {"id": 2, "type": "text", "content": "正文需要保留", "page": 3, "level": -1,
+         "source_id": "book:1", "source_label": "text", "contd": -1},
+        {"id": 3, "type": "image", "content": None, "page": 3, "level": -1,
+         "source_id": "book:2", "source_label": "image", "contd": -1},
+    ]
+    (root / "popo_blocks.json").write_text(json.dumps(popo, ensure_ascii=False), encoding="utf-8")
+    structure = json.loads((root / "structure.json").read_text(encoding="utf-8"))
+    structure["front_matter"] = [{"page_start": 1, "page_end": 1, "keep": False, "type": "cover"}]
+    structure["back_matter"] = [{"page_start": 4, "page_end": 4, "keep": True, "type": "bibliography"}]
+    structure["toc_entries"] = [{"text": "第一部分 测试", "page": 2, "level": 1},
+                                {"text": "第一章 测试", "page": 3, "level": 2}]
+    (root / "structure.json").write_text(json.dumps(structure, ensure_ascii=False), encoding="utf-8")
+    return root
+
+
+class TestUnlimitedCacheSelection(unittest.TestCase):
+    def test_unlimited_cache_is_selected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_unlimited_workdir(Path(td))
+            content, images, engine = _select_engine_cache(
+                root, json.loads((root / "structure.json").read_text(encoding="utf-8")),
+                json.loads((root / "popo_blocks.json").read_text(encoding="utf-8")))
+            self.assertEqual(engine, "unlimited_ocr")
+            self.assertEqual(len(content), 3)
+            self.assertEqual(Path(images), root / "unlimited_ocr" / "images")
+
+    def test_unlimited_images_dir_is_discovered(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_unlimited_workdir(Path(td))
+            got = _resolve_images_dir(root, json.loads((root / "structure.json").read_text(encoding="utf-8")))
+            self.assertEqual(Path(got), root / "unlimited_ocr" / "images")
+
+    def test_unlimited_body_is_not_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_unlimited_workdir(Path(td))
+            units = build_units(root)
+            self.assertIn("正文需要保留", repr([unit.get("parts") for unit in units]))
 
 
 class TestResolveImagesDir(unittest.TestCase):

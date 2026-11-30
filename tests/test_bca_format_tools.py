@@ -224,6 +224,69 @@ class FormatConsistencyTestBase(unittest.TestCase):
         return result
 
 
+class TestSymbolFootnoteNormalization(FormatConsistencyTestBase):
+    def _symbol_book(self):
+        popo = [
+            {"id": 1, "page": 1, "type": "title", "level": 3,
+             "content": "Positive Feelings Survey*"},
+            {"id": 2, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "* Copyright © 2004 by David D. Burns, MD."},
+            {"id": 3, "page": 1, "type": "text", "level": -1,
+             "content": "A sufficiently long paragraph with a symbol footnote.*"},
+            {"id": 4, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "* The A in TEAM used to be described as Agenda Setting."},
+            {"id": 603, "page": 169, "type": "page_footnote", "level": -1,
+             "content": "*“that was the military armature of Gaul” does not figure."},
+        ]
+        book = self.make_book(popo=popo)
+        (book / "md" / "book.md").write_text(
+            "![封面](images/cover.jpg)\n\n### Positive Feelings Survey[^3]\n\n"
+            "A sufficiently long paragraph with a symbol footnote.[^1]\n\n"
+            "[^1]: The A in TEAM used to be described as Agenda Setting.\n\n"
+            "[^3]: Copyright © 2004 by David D. Burns, MD.\n\n"
+            "[^5]: “that was the military armature of Gaul” does not figure.\n", encoding="utf-8")
+        (book / "tex" / "book.tex").write_text(
+            "\\begin{center}\\includegraphics[width=0.8\\linewidth]{images/cover.jpg}\\end{center}\n"
+            "\\subsection*{Positive Feelings Survey*}\n"
+            "A sufficiently long paragraph with a symbol footnote."
+            "\\footnote{The A in TEAM used to be described as Agenda Setting.}\n"
+            "\\paragraph{Notes}\n\\begin{itemize}\n"
+            "\\item Copyright © 2004 by David D. Burns, MD.\n\\end{itemize}\n"
+            "\\footnote{“that was the military armature of Gaul” does not figure.}\n",
+            encoding="utf-8")
+        return book
+
+    def test_bound_symbol_display_forms_are_not_missing(self):
+        result = self.call_book(self._symbol_book(), {})
+        self.assertTrue(result["consistent"], result)
+        for fmt in ("epub", "md", "tex"):
+            self.assertEqual(result["formats"][fmt]["missing_blocks_total"], 0, fmt)
+            self.assertEqual(result["formats"][fmt]["missing_titles_total"], 0, fmt)
+            self.assertEqual(result["footnotes"][fmt]["missing_total"], 0, fmt)
+
+    def test_actual_symbol_note_loss_still_reported(self):
+        book = self._symbol_book()
+        path = book / "md" / "book.md"
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "The A in TEAM used to be described as Agenda Setting.", "unrelated content"),
+            encoding="utf-8")
+        result = self.call_book(book, {})
+        self.assertFalse(result["consistent"])
+        self.assertIn(4, [row["id"] for row in result["footnotes"]["md"]["missing_samples"]])
+
+    def test_symbol_prefix_requires_whitespace(self):
+        from bca.format_tools import _footnote_needle
+        self.assertFalse(_footnote_needle("* actual note").startswith("*"))
+        self.assertTrue(_footnote_needle("*literal emphasis*").startswith("*"))
+    def test_compact_symbol_prefix_only_stripped_for_typed_note(self):
+        from bca.format_tools import _check_text_coverage, _footnote_needle
+        block = {"id": 603, "page": 169, "type": "page_footnote",
+                 "content": "*“that was the military armature of Gaul” does not figure."}
+        data = {"body": "", "footnote_text": "“that was the military armature of Gaul” does not figure."}
+        self.assertEqual(_check_text_coverage([block], data), [])
+        self.assertTrue(_footnote_needle("*literal emphasis*").startswith("*"))
+
+
 class TestToolContract(FormatConsistencyTestBase):
 
     def test_registered(self):
@@ -233,8 +296,8 @@ class TestToolContract(FormatConsistencyTestBase):
         self.assertTrue(spec.summary)
         self.assertTrue(spec.params)
         self.assertTrue(spec.returns)
-        # 独立工具：不接受 mode/action 之类分派参数，也不接受 compare_epub_text 的参数
-        self.assertNotIn("mode", spec.params)
+        # Approved read mode does not merge the independent before/after comparison.
+        self.assertEqual(spec.params['mode']['enum'],['check','read'])
         self.assertNotIn("before", spec.params)
 
     def test_dispatch_params_rejected(self):
@@ -243,7 +306,7 @@ class TestToolContract(FormatConsistencyTestBase):
             with self.subTest(params=params):
                 result = self.run_tool(book, params)
                 self.assertFalse(result["ok"])
-                self.assertIn("未知参数", result["error"])
+                self.assertIn("mode" if 'mode' in params else "未知参数", result["error"])
 
     def test_unknown_format_rejected(self):
         book = self.make_book()
@@ -741,8 +804,152 @@ class TestMathNeedle(unittest.TestCase):
                          mod.normalize("这是普通正文一段。")[:mod.NEEDLE_LEN])
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class TestNestedNoteCoverage(FormatConsistencyTestBase):
+    def note_blocks(self):
+        return [
+            {"id": 1, "page": 1, "type": "image", "content": "",
+             "image_footnote": ["Photo credit and location from the original page."]},
+            {"id": 2, "page": 1, "type": "image_footnote", "image": 1,
+             "source_id": "book:1.fn0", "content": "Photo credit and location from the original page."},
+            {"id": 3, "page": 2, "type": "table", "content": ""},
+            {"id": 4, "page": 2, "type": "table_footnote", "table": 3,
+             "source_id": "book:3.fn0", "content": "Source: original statistical table and survey."},
+            {"id": 5, "page": 1, "type": "image_caption",
+             "content": "An existing caption under the photo."},
+            {"id": 6, "page": 2, "type": "page_footnote",
+             "content": "An existing numbered footnote for the page."},
+        ]
+
+    def nested_book(self, omit=None, structure=None):
+        blocks = self.note_blocks()
+        display = [dict(block, type="text") for block in blocks]
+        missing = omit or {}
+        book = self.make_book(popo=display, epub_omit=missing.get("epub", ()),
+                              md_omit=missing.get("md", ()), tex_omit=missing.get("tex", ()),
+                              structure=structure)
+        write_json(book / "popo_blocks.json", blocks)
+        return book
+
+    def test_nested_note_loss_reports_format_page_and_source(self):
+        book = self.nested_book({"epub": [2], "md": [4], "tex": [2, 4]})
+        result = self.call_book(book)
+        self.assertFalse(result["consistent"])
+        for fmt, ids in (("epub", [2]), ("md", [4]), ("tex", [2, 4])):
+            missing = result["formats"][fmt]["missing_blocks"]
+            self.assertEqual([row["id"] for row in missing], ids)
+            for row in missing:
+                block = next(block for block in self.note_blocks() if block["id"] == row["id"])
+                self.assertEqual(row["source_id"], block["source_id"])
+                self.assertEqual(row["page"], block["page"])
+
+    def test_present_notes_and_parent_fields_do_not_duplicate_obligations(self):
+        book = self.nested_book()
+        before = {p.relative_to(book): hashlib.sha256(p.read_bytes()).hexdigest()
+                  for p in book.rglob("*") if p.is_file()}
+        result = self.call_book(book)
+        self.assertTrue(result["consistent"], result)
+        for fmt in ("epub", "md", "tex"):
+            self.assertEqual(result["formats"][fmt]["blocks_checked"], 4)
+            self.assertEqual(result["formats"][fmt]["missing_blocks_total"], 0)
+        after = {p.relative_to(book): hashlib.sha256(p.read_bytes()).hexdigest()
+                 for p in book.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+
+    def test_nested_notes_on_explicitly_omitted_pages_are_excluded(self):
+        structure = {"front_matter": [{"page_start": 1, "page_end": 1, "keep": False}],
+                     "back_matter": [{"page_start": 2, "page_end": 2, "keep": False}]}
+        result = self.call_book(self.nested_book({fmt: [2, 4] for fmt in ("epub", "md", "tex")},
+                                                structure=structure))
+        self.assertTrue(result["consistent"], result)
+        self.assertEqual(result["excluded"]["blocks"], 5)
+
+    def test_short_notes_obey_the_existing_text_threshold(self):
+        book = self.nested_book({"epub": [2]})
+        blocks = self.note_blocks()
+        blocks[1]["content"] = "短注"
+        write_json(book / "popo_blocks.json", blocks)
+        self.assertTrue(self.call_book(book, {"formats": ["epub"]})["consistent"])
+        result = self.call_book(book, {"formats": ["epub"], "min_block_chars": 1})
+        self.assertEqual([row["id"] for row in result["formats"]["epub"]["missing_blocks"]], [2])
+
+
+class TestTexLiteralSymbolCoverage(FormatConsistencyTestBase):
+    def literal_book(self, *, lost=False):
+        paragraph = "Growth is 30% for A & B, with a $5 price and an unchanged sentence."
+        book = self.make_book(popo=[{"id": 1, "page": 1, "type": "text", "content": paragraph}])
+        text = ("The actual paragraph was lost." if lost else
+                "Growth is 30\\% for A \\& B, with a \\$5 price and an unchanged sentence.")
+        (book / "tex/book.tex").write_text(
+            "\\includegraphics{images/cover.jpg}\n" + text + "\n", encoding="utf-8")
+        return book
+
+    def test_literal_escaped_punctuation_is_present_in_actual_tex(self):
+        result = self.call_book(self.literal_book())
+        self.assertTrue(result["consistent"], result)
+        self.assertEqual(result["formats"]["tex"]["missing_blocks"], [])
+
+    def test_real_missing_paragraph_still_reported(self):
+        result = self.call_book(self.literal_book(lost=True))
+        self.assertFalse(result["consistent"])
+        self.assertEqual([row["id"] for row in result["formats"]["tex"]["missing_blocks"]], [1])
+
+    def test_font_symbols_and_literal_escapes_use_distinct_markers(self):
+        body, _ = bca.format_tools._clean_tex(
+            r"30\% \& \$5 \textasciitilde{} \textasciicircum{} \textbackslash{}")
+        self.assertIn("30%", body)
+        self.assertIn("&", body)
+        self.assertIn("$5", body)
+        self.assertIn("~", body)
+        self.assertIn("^", body)
+
+    def test_actual_comment_does_not_become_literal_percentage(self):
+        body, _ = bca.format_tools._clean_tex("30\\% retained % omitted comment\nNext line")
+        self.assertIn("30% retained", body)
+        self.assertNotIn("omitted comment", body)
+        self.assertIn("Next line", body)
+
+
+class TestTexDiagonalArrowCoverage(FormatConsistencyTestBase):
+    def arrow_book(self, *, missing=False, arrow="↘", command=r"\searrow"):
+        content = f"Princeton University Press {arrow} Princeton and Oxford"
+        book = self.make_book(popo=[{"id": 1, "page": 1, "type": "text", "content": content}])
+        actual = "A different publisher line." if missing else f"Princeton University Press ${command}$ Princeton and Oxford"
+        (book / 'tex/book.tex').write_text('\\includegraphics{images/cover.jpg}\n' + actual, encoding='utf-8')
+        return book
+
+    def test_actual_exported_arrows_preserve_reference_text(self):
+        for arrow, command in [("↘", r"\searrow"), ("↗", r"\nearrow")]:
+            result = self.call_book(self.arrow_book(arrow=arrow, command=command), {"formats": ["tex"]})
+            self.assertTrue(result['consistent'], result)
+            self.assertEqual(result['formats']['tex']['missing_blocks_total'], 0)
+
+    def test_really_missing_publisher_remains_missing(self):
+        result = self.call_book(self.arrow_book(missing=True), {"formats": ["tex"]})
+        self.assertFalse(result['consistent'])
+        self.assertEqual([row['id'] for row in result['formats']['tex']['missing_blocks']], [1])
+
+    def test_unknown_command_with_arrow_prefix_is_not_guessed(self):
+        for command in [r"\searrowPrinceton", r"\nearrowCustom"]:
+            text = bca.format_tools._tex_math_text(command)
+            self.assertNotIn('↘', text)
+            self.assertNotIn('↗', text)
+
+
+class HtmlSupNeedleTest(unittest.TestCase):
+    def test_latex_and_html_sup_are_equivalent_but_real_missing_stays(self):
+        from bca.format_tools import _coverage_needle
+        source = "The solution seems obvious, $^{61}$ and it's the same solution."
+        html_sup = "The solution seems obvious, <sup>61</sup> and it's the same solution."
+        self.assertEqual(_coverage_needle(source), _coverage_needle(html_sup))
+        self.assertNotEqual(
+            _coverage_needle(source),
+            _coverage_needle("A completely different paragraph that is absent."))
+        from bca.format_tools import _check_text_coverage, _clean_md
+        block = {"id": 297, "page": 136, "type": "text", "content": source}
+        data = {"body": _clean_md(html_sup), "footnote_text": ""}
+        self.assertEqual(_check_text_coverage([block], data), [])
+        plain = html_sup.replace("<sup>61</sup>", "61")
+        self.assertEqual(_check_text_coverage([block], {"body": plain, "footnote_text": ""}), [])
 
 
 class TestTexHspaceUnwrap(unittest.TestCase):
@@ -759,8 +966,8 @@ class TestTexHspaceUnwrap(unittest.TestCase):
         raw = "本章" + chr(92) + "chapter*{第一章" + chr(92) + "hspace{0.45em}现代思想的成年}"
         match = _TEX_TITLE_RE.search(raw)
         self.assertIsNotNone(match)
-        self.assertEqual(normalize(_tex_to_text(match.group(1))),
-                         normalize("第一章现代思想的成年"))
+        self.assertEqual(bca.format_tools.normalize(_tex_to_text(match.group(1))),
+                         bca.format_tools.normalize("第一章现代思想的成年"))
 class TestFootnoteNeedleArtifacts(unittest.TestCase):
     """C6 脚注映射：\\* 转义工件与 \\textcircled{N} 圈码要在 needle/TeX 文本里对齐。"""
 
@@ -774,6 +981,24 @@ class TestFootnoteNeedleArtifacts(unittest.TestCase):
         mod = bca.format_tools
         text = mod._tex_to_text("\\textcircled{2} 这里的“他”")
         self.assertIn("②", text)
+
+    def test_space_separated_note_number_is_not_part_of_needle(self):
+        mod = bca.format_tools
+        raw = "1 The candidacy presentation drawn up by Michel Foucault ends here"
+        needle = mod._footnote_needle(raw)
+        self.assertTrue(needle.startswith("thecandidacy"), needle)
+        self.assertIn(needle, mod.normalize(
+            "The candidacy presentation drawn up by Michel Foucault ends here"))
+        self.assertEqual(mod._footnote_needle("2026 年出版的注文"),
+                         mod.normalize("2026 年出版的注文")[:mod.FOOTNOTE_NEEDLE_LEN])
+        self.assertTrue(mod._footnote_needle("1月出版的注文").startswith("1月"))
+        self.assertIn(mod._footnote_needle("2 It was published by Editions Gallimard"),
+                      mod.normalize("It was published by Editions Gallimard"))
+        for text in ("100 页处的注文", "20 世纪 80 年代的注文", "12 3 月的注文",
+                     "3 cm 厚度的注文", "2 mm 宽度的注文"):
+            with self.subTest(text=text):
+                self.assertEqual(mod._footnote_needle(text),
+                                 mod.normalize(text)[:mod.FOOTNOTE_NEEDLE_LEN])
 
 class CrossFormatNormalizationRound2Test(unittest.TestCase):
     """C5-G5 第二轮：罗马数字/短标题/无效 level/数学占比的归一与少报口径。"""
@@ -854,3 +1079,61 @@ class CrossFormatMathAndCircledTest(unittest.TestCase):
     def test_circled_markers_removed_in_normalize(self):
         mod = bca.format_tools
         self.assertEqual(mod.normalize("想法①与②"), mod.normalize("想法与"))
+
+
+class CurrencyMathBoundaryTest(unittest.TestCase):
+    def test_currency_does_not_hide_real_prose(self):
+        paragraph = ("Perhaps a glaring income split, even if new wealth is concentrated at the very top, need not be cause for concern. "
+                     "From the point of view of justice, what matters is really the fate of the disadvantaged: according to John Rawls's theory of justice, income inequalities can be justified if they benefit the less well off. "
+                     "In the United States, however, the poor have gotten poorer: In November 2012, the U.S. Census Bureau reported that more than 16 percent of the U.S. population lived in poverty, including almost 20 percent of children (the highest level since 1993), up from 14.3 percent in 2009. $^{97}$ "
+                     "And the poorest of the poor are even worse off: In 2011, extreme poverty in the United States, meaning the number of households living on less than $2 per day before government benefits, was double 1996 levels at 1.5 million households, including 2.8 million children. $^{98}$ "
+                     "In short, the problem is not just that the superrich are getting richer but also that the poorest of the poor are getting poorer.")
+        raw = "more than $50 million annually increased. " + paragraph
+        cleaned = bca.format_tools._clean_md(raw)
+        self.assertIn("Perhaps a glaring income split", cleaned)
+        self.assertIn("less than $2 per day", cleaned)
+        block = {"id": 126, "page": 53, "type": "text", "content": paragraph}
+        self.assertEqual(bca.format_tools._check_text_coverage(
+            [block], {"body": cleaned, "footnote_text": ""}), [])
+
+    def test_currency_units_and_formula_boundaries(self):
+        cleaned = bca.format_tools._clean_md(
+            "$150,000 in income, $350,000 in net wealth, $400,000 a year, "
+            "$1,600 a month, and $19,000, compared with $2.7 billion in assets. "
+            "The formula is $2x^2+3x$. More prose follows.")
+        self.assertIn("$150,000 in income", cleaned)
+        self.assertIn("$350,000 in net wealth", cleaned)
+        self.assertIn("$400,000 a year", cleaned)
+        self.assertIn("$1,600 a month", cleaned)
+        self.assertIn("$19,000, compared", cleaned)
+        self.assertIn("$2.7 billion in assets", cleaned)
+        self.assertNotIn("$2x^2+3x$", cleaned)
+        self.assertIn("More prose follows", cleaned)
+
+
+class EscapedCurrencyTexCoverageTest(unittest.TestCase):
+    def test_real_tex_paragraph_is_not_hidden_by_currency_math_cleanup(self):
+        content = ("The third cause of corruption is the low salaries of public officials. "
+                   "China's President Xi Jinping makes an annual salary of roughly U.S. \\$19,000, "
+                   "compared to U.S. President Barack Obama's \\$400,000 a year. "
+                   "Former Prime Minister Wen Jiabao's similarly meager salary did not prevent his family members "
+                   "from accumulating a hidden trove of wealth estimated at \\$2.7 billion. "
+                   "Fallen political leader Bo Xilai had an official salary of \\$1,600 a month "
+                   "but his family owned assets valued at \\$130 million. $^{59}$ Lower-level officials earn less.")
+        raw_tex = ("The third cause of corruption is the low salaries of public officials. "
+                   "China's President Xi Jinping makes an annual salary of roughly U.S. \\textbackslash{}$19,000, "
+                   "compared to U.S. President Barack Obama's $400,000 a year. "
+                   "Former Prime Minister Wen Jiabao's similarly meager salary did not prevent his family members "
+                   "from accumulating a hidden trove of wealth estimated at \\textbackslash{}$2.7 billion. "
+                   "Fallen political leader Bo Xilai had an official salary of $1,600 a month "
+                   "but his family owned assets valued at \\textbackslash{}\\$130 million. 59 Lower-level officials earn less.")
+        self.assertIn("The third cause of corruption", raw_tex)
+        body, footnotes = bca.format_tools._clean_tex(raw_tex)
+        self.assertIn("1,600 a month", body)
+        block = {"id": 295, "page": 135, "type": "text", "content": content}
+        self.assertEqual(bca.format_tools._check_text_coverage(
+            [block], {"body": body, "footnote_text": footnotes}), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -3,7 +3,8 @@
 第四场能力层交付；第 5 场工具治理后 5 个只读工具合并为 1 个
 readability_scan(checks=[...])（单项底层实现函数保留，能力不丢）。
 2026-10-31 阶段 A1（独立巡检工具缺口）新增 4 项，共 12 项 check；阶段 C1 新增 table_structure（共 13 项）；
-2026-11-01 新增 pseudo_text（生成失败伪文字清理检测；共 14 项）：
+2026-11-01 新增 pseudo_text（生成失败伪文字清理检测；共 14 项）；
+2026-11-05 新增 contd_chain（续写链只读巡检；共 15 项）：
 
 - running_head：双信号找运行头/页码泄漏——(a) Stage1 header/footer/page_number
   文本 ↔ 同页 Popo 非标题块近似匹配（high）；(b) 多页页顶重复短串（medium）；
@@ -11,9 +12,12 @@ readability_scan(checks=[...])（单项底层实现函数保留，能力不丢�
   找"前言/后记页码范围吞掉章标题"与"目录章条目对应标题落在正文起点之前"矛盾；
 - note_block：连续编号短块（N./[N]/①-⑳/a)）且编号 1..k 连续、≥3 连 →
   注文候选；已有 type=page_footnote 的连续块记 info（渲染层 P5 已管），text 型记
-  candidate（defend p21 26 条注文正是这种）；
+  candidate（defend p21 26 条注文正是这种）；原始Stage1 text误标page_footnote的编号块另给
+  source_text_note_role_review，须索引／页码／文字／bbox相符，仍须实际页图处置；
 - section_number_body：正文里独立成段的章节编号（【四】/（二）/一 …）→ 标题候选；
-- paragraph_continuation：段末延续标记（顿号/逗号/开引号）却断段 → 跨块断句候选；
+- paragraph_continuation：段末标记 / declared_contd / 页底未结束 + 阅读序邻接分层；
+  相邻下一页页顶 title 的未完句保留 review，不被 chapter_boundary 吞掉；
+  正常版式只进 counts，real_break_suspect/review 只报候选，需页图证据，不自动重连；
 - quote_pair：段内日文/中文引号配对不平衡 → 跨页/跨块断引候选；
 - quote：EPUB/md/tex（默认）+ 可选 PDF，检查同侧弯引号（两边都是 U+201D）、
   U+201C/U+201D 数量失衡、直/弯混用（EPUB 只报 info，按 DoD 可接受）、
@@ -30,8 +34,19 @@ readability_scan(checks=[...])（单项底层实现函数保留，能力不丢�
 - jp_proofread（新）：日文 OCR 校对——年号年份越界（掉首「一」）、汉字年份里的
   拉丁 O/0、段内 close-only 引号；只报候选，需人工判断；
 - pseudo_text（新，2026-11-01）：生成失败伪文字候选（图片内文字被 OCR 成正文 / 幻觉
-  n-gram 循环 / 乱码串）——image_overlap / ngram_loop / char_run / kana_noise /
-  mojibake / pdf_text_mismatch 六信号组合；只报候选，删除须页图复核后走 popo_remove 归档。
+  n-gram 循环 / 乱码串 / OCR 自评说明）——image_overlap / ngram_loop / char_run / kana_noise /
+  mojibake / pdf_text_mismatch，以及整段 ocr_failure_notice／三短语共现的 ocr_assessment_text；
+  孤立[插图]为 bare_figure_placeholder（原始 text 且同页无图块，medium，须原页复核）；
+  只报候选，删除须页图复核后走 popo_remove 归档。
+- contd_chain（新，2026-11-05）：续写链（contd）只读巡检——dangling（目标块不存在，
+  含非整数/非法负值）/ blocked（**渲染实测源块与目标块最终不在同一段**：源块走风格容器、
+  中间隔 image/table/title、中间正文块另起一段（Popo 渲染不回捞）、源/目标非正文块、自指、
+  目标在正文渲染范围外）/ unsupported（确实同段但源块已句末且 `_should_merge=False`）/
+  indented_line_group_entry（从普通宽度散文锚点进入同页同缩进连续单行组首块，medium；
+  仅提示可能有独立诗行或短行组，组内已有显式contd或缺几何证据不报，不自动清除续写）；
+  图版内联与渲染同口径核资产可达性（direct asset 或 source_id 回退，无资产不记段内图）；
+  判据复用渲染层 helper，在 `_contd_body_scope` 切出的正文切片（= `_render_popo_body` 第一刀）
+  上走一遍段落状态机；只报候选，改 contd/删块仍由 BCA 看页图后走写工具。
 
 纪律（docs/BCA-工具台-v0.md §9.2）：
 - 只读、确定性、输出小（列表 cap + 总数），每条候选带 page/block_id/文件/行号/snippet；
@@ -58,6 +73,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .context import BcaError
+from .footnote_tools import CIRCLED_CHARS
 from .pdf_tools import (
     open_pdf,
     optional_bool,
@@ -160,7 +176,7 @@ _RUNNING_HEAD_NOTE = (
     "信号 (a)：Stage1 header/footer/page_number 文本与同页 popo 非标题块压白后"
     "相等/首尾包含（短边≥5 字）/difflib≥0.85（两边≥8 字）→ high；"
     "信号 (b)：≥3 个不同页面的页顶（bbox y0≤0.2）重复短串（≤60 字、非 title）"
-    "→ medium；已被 (a) 覆盖的块不再重复计入 (b)。候选只报可疑，不动任何文件。"
+    "→ medium；正文两页且与元数据书名精确同形的非title组也仅给medium待核候选；已被 (a) 覆盖的块不再重复计入 (b)。候选只报可疑，不动任何文件。"
 )
 _BOUNDARY_NOTE = (
     "body_start/body_end 与 stage3_epub._body_range 同口径（front_matter.page_end+1 ~ "
@@ -172,7 +188,9 @@ _BOUNDARY_NOTE = (
 _NOTE_NOTE = (
     "连续注文样块：块首编号形状 N. / [N] / ①-⑳ / a) 且编号逐个 +1、≥3 连；"
     "type=all(page_footnote) 的连续块记为 info（渲染层 P5 已处理），含 text 型块"
-    "记 candidate（Stage1 把页脚注标成 text，Stage2 未识别）。只报候选，不改块。"
+    "记 candidate（Stage1 把页脚注标成 text，Stage2 未识别）。"
+    "source_text_note_role_review 另核原始Stage1 text的索引／页码／文字／bbox；"
+    "候选须实际页图复核，原始真注文、身份不符或缺Stage1不能据此改型。只报候选，不改块。"
 )
 _QUOTE_NOTE = (
     "检查口径（近似的显示层巡检，只报高置信模式）：同侧弯引号 = 开引位置被 "
@@ -523,9 +541,20 @@ def _stage1_header_leaks(ctx):
 def _repeated_top_texts(ctx, covered_ids=None):
     """信号 (b)：多页页顶重复短串（≤60 字、非 title）→ medium 运行头候选。
 
+    普通组仍须至少三页。正文范围内只有两个非title块与元数据书名精确同形时，
+    也给原页复核候选；合法title不计入，不自动删除。
     covered_ids：信号 (a) 已覆盖的块 id 集合；整组都被覆盖则不再重复报。
     """
     covered = set(covered_ids or ())
+    metadata = ctx.structure.get("metadata")
+    title = metadata.get("title") if isinstance(metadata, dict) else None
+    title_cores = set()
+    if isinstance(title, str):
+        for text in [title] + [title.split(separator, 1)[0] for separator in (":", "：")]:
+            core = _core(text)
+            if len(core) >= 3:
+                title_cores.add(core)
+    body_scope = _contd_body_scope(ctx, _contd_render_helpers() or {})
     groups = []  # [{"core": str, "blocks": [block, ...]}]
     for block in ctx.popo_blocks:
         if not isinstance(block, dict) or block.get("type") == "title":
@@ -562,7 +591,12 @@ def _repeated_top_texts(ctx, covered_ids=None):
             page = _block_page(block)
             if page is not None and page not in pages:
                 pages.append(page)
-        if len(pages) < REPEAT_MIN_PAGES:
+        exact_book_title_pair = (
+            len(pages) == 2 and group["core"] in title_cores
+            and body_scope.get("available")
+            and all(body_scope["body_start"] <= page <= body_scope["body_end"]
+                    for page in pages))
+        if len(pages) < REPEAT_MIN_PAGES and not exact_book_title_pair:
             continue
         candidate_ids = [block.get("id") for block in blocks]
         if all(block_id in covered for block_id in candidate_ids):
@@ -581,8 +615,10 @@ def _repeated_top_texts(ctx, covered_ids=None):
             "pages": pages[:10],
             "block_ids": candidate_ids[:20],
             "bbox_y0": round(_bbox_y0(first), 3) if _bbox_y0(first) is not None else None,
-            "reason": "同一短串在 {} 个不同页面的页顶重复出现（{}）".format(
-                len(pages), "、".join("p{}".format(p) for p in pages[:10])),
+            "book_title_match": exact_book_title_pair,
+            "reason": (("正文两个页面的页顶与元数据书名精确同形；须核原页" if exact_book_title_pair
+                        else "同一短串在 {} 个不同页面的页顶重复出现（{}）").format(
+                len(pages), "、".join("p{}".format(p) for p in pages[:10]))),
         })
     candidates.sort(key=lambda item: (item["page"] or 0, item.get("block_id") or 0))
     return candidates
@@ -1196,12 +1232,84 @@ def _chapter_boundary_impl(ctx, params):
 # 工具 3：note_block_scan
 # ---------------------------------------------------------------------------
 
+_NOTE_ROLE_PAREN_RE = re.compile(r"^\s*[（(]\s*\d{1,3}\s*[）)]")
+
+
+def _source_text_note_role_candidates(ctx):
+    try:
+        raw_blocks = ctx.discover_stage1()["content_list"]
+    except BcaError:
+        return []
+    pages = [b.get("page_idx") + 1 for b in raw_blocks
+             if isinstance(b, dict) and isinstance(b.get("page_idx"), int)
+             and not isinstance(b.get("page_idx"), bool)]
+    body_start, body_end = _body_range(ctx.structure, max(pages, default=0))
+    candidates = []
+    for block in ctx.popo_blocks:
+        if not isinstance(block, dict) or block.get("type") != "page_footnote":
+            continue
+        if block.get("source_label") != "text":
+            continue
+        page = _block_page(block)
+        if page is None or isinstance(page, bool) or not body_start <= page <= body_end:
+            continue
+        content = block.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        shape = _note_marker(content, "page_footnote")
+        if shape is None and not _NOTE_ROLE_PAREN_RE.match(_display(content)):
+            continue
+        source_id = block.get("source_id")
+        if not isinstance(source_id, str):
+            continue
+        stem, separator, raw_index = source_id.rpartition(":")
+        if not separator or stem != ctx.book or not raw_index.isdigit():
+            continue
+        index = int(raw_index)
+        if index >= len(raw_blocks):
+            continue
+        source = raw_blocks[index]
+        if not isinstance(source, dict) or source.get("type") != "text":
+            continue
+        if source.get("page_idx") != page - 1:
+            continue
+        if squash_fold(source.get("text") or "") != squash_fold(content):
+            continue
+        bbox = _pseudo_bbox(block)
+        raw_bbox = source.get("bbox")
+        if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+            continue
+        try:
+            raw_bbox = _pseudo_bbox({"bbox": [float(value) / 1000 for value in raw_bbox]})
+        except (TypeError, ValueError):
+            continue
+        if bbox is None or raw_bbox is None or [round(v, 6) for v in bbox] != [round(v, 6) for v in raw_bbox]:
+            continue
+        candidates.append({
+            "check": "source_text_note_role_review",
+            "status": "pending_evidence",
+            "page": page,
+            "block_id": block.get("id"),
+            "source_id": source_id,
+            "source_label": "text",
+            "stage1_index": index,
+            "stage1_type": "text",
+            "marker_form": shape[0] if shape else "paren",
+            "bbox": bbox,
+            "snippet": _clip(_display(content), 160),
+            "confidence": "medium",
+            "required_evidence": ["page_image", "source_identity"],
+            "reason": "原始Stage1同页同文字同bbox为text，现误标为page_footnote候选；须读实际页图，原始真注文与身份不符不动作",
+        })
+    return candidates
+
+
 def _note_block_impl(ctx, params):
     max_candidates = optional_int(params, "max_candidates", 100, minimum=1)
     structure = ctx.structure
     blocks = ctx.popo_blocks
     runs = _note_runs(blocks)
-    candidates = []
+    candidates = _source_text_note_role_candidates(ctx)
     infos = []
     for run in runs:
         run_blocks = [item["block"] for item in run]
@@ -1717,16 +1825,231 @@ def _section_number_body_impl(ctx, params):
     }
 
 
+_CONT_TEXT_BOUNDARY_RE = re.compile(
+    r"^\s*(?:[（(]\d{1,3}[）)]|\d+(?:\.\d+)+[、.．]?\s*"
+    r"(?![\s\S]*[%％倍亿元年月页条款项万亿])\S+)")
+_CONT_SENTENCE_END_RE = re.compile(r"[。！？!?][」』”’）)\]]*$")
+_CONT_DISPLAY_MARK_TAIL_RE = re.compile(
+    r"(?:[" + re.escape(CIRCLED_CHARS) + r"*†‡§¶]|\s)+$")
+
+
+def _near_page_end(block):
+    bbox = block.get("bbox")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return False
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or value < 0 or value > 1.5 for value in bbox):
+        return False
+    return bbox[3] >= 0.75
+
+
+def _near_page_start(block):
+    bbox = block.get("bbox")
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return False
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or value < 0 or value > 1.5 for value in bbox):
+        return False
+    return bbox[1] <= 0.2
+
+
+def _continuation_render_state(blocks, ctx):
+    """两个检查共用的渲染状态：正文范围 + body 切片上的段落归属。
+
+    Task 8 起 owner 只来自 body 切片（`_contd_body_scope`）：范围不可确定时
+    `available=False, owners={}`，model 说明原因（如
+    `unavailable:stage1_missing`），绝不把"全书都能扫"当成"全书都能渲染"。
+    `blocks` 是调用方已按阅读序排好的块表（缺省读 `ctx.popo_blocks`）。
+    """
+    helpers = _contd_render_helpers()
+    if not helpers:
+        return {"available": False, "owners": {}, "blocks": [],
+                "body_ids": frozenset(), "body_start": None, "body_end": None,
+                "total_pages": None, "model": "unavailable:helpers_unavailable",
+                "notes": ["渲染模块（stage3_epub）不可用：owner 为空（少报，不猜）"]}
+    scope = _contd_body_scope(ctx, helpers, blocks=blocks)
+    body_ids = frozenset(
+        block_id for block_id in (_int_or_none(block.get("id"))
+                                  for block in scope["blocks"])
+        if block_id is not None)
+    state = {"available": False, "owners": {}, "blocks": scope["blocks"],
+             "body_ids": body_ids, "body_start": scope["body_start"],
+             "body_end": scope["body_end"], "total_pages": scope["total_pages"],
+             "model": scope["model"], "notes": list(scope["notes"])}
+    if not scope["available"]:
+        return state
+    try:
+        levels = _contd_unit_levels(scope["blocks"], helpers, scope["toc_entries"])
+        assets = _contd_asset_model(ctx)
+        if assets is None:
+            state["notes"].append(
+                "资产来源不可用（无 workdir/content_list）：图版按可渲染处理（少报）")
+        owner, _transitions, _nodes, node_groups = _contd_render_groups(
+            scope["blocks"], helpers, levels, assets=assets)
+        for source, target in scope.get("heading_sources", {}).items():
+            owner[source] = "elem:{}".format(target)
+            _transitions[source] = "heading_lead"
+        # 第四项是节点身份映射（Popo 生产路径没有第二遍 `<p>` 合并）：owner 即渲染段落身份
+        owners = {key: node_groups.get(token, token) for key, token in owner.items()}
+        state.update({"available": True, "owners": owners,
+                      "transitions": _transitions, "model": _CONTD_OWNER_MODEL})
+        return state
+    except Exception as exc:  # noqa: BLE001 —— 渲染模型不可用时宁可 review，不升级
+        state.update({"available": False, "owners": {},
+                      "model": "unavailable:{}".format(type(exc).__name__)})
+        return state
+
+
+
+def _continuation_context(blocks, index, render_state=None):
+    source = blocks[index]
+    next_block = _contd_block_ref(blocks[index + 1]) if index + 1 < len(blocks) else None
+    between = []
+    next_text = None
+    blocked_by = None
+    for block in blocks[index + 1:]:
+        if _contd_joinable(block):
+            next_text = _contd_block_ref(block)
+            next_text.update(head=_contd_visible(block)[:80], level=block.get("level"))
+            break
+        between.append(block)
+        if blocked_by is None and not _contd_passive(block):
+            blocked_by = _contd_blocker_ref(block, "阅读序中的独立元素或版式阻断")
+    page = _block_page(source)
+    next_page = _block_page(next_text) if next_text else None
+    page_gap = next_page - page if page is not None and next_page is not None else None
+    text = _display(source.get("content")).strip()
+    plain = _CONTD_MARK_TAIL_RE.sub("", text)
+    plain = _CONT_DISPLAY_MARK_TAIL_RE.sub("", plain)
+    sentence_end = bool(_CONT_SENTENCE_END_RE.search(plain))
+    mark = _paragraph_continuation(text)
+    if not mark and (_int_or_none(source.get("contd")) or -1) >= 0:
+        mark = "declared_contd"
+    if not mark and page_gap is not None and page_gap > 0 and _near_page_end(source) \
+            and not sentence_end:
+        mark = "page_edge_unterminated"
+    first_non_passive = next((block for block in blocks[index + 1:]
+                              if not _contd_passive(block)), None)
+    has_title = any(block.get("type") == "title" or (_int_or_none(block.get("level")) or -1) > 0
+                    for block in between)
+    if next_text and (next_text["type"] == "title"
+                      or (_int_or_none(next_text.get("level")) or -1) > 0):
+        has_title = True
+    next_is_text_boundary = bool(next_text and _CONT_TEXT_BOUNDARY_RE.match(next_text["head"]))
+    passive_gap = bool(between) and all(_contd_passive(block) for block in between)
+    declared_id = _int_or_none(source.get("contd"))
+    declared_target = next((block for block in blocks[index + 1:]
+                            if block.get("id") == declared_id), None) if declared_id is not None else None
+    declared_mismatch = bool(declared_id is not None and declared_id >= 0 and next_text
+                             and declared_id != next_text["id"])
+    owners = (render_state or {}).get("owners") or {}
+    body_ids = (render_state or {}).get("body_ids")
+    body_known = (bool((render_state or {}).get("available"))
+                  and isinstance(body_ids, (set, frozenset, list, tuple)))
+    declared_known = declared_id is not None and declared_id >= 0
+    source_owner = owners.get(source.get("id"))
+    target_owner = owners.get(declared_id)
+    source_in_body = (source.get("id") in body_ids) if body_known else None
+    target_in_body = ((declared_id in body_ids)
+                      if body_known and declared_known else None)
+    crosspage_title_review = bool(
+        mark == "page_edge_unterminated" and first_non_passive
+        and (first_non_passive.get("type") == "title"
+             or (_int_or_none(first_non_passive.get("level")) or -1) > 0)
+        and page is not None and _block_page(first_non_passive) == page + 1
+        and _near_page_start(first_non_passive)
+        and not re.search(r"[.][」』”’）)\]'\"]*$", plain))
+    if crosspage_title_review:
+        classification = "review"
+    elif has_title:
+        classification = "chapter_boundary"
+    elif source_owner is not None and source_owner == target_owner and any(
+            (render_state or {}).get("transitions", {}).get(
+                _int_or_none(block.get("id"))) == "inline_image"
+            for block in between):
+        classification = "layout_normal"
+    elif next_is_text_boundary:
+        classification = "review"
+    elif mark in (":", "：") and (first_non_passive or {}).get("type") in _CONTD_FLUSH_TYPES:
+        classification = "layout_normal"
+    elif sentence_end and declared_target is not None and not declared_mismatch \
+            and source_owner is not None and source_owner == target_owner:
+        classification = "layout_normal"
+    elif sentence_end and not passive_gap:
+        classification = "review"
+    elif declared_mismatch:
+        classification = ("real_break_suspect"
+                          if not sentence_end and (render_state or {}).get("available") is True
+                          and source_owner is not None and target_owner is not None
+                          and source_owner != target_owner else "review")
+    elif passive_gap and next_text:
+        classification = "layout_normal"
+    elif mark == "page_edge_unterminated" and len(text) <= 12:
+        classification = "review"
+    elif mark and page_gap is not None and page_gap > 0 \
+            and any(block.get("type") in _CONTD_FLUSH_TYPES for block in between):
+        classification = "real_break_suspect"
+    elif between == [] and next_text:
+        classification = "layout_normal"
+    else:
+        classification = "review"
+    # `layout_normal`（"同一段/正常版式"）在**有 contd 声明**时必须有 body 渲染证据：
+    # 模型不可用不得凭邻接关系判正常；源块或声明目标在 body 渲染范围外时 owner 为空，
+    # 同样降级 review——绝不据此自动重连（Task 8）。无声明时的邻接/页脚注间隔是纯版式
+    # 事实，不受此限。
+    if classification == "layout_normal" and declared_known:
+        if not body_known:
+            classification = "review"
+        elif source_in_body is False or target_in_body is False:
+            classification = "review"
+    return {
+        "marker": mark,
+        "next_block": next_block,
+        "first_non_passive": _contd_block_ref(first_non_passive),
+        "between": [_contd_block_ref(block) for block in between],
+        "blocked_by": blocked_by,
+        "page_gap": page_gap,
+        "classification": classification,
+        "next_text": next_text,
+        "declared_contd": source.get("contd"),
+        "declared_target": _contd_block_ref(declared_target),
+        "declared_target_matches_next_text": bool(
+            declared_id is not None and declared_id >= 0 and next_text
+            and declared_id == next_text["id"]),
+        "render_owner_source": source_owner,
+        "render_owner_declared_target": target_owner,
+        "render_model_available": bool((render_state or {}).get("available")),
+        "render_source_in_body": source_in_body,
+        "render_target_in_body": target_in_body,
+    }
+
+
 def _paragraph_continuation_impl(ctx, params):
     max_candidates = optional_int(params, "max_candidates", 400, minimum=1)
+    blocks = [block for block in (ctx.popo_blocks or []) if isinstance(block, dict)]
     candidates = []
-    for block in ctx.popo_blocks or []:
+    counts = {
+        "paragraph_continuation_signals_total": 0,
+        "paragraph_continuation_real_break_suspect": 0,
+        "paragraph_continuation_review": 0,
+        "paragraph_continuation_layout_normal": 0,
+        "paragraph_continuation_chapter_boundary": 0,
+    }
+    render_state = _continuation_render_state(blocks, ctx)
+    for index, block in enumerate(blocks):
         if block.get("type") != "text" or block.get("level", -1) > 0:
             continue
-        text = _display(block.get("content")).strip()
-        mark = _paragraph_continuation(text)
+        context = _continuation_context(blocks, index, render_state=render_state)
+        mark = context.pop("marker")
         if not mark:
             continue
+        counts["paragraph_continuation_signals_total"] += 1
+        classification = context["classification"]
+        key = "paragraph_continuation_" + classification
+        counts[key] = counts.get(key, 0) + 1
+        if classification in ("layout_normal", "chapter_boundary"):
+            continue
+        text = _display(block.get("content")).strip()
         candidates.append({
             "page": _block_page(block),
             "block_id": block.get("id"),
@@ -1734,15 +2057,23 @@ def _paragraph_continuation_impl(ctx, params):
             "marker": mark,
             "confidence": "high" if mark in ("、", "，", ",", "unclosed_quote") else "medium",
             "check": "paragraph_continuation",
+            **context,
         })
-    counts = {"paragraph_continuation": len(candidates)}
+    counts["paragraph_continuation"] = len(candidates)
     return {
         "candidates": _cap_candidates(candidates, max_candidates),
         "counts": counts,
         "total": len(candidates),
         "truncated": len(candidates) > max_candidates,
-        "scope": {"book": ctx.book, "workdir": str(ctx.workdir)},
-        "note": _PARAGRAPH_CONTINUATION_NOTE,
+        "scope": {"book": ctx.book, "workdir": str(ctx.workdir),
+                  "render_model": render_state.get("model"),
+                  "render_notes": render_state.get("notes") or [],
+                  "render_body_start": render_state.get("body_start"),
+                  "render_body_end": render_state.get("body_end"),
+                  "blocks_in_body": len(render_state.get("blocks") or [])},
+        "note": _PARAGRAPH_CONTINUATION_NOTE + (
+            "；渲染模型不可用，声明目标不同的候选只 review"
+            if not render_state.get("available") else ""),
     }
 
 
@@ -1781,8 +2112,22 @@ def _quote_pair_impl(ctx, params):
 
 _SECTION_NUMBER_NOTE = ("正文里独立成段的章节编号（【四】/（二）/一 …）：应为标题却被当正文。"
                         "失败方向=只报候选不动作；修复需 BCA 判断是否提为标题层级。")
-_PARAGRAPH_CONTINUATION_NOTE = ("段末延续标记（顿号/逗号/开引号）却断开成段：疑似跨页/跨块断句。"
-                                "渲染层已做规则合并，仍剩余者多为注文/特殊版式，需 BCA 判断。")
+_PARAGRAPH_CONTINUATION_NOTE = (
+    "段末标记、已有 contd 声明、页底未结束（归一化 bbox 下沿≥75% 且无句末符）提供线索；"
+    "附 next_block/between/blocked_by/page_gap/classification/next_text。仅隔 page_footnote/"
+    "已绑图 caption、冒号引导的相邻图表=layout_normal；标题边界=chapter_boundary（只进 counts）；"
+    "跨 image/table 的页间断句=real_break_suspect；但源与声明目标 owner 相同且链上确有"
+    " inline_image 的真实连续图版续接=layout_normal；声明目标与下一正文块不同，还须渲染"
+    "段落身份确实不同才可升级（同段/helper 不可用只 review）；已句末且最终不同段只 review；"
+    "页底短文本只 review。"
+    "段落身份只来自正文渲染范围（stage3_epub._body_range 切片 = `_render_popo_body` 第一刀）："
+    "源块或声明目标在正文范围外时 owner 为空，`layout_normal`（同一段）没有渲染证据，"
+    "一律降为 review；范围不可确定（缺 Stage 1 / 非 Popo 引擎 / 非法 page_idx）时"
+    "model=unavailable:*，owner 派生结论全部只 review。"
+    "声明目标在更后块但 owner 确实相同（含真实内联链）时，不另报声明目标与 next_text 不同；"
+    "next_text 是首个可连接块，不是已确认续文；page_gap=next_text.page-source.page，"
+    "next_block 是字面相邻块，blocked_by 只取首个可连接块之前的间隔。"
+    "后两类只进候选、均需页图复核，绝不自动选目标或写 contd。")
 _QUOTE_PAIR_NOTE = ("段内日文/中文引号配对不平衡：开引号无闭（或多闭）→ 跨页/跨块断引候选。"
                     "失败方向=只报候选；连续长引文跨段属合法排版，需看上下文判断。")
 
@@ -1827,7 +2172,9 @@ _HEADING_COVERAGE_NOTE = (
     "（同页相邻短块合并 ≤5 块、单块≤8 字）与行内振り仮名（长者=短者+全假名后缀）。"
     "kinds：toc_entry_without_heading（目录有标题、成品无，high）/ stage1_heading_lost"
     "（Stage1 标了标题、该页 popo 里只有正文块，high）/ title_page_mismatch"
-    "（匹配标题页码差 > page_tolerance，medium）/ level_mismatch（层级不一致，medium）。"
+    "（匹配标题页码差 > page_tolerance，medium）/ level_mismatch（层级不一致，medium）/"
+    "heading_label_ocr_suspect（有效附属标签的同前缀序列中，字母I/l与至少两个阿拉伯数字"
+    "同伴混用，medium；须核文字层与全书体例，不自动改源字；无有效附属关系或数字同伴不足不报）。"
     "页码比对支持整书固定偏移（印刷目录页码 vs 扫描页；如 defend +23），偏移不一致时"
     "跳过 title_page_mismatch（失败方向=不猜）。Stage1 标题侧过滤运行头（同文在 header 类"
     "出现）、structure 明确不渲染页（keep=false/noise）与 front/back matter 全部页。只报候选、绝不改盘；"
@@ -2081,6 +2428,45 @@ def _page_text_windows(blocks):
     return windows
 
 
+def _heading_label_ocr_candidates(ctx):
+    """仅对有效附属标签的同前缀编号混用生成只读候选，不推定正确写法。"""
+    try:
+        from .heading_attachments import heading_state
+        attached = heading_state(ctx)
+    except BcaError:
+        return []
+    groups = defaultdict(list)
+    for block in attached["by_target"].values():
+        text = block.get("content")
+        if not isinstance(text, str):
+            continue
+        match = re.fullmatch(r"(?i)(part|chapter|section)\s+([il]|\d+)", text.strip())
+        if match:
+            groups[match.group(1).lower()].append((block, match))
+    candidates = []
+    for labels in groups.values():
+        labels.sort(key=lambda item: (_block_page(item[0]) or 0, item[0].get("id")))
+        for block, match in labels:
+            if match.group(2).lower() not in ("i", "l"):
+                continue
+            peers = [(other, other_match) for other, other_match in labels
+                     if other.get("id") != block.get("id") and other_match.group(2).isdigit()]
+            if len(peers) < 2:
+                continue
+            candidates.append({
+                "kind": "heading_label_ocr_suspect", "severity": "medium",
+                "page": _block_page(block), "block_id": block.get("id"),
+                "text": (block.get("content") or "").strip(),
+                "evidence": {"peer_ids": [peer.get("id") for peer, _ in peers],
+                             "peer_labels": [(peer.get("content") or "").strip() for peer, _ in peers],
+                             "heading_relation": "validated_heading_attachment",
+                             "prefix": match.group(1).lower()},
+                "detail": "同前缀部标题序列中字母I/l与阿拉伯数字并存；"
+                          "须核PDF文字层与全书体例，不自动更正源字",
+            })
+    return candidates
+
+
 def _heading_coverage_impl(ctx, params):
     max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
     tolerance = optional_int(params, "page_tolerance", 2, minimum=0)
@@ -2136,7 +2522,7 @@ def _heading_coverage_impl(ctx, params):
     if headings is None:
         notes.append("Stage1 缺失：跳过 stage1_heading_lost（只做目录↔标题比对）")
     blocks_by_page = _popo_by_page(blocks)
-    candidates = []
+    candidates = _heading_label_ocr_candidates(ctx)
 
     def _entry_candidate(kind, severity, text, page, evidence, detail):
         candidates.append({
@@ -3052,15 +3438,30 @@ def _table_structure_impl(ctx, params):
 
 _PSEUDO_TEXT_NOTE = (
     "生成失败伪文字候选（只读、只报候选、失败方向=少报）。kinds："
+    "ocr_failure_notice（精确整段匹配已核 OCR 失败提示，high，须页图复核，不自动删除）/ "
+    "ocr_assessment_text（OCR 自评／校验说明三短语共现，high，须页图复核，不自动删除）/ "
+    "bare_figure_placeholder（精确孤立[插图]、原始 text 且同页无图块，medium，须原页复核，不自动删除）/ "
     "image_overlap（text 块 bbox 被同页 image 块覆盖 ≥80%，且文本 ≥60 字或已出现其它可疑信号；"
     "短图注/摄影署名/ISBN/表格单元等合法内容不报）/ ngram_loop（同一 n-gram 循环重复 ≥4 次且覆盖 "
     "≥60%，给重复单元/次数/覆盖率；纯符号/单字符循环不报）/ char_run（非拉丁同字符长串 / "
     "U+FFFD·控制符 / CJK 低唯一字符率）/ kana_noise（中文书里出现假名且含平假名；"
     "日文书与片假名专名不误伤）/ mojibake（经典乱码组合）/ "
     "pdf_text_mismatch（给了真值 PDF 且该页有文字层，但块文本在文字层找不到 + 块位于图片区域内 "
-    "→ 强信号）。候选带 page/block_id/bbox/snippet/len/kinds/confidence/overlap/evidence；"
+    "→ 强信号）/ facsimile_transcript（Stage 1 空白图版占位＋同页书页题注＋纵向重叠转录文本，"
+    "且 source_id 唯一映射；high，须页图处置）。候选带 page/block_id/bbox/snippet/len/kinds/confidence/overlap/evidence；"
     "一个候选可命中多个 kind（counts 各项之和可能大于 total）。"
     "删除属写操作：必须由 BCA 用页图复核后走 popo_remove 归档（本 check 绝不改盘）。"
+)
+
+#: 已核 OCR 失败提示的整段文本；只报待核候选，绝不自动删除。
+_PSEUDO_OCR_FAILURE_NOTICES = frozenset({
+    "the image is too blurry to recognize any text content.",
+})
+
+_PSEUDO_OCR_ASSESSMENT_MARKERS = (
+    "the ground truth image displays",
+    "the provided ocr content",
+    "the ocr result is inconsistent with the ground truth",
 )
 
 #: text bbox 被同页 image bbox 覆盖多少比例才算"位于图片区域内"（失败方向=少报）
@@ -3109,6 +3510,26 @@ _PSEUDO_CONF_RANK = {"high": 0, "medium": 1, "low": 2}
 _KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\u309d\u309e\u30fd\u30fe\uff66-\uff9d]")
 #: CJK 汉字（低唯一字符率信号的前置条件，避免误伤拉丁字母文本）
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_TRAD_OBSERVE_CHARS = frozenset(
+    "們這為時國學說對來後東見開實應當經現發會傳書點麼幾樣種讓還進過語讀記論"
+    "錢農業產隊幹與於並從兩內寫華網電車馬鳥魚龍齊齒歲歷歸氣發變義樂無滅當黨"
+    "動員會議題報導處內眾數創辦幹部錯誤鬥爭經濟關係歷史運動組織標準現象")
+
+
+def _pseudo_script_mix(text, language):
+    """只供页图复核的字形观察；不是影印/伪文字判据，不产生候选。"""
+    if (language or "").strip().lower() in ("zh-hant", "zh-tw", "zh-hk", "ja", "jp", "jpn", "japanese"):
+        return None
+    chars = [char for char in text if char in _TRAD_OBSERVE_CHARS and char not in "史部象義"]
+    return {
+        "traditional_count": len(chars),
+        "traditional_ratio": round(len(chars) / len(text), 4) if text else 0.0,
+        "traditional_sample": sorted(set(chars)),
+        "observational_only": True,
+        "note": "仅作页图复核观察，不是伪文字判据；不得据此删除或提升置信度",
+    }
+
+
 #: 替换符 / NUL / C0 控制符（正文里出现即损坏）
 _CORRUPT_CHARS = ("\ufffd", "\uffff", "\x00")
 _CONTROL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -3294,8 +3715,88 @@ def _pseudo_pdf_coverage(block_text, page_text):
     return hits / len(grams)
 
 
+def _pseudo_stage1_bbox(block):
+    bbox = block.get("bbox") if isinstance(block, dict) else None
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        scaled = [float(value) / 1000.0 if abs(float(value)) > 1.5 else float(value)
+                  for value in bbox]
+    except (TypeError, ValueError):
+        return None
+    return _pseudo_bbox({"bbox": scaled})
+
+
+def _pseudo_vertical_overlap(first, second):
+    width = min(first[2], second[2]) - max(first[0], second[0])
+    height = min(first[3], second[3]) - max(first[1], second[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    return height / min(first[3] - first[1], second[3] - second[1])
+
+
+def _pseudo_facsimile_transcript(ctx):
+    try:
+        stage = ctx.discover_stage1()
+    except BcaError:
+        return {}
+    records = stage.get("content_list") or []
+    popo = ctx.popo_blocks
+    mapped = {}
+    caption_types = {"footer", "image_caption", "table_caption",
+                     "image_footnote", "table_footnote"}
+    for placeholder_index, placeholder in enumerate(records):
+        if placeholder.get("type") != "text" or (placeholder.get("text") or "").strip():
+            continue
+        placeholder_bbox = _pseudo_stage1_bbox(placeholder)
+        if placeholder_bbox is None:
+            continue
+        page = placeholder.get("page_idx")
+        for caption_index, caption in enumerate(records):
+            if caption.get("page_idx") != page or caption.get("type") not in caption_types:
+                continue
+            if "书页" not in (caption.get("text") or ""):
+                continue
+            for transcript_index, transcript in enumerate(records):
+                if transcript_index == placeholder_index or transcript.get("type") != "text":
+                    continue
+                if transcript.get("page_idx") != page:
+                    continue
+                if not (transcript.get("text") or "").strip():
+                    continue
+                transcript_bbox = _pseudo_stage1_bbox(transcript)
+                if transcript_bbox is None:
+                    continue
+                vertical_overlap = _pseudo_vertical_overlap(placeholder_bbox, transcript_bbox)
+                if vertical_overlap < 0.8:
+                    continue
+                source_id = "{}:{}".format(ctx.book, transcript_index)
+                matches = [block for block in popo if block.get("source_id") == source_id]
+                if len(matches) != 1:
+                    continue
+                if matches[0].get("content") != transcript.get("text"):
+                    continue
+                mapped[matches[0]["id"]] = {
+                    "placeholder_index": placeholder_index,
+                    "caption_index": caption_index,
+                    "transcript_index": transcript_index,
+                    "vertical_overlap": round(vertical_overlap, 3),
+                    "placeholder_bbox": placeholder_bbox,
+                    "transcript_bbox": transcript_bbox,
+                }
+    return mapped
+
+
 def _pseudo_confidence(kinds, info):
-    """候选置信度：pdf 强信号/强循环/假名占比高/长乱码串 → high；纯 overlap/乱码 → medium。"""
+    """OCR 失败/自评与 pdf 强信号/强循环/假名占比高/长乱码串 → high；纯 overlap/乱码 → medium。"""
+    if "ocr_assessment_text" in kinds:
+        return "high"
+    if "bare_figure_placeholder" in kinds:
+        return "medium"
+    if "ocr_failure_notice" in kinds:
+        return "high"
+    if "facsimile_transcript" in kinds:
+        return "high"
     if "pdf_text_mismatch" in kinds:
         return "high"
     kana = info.get("kana_noise") or {}
@@ -3318,6 +3819,18 @@ def _pseudo_confidence(kinds, info):
 def _pseudo_detail(kinds, info, overlap, image_ids):
     """候选证据的一句话摘要（人类读）。"""
     parts = []
+    if "ocr_failure_notice" in kinds:
+        parts.append("精确 OCR 失败提示（整段匹配，须页图复核，不自动删除）")
+    if "ocr_assessment_text" in kinds:
+        parts.append("OCR 自评／校验说明误作正文候选（三短语共现，须页图复核，不自动删除）")
+    if "bare_figure_placeholder" in kinds:
+        parts.append("孤立[插图]占位文字（同页无图块，须原页核实，不自动删除）")
+    if "facsimile_transcript" in kinds:
+        facsimile = info["facsimile_transcript"]
+        parts.append("Stage 1 空白图版占位＋同页书页题注＋纵向重叠转录文本"
+                     "（placeholder={}，caption={}，vertical_overlap={:.2f}）".format(
+                         facsimile["placeholder_index"], facsimile["caption_index"],
+                         facsimile["vertical_overlap"]))
     if "image_overlap" in kinds:
         parts.append("位于同页图片区域内（overlap={:.2f}，image_ids={}）".format(
             overlap, image_ids or "无"))
@@ -3385,6 +3898,7 @@ def _pseudo_text_impl(ctx, params):
     page_filter = set(pages or ())
     image_by_page = _pseudo_image_blocks(blocks)
     image_count = sum(len(items) for items in image_by_page.values())
+    facsimile_by_id = _pseudo_facsimile_transcript(ctx)
 
     pdf_path = ctx.pdf_path
     pdf_doc = None
@@ -3418,7 +3932,12 @@ def _pseudo_text_impl(ctx, params):
             if page_filter and page not in page_filter:
                 continue
             display = _display(content)
-            if len(display) < min_len:
+            exact_notice = display.strip().casefold()
+            bare_figure_placeholder = (exact_notice == "[插图]"
+                                       and block.get("type") == "text"
+                                       and block.get("source_label") == "text"
+                                       and not image_by_page.get(page))
+            if len(display) < min_len and not bare_figure_placeholder:
                 continue
             blocks_scanned += 1
             pages_seen.add(page)
@@ -3441,6 +3960,24 @@ def _pseudo_text_impl(ctx, params):
             if mojibake:
                 kinds.append("mojibake")
                 info["mojibake"] = mojibake
+            if bare_figure_placeholder:
+                kinds.append("bare_figure_placeholder")
+                info["bare_figure_placeholder"] = {
+                    "marker": exact_notice,
+                    "same_page_image_blocks": len(image_by_page.get(page, ())),
+                }
+            if exact_notice in _PSEUDO_OCR_FAILURE_NOTICES:
+                kinds.append("ocr_failure_notice")
+                info["ocr_failure_notice"] = {"exact_notice": exact_notice}
+            assessment_markers = [marker for marker in _PSEUDO_OCR_ASSESSMENT_MARKERS
+                                  if marker in exact_notice]
+            if len(assessment_markers) == len(_PSEUDO_OCR_ASSESSMENT_MARKERS):
+                kinds.append("ocr_assessment_text")
+                info["ocr_assessment_text"] = {"matched_markers": assessment_markers}
+            facsimile = facsimile_by_id.get(block.get("id"))
+            if facsimile:
+                kinds.append("facsimile_transcript")
+                info["facsimile_transcript"] = facsimile
 
             # image_overlap：只在"长文本或文字已可疑"时计入（短图注/署名/ISBN 不报）
             bbox = _pseudo_bbox(block)
@@ -3504,6 +4041,12 @@ def _pseudo_text_impl(ctx, params):
                     "signals": info,
                     "language": language or None,
                     "image_blocks_on_page": len(image_by_page.get(page, ())),
+                    "plate_context": {
+                        "same_page_image_blocks": len(image_by_page.get(page, ())),
+                        "image_overlap": round(overlap, 3),
+                        "script_mix": _pseudo_script_mix(display, language),
+                        "note": "仅注解既有候选；无图/邻图均不证明影印，需页图证据",
+                    },
                 },
             })
     finally:
@@ -3548,7 +4091,980 @@ def _pseudo_text_impl(ctx, params):
     }
 
 
-#: 规范 check 名与执行顺序（14 项；单 check 平铺旧契约，多 check 返回 results 分组）
+# ---- contd_chain -----------------------------------------------------------
+
+_CONTD_CHAIN_NOTE = (
+    "contd 续写链只读巡检（只报候选、绝不写盘；失败方向=少报）。kinds："
+    "dangling（contd 指向不存在的块 / 非整数 / 非法负值——渲染层解不出目标，high）/ "
+    "blocked（声明了续写，但**渲染实测源块与目标块最终不在同一段**：源块走风格容器、"
+    "中间隔 image/table/title(level>0)、中间正文块另起一段（Popo 渲染不回捞）、"
+    "源块/目标块本身不是可拼接的正文块、自指；high）/ "
+    "unsupported（两块确实同段、源块已句末 且 stage3_epub._should_merge 判 False："
+    "声明与文本证据不符，medium；源→目标链上确有 inline_image 的真实内联不重复报）。"
+    "判句末先剥段末上标/圈码标记；判合并复用 `_contd_seg` 把 LaTeX 上标归一为渲染形状，"
+    "indented_line_group_entry（contd 从普通宽度散文锚点进入同页、同缩进的至少三个"
+    "连续单行块的首块，medium；可能是独立诗行或短行组，须核原页，不自动清除续写）。"
+    "组内已有显式 contd、缺 bbox／缩进／普通宽度锚点时不报，不猜测行组角色。"
+    "不让原始 `$^{①}$` 掩盖与 `<sup>①</sup>`／裸圈码相同的文本证据。"
+    "数字上标另由 `_NUMERIC_SUP_END` 与渲染共用：只在句末标点紧邻1–3位数字的"
+    " LaTeX／HTML上标时命中；裸数字、普通年份和公式不得因此当成脚注。"
+    "句末识别读原始 content（保留上标标签），合并判定读 `_contd_seg`（渲染同形），"
+    "不得把HTML上标提前剥成普通数字后宣称无法判句末。"
+    "英文句点与1–3位上标已纳入既有守卫；普通裸数字和非法上标形态不放宽。"
+    "图版不是一律阻断：渲染判据放行时，连续 image 可留在同一续写段；表格和正向层级"
+    "标题仍是硬边界，无资产图版不内联。"
+    "判据复用渲染层同一套 helper（`_rule_merge_ok`/`_should_merge`/`_dehyphen_join`/"
+    "`_MERGE_CHAIN_MAX`/`popo.styles.block_style`）：全文档走一遍段落状态机（累计段落文本"
+    "决定引号/句末/标题信号，切窗会误判）——因此**中间块"
+    "被规则回捞的声明不会被误报**（qinhan 2333、saint 50 第一遍状态机同段）。"
+    "只描述 Popo 生产路径 `_render_popo_body → _emit_popo_body`；旧引擎的"
+    "`_merge_broken_paragraphs` 第二遍 `<p>` 合并不在此建模（该函数只服务旧引擎，"
+    "本 check 不调用），因此走旧引擎渲染的 workdir 上结果可能偏多报。"
+    "阅读序 = popo_blocks 列表顺序（渲染同序；未复算 merge_cross_page_tables）。"
+    "中间只隔 page_footnote / 已绑图的 caption·footnote 属正常版式，不报。"
+    "正文渲染范围（Task 8）：段落归属只算 `_render_popo_body` 实际渲染的块——总页数取"
+    "Stage 1 content_list 最大 page_idx+1，范围复用 stage3_epub._body_range 的 "
+    "front/back matter 口径。目标块真实存在但在正文范围外 → blocked 并写明实际范围"
+    "（**不是** dangling）；源块在正文范围外 → 不判其渲染归属（只进 "
+    "scope.declarations_outside_body，不虚构 front/back 续写语义）；范围不可确定"
+    "（缺 Stage 1 / 非 Popo 引擎 / 非法 page_idx）→ 只报可确定的 dangling，"
+    "blocked/unsupported 跳过。"
+    "处置：blocked/unsupported 由 BCA 看页图判断是否改 contd（popo_update）或删块；"
+    "table_merge / render_as_image 的悬空引用不在本 check 范围。"
+    "图版资产可达性已建模（与 stage3_epub._render_popo_body 的 image_html 同口径）："
+    "image 只有在渲染真能产出 `<img>` 时才算段内图——direct asset（workdir 内真实文件）"
+    "或 source_id 末段整数索引 content_list 的 img_path/image_path 非空；两条都不成立时"
+    "不记 inline_image，blocked 原因写“图版取不到资产”，但图版仍是 flush_para 出来的"
+    "段落硬边界（渲染确实断段）。资产来源取不到（无 workdir/content_list）时按可渲染"
+    "处理（少报，不新增误报）。"
+    "未建模范围（不声称已覆盖）：渲染前的 merge_cross_page_tables（跨页表格合并会改块表）、"
+    "`_mathmlify`/中文标点转换对文本的改写，以及 table 的 render_as_image 资产"
+    "（无资产时渲染回退 HTML 表，本 check 仍按表格硬边界判）。"
+)
+
+#: 渲染层会 flush_para（收束段落）的块类型
+_CONTD_FLUSH_TYPES = ("image", "table")
+
+#: 已绑图时会随视觉块渲染、直接 continue（不参与段落流）的块类型
+_CONTD_VISUAL_TYPES = ("image_caption", "table_caption",
+                       "image_footnote", "table_footnote")
+
+#: 段末上标脚注标记（$^{①}$ / <sup>①</sup>）——判"已句末"前先剥掉
+_CONTD_MARK_TAIL_RE = re.compile(
+    r"(?:\$[\^_]\{[^{}]*\}\$|<su[pb]>.*?</su[pb]>|\s)+$", re.S)
+
+#: Popo 渲染路径的引擎名——**必须与 stage3_epub 的渲染闸门逐字一致**
+#: （`generate_epub` 里两处 `structure.get("engine") in (...)`）。判断用成员式
+#: `structure.get("engine") in _CONTD_POPO_ENGINES`：缺字段/空串/非字符串一律不命中，
+#: 与 stage3 的行为相同（那些书走旧引擎，`_render_popo_body` 不参与渲染）。
+#: 注意别把 Stage 1 的引擎名（产物目录名，如 "vlm"）当成渲染证据；stage2_vlm 写出的
+#: structure 取值是 "vlm-hybrid"。`tests/test_bca_scan_contd_chain.py::
+#: test_engine_list_matches_stage3_gate_exactly` 直接比对 stage3 源码，防止漂移。
+_CONTD_POPO_ENGINES = ("popo", "hybrid", "vlm-hybrid")
+
+#: 正文范围 + body 切片的模型名（进巡检 scope，便于解释"扫得到却判不了"）
+_CONTD_BODY_MODEL = "contd_body_scope_v1"
+
+#: body 切片上的段落归属模型名（Task 8 起 v2：owner 只来自正文范围）
+_CONTD_OWNER_MODEL = "contd_paragraph_map_v2"
+
+
+def _contd_render_helpers():
+    """渲染层的段落状态判定函数（懒加载；取不到 → 整项少报，不猜）。
+
+    只借用 stage3_epub 的同一套 helper（不另立一套合并规则），风格通道借
+    popo.styles.block_style；`body_range` 直接取 stage3_epub._body_range，正文范围
+    与生产渲染同源（不在巡检里另解析页码）。返回 dict；任一关键件缺失就返回 None。
+    """
+    try:
+        from stage3_epub import (_MERGE_CHAIN_MAX, _SENTENCE_END, _body_range,
+                                 _contd_following_text, _contd_inline_image_ok,
+                                 _convert_latex_sup, _dehyphen_join,
+                                 _footnote_contd_continuations, _indented_source_line_ids,
+                                 _popo_asset_path, _previous_text_bbox, _rule_merge_ok, _should_merge,
+                                 _spine_from_toc)
+    except Exception:  # noqa: BLE001 —— 渲染模块不可用：少报，不猜
+        return None
+    try:
+        from popo.styles import block_style
+    except Exception:  # noqa: BLE001 —— 风格通道不可用：按普通段落（宁可少报）
+        block_style = None
+    return {
+        "should_merge": _should_merge,
+        "sentence_end": _SENTENCE_END,
+        "rule_merge_ok": _rule_merge_ok,
+        "previous_text_bbox": _previous_text_bbox,
+        "dehyphen_join": _dehyphen_join,
+        "convert_latex_sup": _convert_latex_sup,
+        "contd_following_text": _contd_following_text,
+        "indented_source_line_ids": _indented_source_line_ids,
+        "footnote_contd_continuations": _footnote_contd_continuations,
+        "contd_inline_image_ok": _contd_inline_image_ok,
+        "popo_asset_path": _popo_asset_path,
+        "merge_chain_max": _MERGE_CHAIN_MAX,
+        "spine_from_toc": _spine_from_toc,
+        "body_range": _body_range,
+        "block_style": block_style,
+    }
+
+
+def _contd_stage1_total_pages(ctx):
+    """总页数 = Stage 1 `content_list` 的最大 `page_idx+1`（stage3 generate_epub 口径）。
+
+    返回 (total_pages, note, reason)：
+      - Stage 1 缺失/不可读 → (None, 说明, "stage1_missing")：不推断总页数，也不许
+        拿 popo 最大页或 `len(content_list)` 顶上；
+      - 文件在但清单为空 → (0, 说明, None)：空清单不是缺失，总页数按渲染层的
+        `default=0` 取，正文范围仍交给 `_body_range` 决定；
+      - 有非法 `page_idx`（bool/负数/非整数）→ (None, 说明, "stage1_invalid_pages")：
+        生产口径算不出总页数，不猜。
+    """
+    try:
+        stage1 = ctx.discover_stage1()
+    except AttributeError:  # 非真实产物上下文（无 Stage1 接口）
+        return (None, "ctx 无 Stage 1 接口：总页数不可确定（不推断全书）",
+                "stage1_missing")
+    except BcaError as exc:
+        return (None, "Stage 1 缺失/不可读：总页数不可确定（{}）".format(
+            _clip(str(exc), 120)), "stage1_missing")
+    except Exception as exc:  # noqa: BLE001 —— 读取异常同样不可确定
+        return (None, "Stage 1 读取异常（{}）：总页数不可确定".format(
+            type(exc).__name__), "stage1_missing")
+    content_list = stage1.get("content_list") if isinstance(stage1, dict) else None
+    if not isinstance(content_list, list):
+        return None, "Stage 1 content_list 不是数组：总页数不可确定", "stage1_missing"
+    if not content_list:
+        return (0, "Stage 1 content_list 为空：总页数按 0（渲染层 default=0），"
+                   "正文范围交由 _body_range 决定", None)
+    pages = []
+    for item in content_list:
+        index = item.get("page_idx", 0) if isinstance(item, dict) else None
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            return (None, "Stage 1 content_list 有非法 page_idx（{!r}）："
+                          "生产口径算不出总页数".format(index),
+                    "stage1_invalid_pages")
+        pages.append(index + 1)
+    return max(pages), "", None
+
+
+def _contd_body_scope(ctx, helpers, blocks=None):
+    """正文渲染范围 + body 切片（与 `_render_popo_body` 的第一刀同口径）。
+
+    `_render_popo_body` 先按 `body_start <= page <= body_end` 切片，再算
+    contd_targets、标题层级回退与 img_lookup；巡检的段落归属只吃同一份切片。
+    总页数与范围一律复用生产口径（Stage 1 最大 `page_idx+1` +
+    `stage3_epub._body_range`），不自行解析页码、不保留全书 owner。
+
+    返回 `{available, blocks, toc_entries, body_start, body_end, total_pages,
+    model, notes}`。`blocks` 只含正文页范围内的块，contd_targets、标题层级回退、
+    段落回看与资产判断都读它。范围不可确定时 `available=False, blocks=[],
+    model="unavailable:<原因>"`——绝不退化成"全书都是正文"。段落 owner 不在本返回值里：
+    它由 `_continuation_render_state` 在 `available=True` 时用 `blocks` 跑出来，
+    `available=False` 时固定为 `{}`（没有范围就没有 owner）。
+
+    `blocks` 可显式传入（调用方已排好阅读序的块表）；默认读 `ctx.popo_blocks`。
+    """
+    notes = []
+    try:
+        structure = ctx.structure
+    except AttributeError:
+        structure = {}
+    except BcaError as exc:
+        structure = {}
+        notes.append("structure 不可读（{}）：章层级按正文标题推断".format(
+            _clip(str(exc), 120)))
+    if not isinstance(structure, dict):
+        structure = {}
+    toc_entries = structure.get("toc_entries") or []
+    if not isinstance(toc_entries, list):
+        notes.append("structure.toc_entries 不是数组：标题层级按正文标题推断")
+        toc_entries = []
+
+    scope = {"available": False, "blocks": [], "toc_entries": toc_entries,
+             "body_start": None, "body_end": None, "total_pages": None,
+             "model": "unavailable:body_scope", "notes": notes}
+
+    engine = structure.get("engine")
+    if engine not in _CONTD_POPO_ENGINES:
+        scope["model"] = "unavailable:engine_not_popo"
+        notes.append("引擎 {!r} 不在 Popo 渲染闸门内（{}）：stage3 不走 `_render_popo_body`，"
+                     "不套用 Popo body 模型".format(
+                         engine, "/".join(_CONTD_POPO_ENGINES)))
+        return scope
+
+    total_pages, note, reason = _contd_stage1_total_pages(ctx)
+    if note:
+        notes.append(note)
+    if reason is not None:
+        scope["model"] = "unavailable:{}".format(reason)
+        return scope
+    scope["total_pages"] = total_pages
+
+    body_range = (helpers or {}).get("body_range")
+    if body_range is None:
+        scope["model"] = "unavailable:body_range"
+        notes.append("渲染层 _body_range 不可用：正文范围不可确定")
+        return scope
+    try:
+        body_start, body_end = body_range(structure, total_pages)
+        body_start, body_end = int(body_start), int(body_end)
+    except Exception as exc:  # noqa: BLE001 —— 算不出范围就不给 owner
+        scope["model"] = "unavailable:body_range"
+        notes.append("_body_range 计算失败（{}）：正文范围不可确定".format(
+            type(exc).__name__))
+        return scope
+
+    if blocks is None:
+        try:
+            blocks = ctx.popo_blocks
+        except BcaError as exc:
+            scope["model"] = "unavailable:popo_blocks"
+            notes.append("popo_blocks 不可读（{}）".format(_clip(str(exc), 120)))
+            return scope
+    ordered = [block for block in (blocks or []) if isinstance(block, dict)]
+    inside = []
+    for block in ordered:
+        page = _block_page(block)
+        if page is not None and body_start <= page <= body_end:
+            inside.append(block)
+    if structure.get("heading_attachments"):
+        from .heading_attachments import heading_state
+        attached = heading_state(ctx)
+        for pending in attached["pending"]:
+            notes.append("heading_attachment pending: " + pending["reason"])
+        if attached["source_ids"]:
+            inside = [b for b in inside if b.get("id") not in attached["source_ids"]]
+            scope["heading_sources"] = {lead["id"]: target for target, lead
+                                        in attached["by_target"].items()}
+    scope.update({"available": True, "blocks": inside, "body_start": body_start,
+                  "body_end": body_end, "model": _CONTD_BODY_MODEL})
+    return scope
+
+
+def _contd_asset_model(ctx):
+    """渲染层 image 分支的资产来源：`{"workdir", "content_list"}`。
+
+    与 `stage3_epub._render_popo_body` 同源——direct asset 相对 `workdir`（渲染传的
+    是书的输出目录），旧回退索引 `source_id` 末段整数到 `content_list`。任一侧取不到
+    就只建模另一侧；两侧都取不到返回 None（调用方按旧口径处理，失败方向=不动作）。
+    只读：`discover_stage1` 有 ctx 级缓存，不写盘、不抛整书异常。
+    """
+    if ctx is None:
+        return None
+    try:
+        workdir = str(ctx.workdir or "")
+    except Exception:  # noqa: BLE001 —— workdir 取不到：只建模回退
+        workdir = ""
+    content_list = None
+    try:
+        stage1 = ctx.discover_stage1()
+    except Exception:  # noqa: BLE001 —— 无 Stage1 产物：只建模 direct asset
+        stage1 = None
+    if isinstance(stage1, dict):
+        content_list = stage1.get("content_list")
+        if not isinstance(content_list, list):
+            content_list = None
+    if not workdir and content_list is None:
+        return None
+    return {"workdir": workdir, "content_list": content_list}
+
+
+def _contd_image_renderable(block, helpers, assets):
+    """这块 image 在渲染层会不会产出 `<img>`（= `image_html` 非空）。
+
+    口径同 `stage3_epub._render_popo_body` 的图片分支：先 direct asset（
+    `_popo_asset_path` 只认 workdir 内真实文件），失败再按旧回退取
+    `content_list[idx]["img_path"] or ["image_path"]` 的文件名（只要求非空，不要求
+    文件在盘上）。两条都不成立 → 渲染 `flush_para` 后不产出元素。
+
+    `assets` 为 None（资产来源取不到）→ 按可渲染处理：保持旧结论、只可能少报。
+    """
+    if assets is None:
+        return True
+    asset_resolver = (helpers or {}).get("popo_asset_path")
+    if asset_resolver is not None:
+        try:
+            if asset_resolver(block, assets.get("workdir") or ""):
+                return True
+        except Exception:  # noqa: BLE001 —— 资产解析异常：按不可达（不猜有图）
+            pass
+    content_list = assets.get("content_list")
+    if not isinstance(content_list, list):
+        return False
+    try:
+        index = int(str(block.get("source_id", "")).rsplit(":", 1)[1])
+        source = content_list[index]
+        img_path = source.get("img_path", "") or source.get("image_path", "")
+        if not isinstance(img_path, str) or not img_path.strip():
+            return False
+        return bool(Path(img_path).name)
+    except (ValueError, IndexError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def _contd_unit_levels(ordered, helpers, toc_entries):
+    """章/编层级（与 `_render_popo_body` 切 unit 的同一口径）。
+
+    口径同 `_render_popo_body`：先用目录条目形状（`_spine_from_toc`），无目录信息时
+    回退到正文顶层标题的最小 level。返回 (partition_level, spine_level)。
+    自 Task 9 删除第二遍 `<p>` 合并后，这个层级与 `nodes["unit"]` 已**没有任何判定或
+    输出消费者**，只为历史调用形状保留（含 `_contd_render_groups` 的第三个参数）；
+    不要据此声称巡检用了单元证据，是否删除留待后续。
+    """
+    partition_level, spine_level = helpers["spine_from_toc"](toc_entries or [])
+    if spine_level is not None:
+        return partition_level, spine_level
+    title_levels = sorted({
+        block.get("level") for block in ordered
+        if block.get("type") == "title"
+        and _int_or_none(block.get("level")) is not None
+        and block.get("level") > 0
+    })
+    return partition_level, (title_levels[0] if title_levels else 1)
+
+
+def _contd_visible(block):
+    return _display(block.get("content"))
+
+
+def _contd_image_bound(block):
+    target = block.get("image", -1)
+    return _int_or_none(target) is not None and target >= 0
+
+
+def _contd_styled(block, helpers):
+    """渲染层的风格通道判定：这块会进风格容器（不参与段落拼接）。
+
+    口径同 `stage3_epub._render_popo_body.style_key_of`：只有文本类块、正文非空、
+    且 `style` 是白名单风格时才算（`style_is_grouped` 只影响分组，不影响"是否成风格块"）。
+    """
+    if not helpers or helpers.get("block_style") is None:
+        return False
+    block_type = block.get("type", "text")
+    if block_type not in ("", "text", "paragraph"):
+        return False
+    if not (block.get("content") or "").strip():
+        return False
+    return helpers["block_style"](block) is not None
+
+
+def _contd_passive(block):
+    """渲染层遇到它既不 flush 段落、也不成为 open_para（版式间隙块）。"""
+    block_type = block.get("type", "text")
+    if block_type in _CONTD_FLUSH_TYPES:
+        return False
+    if block_type == "title" and (_int_or_none(block.get("level")) or -1) > 0:
+        return False
+    if block_type == "page_footnote":
+        return True
+    if block_type in _CONTD_VISUAL_TYPES and _contd_image_bound(block):
+        return True
+    return not _contd_visible(block)
+
+
+def _contd_joinable(block):
+    """该块会走渲染层"文本/公式"分支并成为段落——才可能被 contd 拼上。"""
+    block_type = block.get("type", "text")
+    if block_type in _CONTD_FLUSH_TYPES or block_type == "page_footnote":
+        return False
+    if block_type in _CONTD_VISUAL_TYPES and _contd_image_bound(block):
+        return False
+    if block_type == "title" and (_int_or_none(block.get("level")) or -1) > 0:
+        return False
+    return bool(_contd_visible(block))
+
+
+def _contd_seg(block, helpers):
+    """块内容 → 渲染层段落文本（只做 LaTeX 上标转换，与 `_render_popo_body.convert`
+    的标记层一致；标点转换 / `_mathmlify` 未模拟，见 note 的未建模范围）。"""
+    content = block.get("content") or ""
+    try:
+        return helpers["convert_latex_sup"](content)
+    except Exception:  # noqa: BLE001 —— 转换失败按原文（保守，不新增判断）
+        return content
+
+
+def _contd_blocker_ref(block, why):
+    """blocker 证据（id/type/page + 可解释原因）。"""
+    return {
+        "id": block.get("id"),
+        "type": block.get("type"),
+        "page": _block_page(block),
+        "why": why,
+    }
+
+
+def _contd_block_ref(block):
+    """evidence 里的块摘要（渲染层证据对齐用）。"""
+    if not isinstance(block, dict):
+        return None
+    return {
+        "id": block.get("id"),
+        "page": _block_page(block),
+        "type": block.get("type"),
+        "level": block.get("level"),
+        "text_chars": len(_contd_visible(block)),
+        "tail": _contd_visible(block)[-40:],
+    }
+
+
+def _contd_paragraph_map(ordered, contd_targets, helpers, unit_levels, assets=None):
+    """全文档走一遍渲染层的段落状态机，返回"块 → 段落节点"映射。
+
+    与 `_render_popo_body` 的循环同序同规则（`contd` 目标 → `_rule_merge_ok` 回捞 →
+    另起一段），风格通道同 `style_key_of`。只记段落归属，不产 HTML。必须是**全文档**
+    一遍：`_rule_merge_ok`/`_should_merge` 看的是累计段落文本（未闭合引号、段末标点、
+    标题形态都取决于前面的块），从声明处切窗会得出与渲染相反的结论（defend 549 实测）。
+
+    `assets` 为渲染层资产来源（`_contd_asset_model`）：image 只有在渲染真能产出
+    `<img>` 时才允许 `inline_image`，否则按 `flush_para` 的硬边界处理。
+
+    返回 (owner, transitions, nodes)：
+    - owner: 块 id → 节点 token（"p:<段落起始块 id>" / "elem:<块 id>" / "style:<块 id>"）
+    - transitions: 块 id → 该块走了哪条分支（start/contd_join/rule_join/inline_image/
+      element/image_no_asset/style/passive）
+    - nodes: token → {"kind": "p"|"element"|"style", "start": 起始块 id, "text": 段落文本,
+      "unit": 编/章单元序号}——unit 仅为历史调用形状保留，无判定/输出消费者
+      （不参与归并，也不出现在候选里）
+    """
+    partition_level, spine_level = unit_levels
+    owner = {}
+    transitions = {}
+    nodes = {}
+    open_text = None
+    open_token = None
+    open_page = 0
+    open_source = None
+    chain = 0
+    unit = 0
+    for index, block in enumerate(ordered):
+        block_id = block.get("id")
+        key = _int_or_none(block_id)
+        block_type = block.get("type", "text")
+        level = _int_or_none(block.get("level")) or -1
+        if (block_type == "title" and level > 0
+                and (level <= spine_level
+                     or (partition_level is not None and level <= partition_level))):
+            unit += 1
+        if _contd_styled(block, helpers):
+            open_text, open_token, chain = None, None, 0
+            open_source = None
+            token = "style:{}".format(block_id)
+            nodes.setdefault(token, {"kind": "style", "start": block_id,
+                                     "text": "", "unit": unit})
+            owner[key] = token
+            transitions[key] = "style"
+            continue
+        if block_type == "image":
+            renderable = _contd_image_renderable(block, helpers, assets)
+        else:
+            renderable = True
+        if block_type == "image" and open_text is not None and renderable:
+            next_text = helpers["contd_following_text"](ordered, index, contd_targets)
+            if helpers["contd_inline_image_ok"](open_text, next_text):
+                owner[key] = open_token
+                transitions[key] = "inline_image"
+                continue
+        if block_type in _CONTD_FLUSH_TYPES or (block_type == "title" and level > 0):
+            open_text, open_token, chain = None, None, 0
+            open_source = None
+            token = "elem:{}".format(block_id)
+            nodes.setdefault(token, {"kind": "element", "start": block_id,
+                                     "text": "", "unit": unit})
+            owner[key] = token
+            # 无资产图版不产出 `<img>`，但 `flush_para` 已把源段收束——段落边界仍
+            # 真实存在，只把"因为取不到资产"记进 transition（见 _contd_kill_why）
+            transitions[key] = "element" if renderable else "image_no_asset"
+            continue
+        if _contd_passive(block):
+            transitions[key] = "passive"
+            continue
+        seg = _contd_seg(block, helpers)
+        page = block.get("page", 0)
+        if key is not None and key in contd_targets and open_text is not None:
+            open_text = helpers["dehyphen_join"](open_text, seg)
+            open_page = page
+            owner[key] = open_token
+            transitions[key] = "contd_join"
+            nodes[open_token]["text"] = open_text
+            open_source = seg
+            continue
+        if (open_text is not None and chain < helpers["merge_chain_max"]
+                and helpers["rule_merge_ok"](
+                    open_text, seg, page, open_page,
+                    helpers["previous_text_bbox"](ordered, index), block.get("bbox"),
+                    open_source)):
+            open_text = helpers["dehyphen_join"](open_text, seg)
+            open_page = page
+            chain += 1
+            owner[key] = open_token
+            transitions[key] = "rule_join"
+            nodes[open_token]["text"] = open_text
+            open_source = seg
+            continue
+        token = "p:{}".format(block_id)
+        nodes.setdefault(token, {"kind": "p", "start": block_id, "text": seg,
+                                 "unit": unit})
+        open_text, open_token, open_page, chain = seg, token, page, 0
+        open_source = seg
+        owner[key] = token
+        transitions[key] = "start"
+    return owner, transitions, nodes
+
+
+def _contd_render_groups(ordered, helpers, unit_levels, assets=None):
+    """块 id → 渲染段落：目标 id 集合 + **一遍**段落状态机的同一口径。
+
+    第四项 `groups` 是节点身份映射（`token → token`）：Popo 生产路径
+    `_render_popo_body → _emit_popo_body` 没有第二遍 `<p>` 合并
+    （`_merge_broken_paragraphs` 只挂旧引擎），所以这里不做任何 token 归并——
+    保留四元返回只为兼容既有调用形状，读到的是第一遍的段落身份。
+
+    `assets`（`_contd_asset_model` 的返回值）透传给 `_contd_paragraph_map`：图版
+    资产可达性是这一个模型的一部分，`contd_chain` 与 `paragraph_continuation` 都读它。
+    """
+    contd_targets = {
+        block.get("contd") for block in ordered
+        if _int_or_none(block.get("contd")) is not None and block.get("contd") >= 0
+    }
+    owner, transitions, nodes = _contd_paragraph_map(
+        ordered, contd_targets, helpers, unit_levels, assets=assets)
+    groups = {token: token for token in nodes}
+    return owner, transitions, nodes, groups
+
+
+def _contd_page_label(block):
+    """块页码的可读标签（"第 N 页" / "页码未知"）——给范围外证据用。"""
+    page = _block_page(block)
+    return "第 {} 页".format(page) if page is not None else "页码未知"
+
+
+def _contd_kill_why(block, transition):
+    """断链块的可解释原因（按它在渲染层走的分支；前缀"源块/中间块/目标块："由调用方加）。"""
+    block_type = block.get("type", "text")
+    if transition == "style":
+        return "走风格容器（style={}）：渲染只把行放进容器，contd 的段落拼接不执行".format(
+            block.get("style"))
+    if transition == "image_no_asset":
+        return ("图版取不到资产（workdir 内没有该 asset，source_id 也解不出 content_list 的 "
+                "img_path/image_path）：渲染不产出 `<img>`，flush_para 收束源段落")
+    if transition == "element":
+        return "{} → flush_para 收束源段落".format(block_type or "element")
+    if transition == "passive":
+        return "在渲染层被跳过（页脚注/已绑图说明/无正文），不参与段落流"
+    return "正文块另起一段（`_rule_merge_ok` 不回捞）：目标块会接到它后面"
+
+
+def _contd_chain_impl(ctx, params):
+    max_candidates = optional_int(params, "max_candidates", 200, minimum=1)
+    try:
+        blocks = ctx.popo_blocks
+    except BcaError as exc:  # 块表缺失 → 软失败（只读巡检不猜）
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"book": ctx.book, "workdir": str(ctx.workdir),
+                      "blocks_scanned": 0, "declarations": 0, "pages": 0,
+                      "sentence_end_gate": False,
+                      "max_candidates": max_candidates},
+            "note": _CONTD_CHAIN_NOTE + "本轮说明：popo_blocks 不可读（{}）：跳过（软失败）".format(
+                _clip(str(exc), 120)),
+        }
+
+    notes = []
+    ordered = [block for block in (blocks or []) if isinstance(block, dict)]
+    by_id = {}
+    index_of = {}
+    for position, block in enumerate(ordered):
+        block_id = block.get("id")
+        if _int_or_none(block_id) is None:
+            continue
+        by_id.setdefault(block_id, block)
+        index_of.setdefault(block_id, position)
+    helpers = _contd_render_helpers()
+    if helpers is None:
+        notes.append("渲染模块（stage3_epub）不可用：只报 dangling，"
+                     "blocked/unsupported 跳过（少报，不猜）")
+        scope = {"available": False, "blocks": [], "toc_entries": [],
+                 "body_start": None, "body_end": None, "total_pages": None,
+                 "model": "unavailable:helpers_unavailable", "notes": []}
+    else:
+        scope = _contd_body_scope(ctx, helpers, blocks=ordered)
+        notes.extend(scope["notes"])
+    body_ids = set()
+    for body_block in scope["blocks"]:
+        body_id = _int_or_none(body_block.get("id"))
+        if body_id is not None:
+            body_ids.add(body_id)
+    owner, transitions, nodes = ({}, {}, {})
+    node_groups = {}
+    if helpers is not None and scope["available"]:
+        unit_levels = _contd_unit_levels(scope["blocks"], helpers,
+                                         scope["toc_entries"])
+        assets = _contd_asset_model(ctx)
+        if assets is None:
+            notes.append("资产来源不可用（无 workdir/content_list）：图版按可渲染处理"
+                         "（少报，不新增误报）")
+        owner, transitions, nodes, node_groups = _contd_render_groups(
+            scope["blocks"], helpers, unit_levels, assets=assets)
+        for source, target in scope.get("heading_sources", {}).items():
+            owner[source] = "elem:{}".format(target)
+            transitions[source] = "heading_lead"
+    if helpers is not None and not scope["available"]:
+        notes.append("正文渲染范围不可确定（render_model={}）：只报 dangling，"
+                     "blocked/unsupported 跳过（少报，不猜）".format(scope["model"]))
+
+    def sentence_finished(text):
+        """源块是否已句末（先剥段末上标脚注标记，再判句末标点）。"""
+        if helpers is None:
+            return False
+        core = _CONTD_MARK_TAIL_RE.sub("", text or "").strip()
+        core = _CONT_DISPLAY_MARK_TAIL_RE.sub("", core).strip()
+        return bool(core) and bool(helpers["sentence_end"].search(core))
+
+    note_continuations = (helpers["footnote_contd_continuations"](scope["blocks"])
+                          if helpers is not None else {})
+    line_group_ids = helpers["indented_source_line_ids"](ordered) if helpers is not None else set()
+    candidates = []
+    declarations = 0
+    outside_body = 0
+    pages_seen = set()
+    for position, block in enumerate(ordered):
+        raw = block.get("contd", -1)
+        value = _int_or_none(raw)
+        # contd 缺省/-1 = 无续写（不报）；其它一律是"声明了一个续写"
+        if value is not None and value == -1:
+            continue
+        if value is not None and value < -1:
+            problem = "contd={} 是非法负值（无续写应为 -1）".format(value)
+        elif value is None:
+            problem = "contd={!r} 不是整数块 id".format(raw)
+        else:
+            problem = None
+        declarations += 1
+        page = _block_page(block)
+        if page is not None:
+            pages_seen.add(page)
+        source_text = _contd_visible(block)
+        base = {
+            "page": page,
+            "block_id": block.get("id"),
+            "type": block.get("type"),
+            "contd": raw,
+            "target_found": False,
+            "next_page": None,
+            "between_types": [],
+            "tail": source_text[-40:],
+            "next_head": "",
+        }
+        if problem is not None:
+            candidates.append(dict(base, **{
+                "kind": "dangling",
+                "confidence": "high",
+                "why": "{}：渲染层解不出目标块，续写声明不会生效（悬空续写引用）".format(
+                    problem),
+                "evidence": {"source": _contd_block_ref(block), "target": None,
+                             "blockers": [], "should_merge": None,
+                             "source_sentence_end": False},
+            }))
+            continue
+
+        target = by_id.get(value)
+        target_index = index_of.get(value)
+        if target is None:
+            candidates.append(dict(base, **{
+                "kind": "dangling",
+                "confidence": "high",
+                "why": "contd 指向不存在的块 id {}：渲染层解不出目标块，"
+                       "续写声明不会生效（悬空续写引用）".format(value),
+                "evidence": {"source": _contd_block_ref(block), "target": None,
+                             "blockers": [], "should_merge": None,
+                             "source_sentence_end": False},
+            }))
+            continue
+
+        base["target_found"] = True
+        base["next_page"] = _block_page(target)
+        base["next_head"] = _contd_visible(target)[:40]
+        between = ordered[position + 1:target_index] if target_index > position else []
+        base["between_types"] = [
+            item.get("type") for item in between if isinstance(item, dict)]
+
+        if target_index == position:
+            candidates.append(dict(base, **{
+                "kind": "blocked",
+                "confidence": "high",
+                "why": "contd 指向自身（块 id {}）：渲染层只有一个块，没有可拼接的续文，"
+                       "自指声明不会被执行".format(value),
+                "evidence": {"source": _contd_block_ref(block),
+                             "target": _contd_block_ref(target), "blockers": [],
+                             "should_merge": None, "source_sentence_end": False},
+            }))
+            continue
+        if helpers is None:
+            continue  # 渲染层判定不可用：不猜（少报），只保留 dangling
+        if not scope["available"]:
+            continue  # 正文渲染范围不可确定：不猜 blocked/unsupported
+
+        # 正文渲染范围（`_render_popo_body` 的第一刀）：body 外的块不参与段落拼接。
+        # 源块在范围外 → body 渲染不含它，不虚构 front/back 的续写语义（不报）；
+        # 目标在范围外 → 目标真实存在，只是 body 不渲染，报 blocked 并说明实际范围
+        # （不能当成 dangling）。
+        source_in_body = _int_or_none(block.get("id")) in body_ids
+        if not source_in_body:
+            outside_body += 1
+            continue
+        if value not in body_ids:
+            page_label = _contd_page_label(target)
+            if _block_page(target) is None:
+                where = "不在正文切片内（页码未知）"
+            else:
+                where = "在正文渲染范围（第 {}–{} 页）外".format(
+                    scope["body_start"], scope["body_end"])
+            why = ("contd 目标块 {}（{}）{}：body 渲染不含该块，续写声明在正文内"
+                   "不会生效（目标真实存在，只是正文不渲染）"
+                   .format(value, page_label, where))
+            candidates.append(dict(base, **{
+                "kind": "blocked",
+                "confidence": "high",
+                "why": why,
+                "evidence": {"source": _contd_block_ref(block),
+                             "target": _contd_block_ref(target), "blockers": [],
+                             "should_merge": None, "source_sentence_end": False},
+                "body_scope": {"source_in_body": True, "target_in_body": False,
+                               "body_start": scope["body_start"],
+                               "body_end": scope["body_end"],
+                               "render_model": scope["model"]},
+            }))
+            continue
+
+        if block.get("id") in note_continuations:
+            candidates.append(dict(base, **{
+                "kind": "note_continuation",
+                "confidence": "medium",
+                "why": "page_footnote 跨页续注：contd 与未完结源注一致，"
+                       "渲染器将相邻续文并回源注，不是正文断段",
+                "evidence": {"source": _contd_block_ref(block),
+                             "target": _contd_block_ref(target), "blockers": [],
+                             "should_merge": None,
+                             "source_sentence_end": sentence_finished(block.get("content"))},
+            }))
+            continue
+
+        if (target_index == position + 1 and value in line_group_ids
+                and _int_or_none(block.get("id")) not in line_group_ids):
+            candidates.append(dict(base, **{
+                "kind": "indented_line_group_entry",
+                "confidence": "medium",
+                "why": "contd 从普通宽度散文锚点进入同页、同缩进的连续单行组首块："
+                       "独立诗行或短行组可能被拼入前段；须看原页复核，不自动清除续写",
+                "evidence": {"source": _contd_block_ref(block),
+                             "target": _contd_block_ref(target), "blockers": [],
+                             "should_merge": None,
+                             "source_sentence_end": sentence_finished(block.get("content")),
+                             "geometry_guard": "same_page_indented_single_line_group"},
+            }))
+            continue
+
+        # 渲染层段落归属（第一遍状态机；Popo 生产路径没有第二遍 `<p>` 合并）
+        token_source = owner.get(_int_or_none(block.get("id")))
+        token_target = owner.get(value)
+
+        def group_of(token):
+            if token is None or nodes.get(token, {}).get("kind") != "p":
+                return None
+            return node_groups.get(token, token)
+
+        joined = (group_of(token_source) is not None
+                  and group_of(token_source) == group_of(token_target))
+        if nodes.get(token_source, {}).get("kind") != "p":
+            killer_index = position              # 源块自己就不是段落
+        else:
+            killer_index = target_index
+            for offset in range(position + 1, target_index + 1):
+                candidate_id = _int_or_none(ordered[offset].get("id"))
+                if transitions.get(candidate_id) == "passive":
+                    # 正常版式间隙块（页脚注 / 已绑图 caption·footnote / 空正文）
+                    # 不背锅：它们不改变段落状态，真 blocker 是后面真正断链的块
+                    # （qinhan 485→489：脚注 486 正常，image 487 才是 blocker）。
+                    continue
+                if (group_of(owner.get(candidate_id))
+                        != group_of(token_source)):
+                    killer_index = offset
+                    break
+        killer = ordered[killer_index]
+        transition = transitions.get(_int_or_none(killer.get("id")), "start")
+        if not joined:
+            why = _contd_kill_why(killer, transition)
+            if killer_index == position:
+                why = "源块：" + why
+            elif killer_index == target_index:
+                why = "目标块：" + why
+            else:
+                why = "中间块：" + why
+            if target_index < position:
+                why = ("contd 指向阅读序上游的块 id {}（渲染不会回头拼接），且两块不在同一段："
+                       .format(value)) + why
+            blockers = [_contd_blocker_ref(killer, why)]
+            candidates.append(dict(base, **{
+                "kind": "blocked",
+                "confidence": "high",
+                "why": why + "（contd 声明不会被按声明执行）",
+                "evidence": {"source": _contd_block_ref(block),
+                             "target": _contd_block_ref(target),
+                             "blockers": blockers, "should_merge": None,
+                             "source_sentence_end": False},
+            }))
+            continue
+
+        finished = sentence_finished(block.get("content"))
+        merge_ok = None
+        if finished:
+            merge_ok = bool(helpers["should_merge"](_contd_seg(block, helpers),
+                                                   target.get("content") or ""))
+        inline_in_chain = joined and any(
+            transitions.get(_int_or_none(ordered[offset].get("id"))) == "inline_image"
+            for offset in range(position + 1, target_index + 1))
+        if merge_ok is False and not inline_in_chain:
+            candidates.append(dict(base, **{
+                "kind": "unsupported",
+                "confidence": "medium",
+                "why": "源块已句末且 _should_merge=False：续写声明与文本证据不符"
+                       "（需看页图判断是句中断行还是误标 contd）",
+                "evidence": {"source": _contd_block_ref(block),
+                             "target": _contd_block_ref(target),
+                             "blockers": [], "should_merge": False,
+                             "source_sentence_end": True},
+            }))
+
+    if not declarations:
+        notes.append("没有 contd 声明（全部块 contd=-1/缺字段）")
+    if scope["available"] and outside_body:
+        notes.append("有 {} 条 contd 声明的源块在正文渲染范围（第 {}–{} 页）外："
+                     "body 渲染不含源块，不判其渲染归属（不虚构 front/back 续写语义）"
+                     .format(outside_body, scope["body_start"], scope["body_end"]))
+    counts = {}
+    for candidate in candidates:
+        counts[candidate["kind"]] = counts.get(candidate["kind"], 0) + 1
+    candidates.sort(key=lambda item: (
+        item["page"] if isinstance(item["page"], int) else 0,
+        item["block_id"] if isinstance(item["block_id"], int) else -1,
+    ))
+    note = _CONTD_CHAIN_NOTE
+    if notes:
+        note = note + "本轮说明：" + "；".join(notes)
+    return {
+        "candidates": _cap_candidates(candidates, max_candidates),
+        "counts": counts,
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {
+            "book": ctx.book,
+            "workdir": str(ctx.workdir),
+            "blocks_scanned": len(ordered),
+            "blocks_in_body": len(scope["blocks"]),
+            "declarations": declarations,
+            "declarations_outside_body": outside_body,
+            "pages": len(pages_seen),
+            "sentence_end_gate": helpers is not None,
+            "render_model": scope["model"],
+            "body_start": scope["body_start"],
+            "body_end": scope["body_end"],
+            "max_candidates": max_candidates,
+        },
+        "note": note,
+    }
+
+
+def _image_text_overlap_impl(ctx, params):
+    """只读报告BCA新增裁图对同页原有文字的几何覆盖，不推定删除方向。"""
+    max_candidates = optional_int(params, "max_candidates", 100, minimum=1)
+    try:
+        blocks = ctx.popo_blocks
+    except BcaError as exc:
+        return {
+            "candidates": [], "counts": {}, "total": 0, "truncated": False,
+            "scope": {"book": ctx.book, "workdir": str(ctx.workdir),
+                      "blocks_scanned": 0, "valid_synthetic_images": 0,
+                      "max_candidates": max_candidates},
+            "note": "popo_blocks不可读（{}），未扫描；不能把0候选当通过".format(
+                _clip(str(exc), 120)),
+        }
+    from stage3_epub import _popo_asset_path
+
+    images = []
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "image" \
+                or block.get("source_label") != "bca_insert_image":
+            continue
+        page = _block_page(block)
+        bbox = _pseudo_bbox(block)
+        image_id = block.get("id")
+        source_id = block.get("source_id")
+        if (page is None or bbox is None
+                or not isinstance(image_id, int) or isinstance(image_id, bool)
+                or not isinstance(source_id, str)
+                or not source_id.startswith(f"{ctx.book}:bca_insert_image:")):
+            continue
+        if not _popo_asset_path(block, str(ctx.workdir)):
+            continue
+        images.append((page, bbox, image_id, source_id, block))
+
+    candidates = []
+    text_blocks_scanned = 0
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") not in (
+                "text", "title", "page_footnote") \
+                or block.get("source_label") != "text":
+            continue
+        content = block.get("content")
+        page = _block_page(block)
+        bbox = _pseudo_bbox(block)
+        block_id = block.get("id")
+        if (not isinstance(content, str) or not content.strip() or page is None
+                or bbox is None or not isinstance(block_id, int)
+                or isinstance(block_id, bool)):
+            continue
+        text_blocks_scanned += 1
+        for image_page, image_bbox, image_id, source_id, image in images:
+            if image_page != page:
+                continue
+            ratio = _pseudo_overlap(bbox, image_bbox)
+            if ratio < _PSEUDO_IMAGE_OVERLAP_MIN:
+                continue
+            candidates.append({
+                "kind": "synthetic_image_text_overlap",
+                "status": "pending_evidence",
+                "confidence": "medium",
+                "page": page,
+                "block_id": block_id,
+                "image_id": image_id,
+                "source_id": block.get("source_id"),
+                "image_source_id": source_id,
+                "asset": image.get("asset"),
+                "bbox": bbox,
+                "image_bbox": image_bbox,
+                "overlap": round(ratio, 3),
+                "snippet": _clip(content.strip(), 160),
+                "required_evidence": ["source_page", "actual_crop", "three_formats"],
+                "required_action": ["review_image_text_overlap"],
+                "detail": "BCA新增裁图覆盖同页既有文字；须核原页、实际裁图与三格式，可能图文重复，不自动删图、删字或改块",
+            })
+    candidates.sort(key=lambda item: (item["page"], item["image_id"], item["block_id"]))
+    return {
+        "candidates": _cap_candidates(candidates, max_candidates),
+        "counts": {"synthetic_image_text_overlap": len(candidates)} if candidates else {},
+        "total": len(candidates),
+        "truncated": len(candidates) > max_candidates,
+        "scope": {
+            "book": ctx.book, "workdir": str(ctx.workdir),
+            "blocks_scanned": len(blocks), "text_blocks_scanned": text_blocks_scanned,
+            "valid_synthetic_images": len(images), "max_candidates": max_candidates,
+        },
+        "note": "只读核BCA新增裁图与同页原始text的重叠对（≥80%），要求真实资产与精确图像来源；普通原生图片、header/footer/page_number、非法几何及无效资产不动作。候选须核原页／裁图／三格式，不自动删图或删字；0候选不等于整书通过。跨页合块造成的重复不靠同页几何关闭。",
+    }
+
+
+#: 规范 check 名与执行顺序（16 项；单 check 平铺旧契约，多 check 返回 results 分组）
 _READABILITY_CHECKS = (
     "running_head",
     "chapter_boundary",
@@ -3564,6 +5080,8 @@ _READABILITY_CHECKS = (
     "jp_proofread",
     "table_structure",
     "pseudo_text",
+    "image_text_overlap",
+    "contd_chain",
 )
 
 #: 每个 check 接受的参数（其余参数拒绝；max_candidates 是候选列表共享参数）
@@ -3582,6 +5100,8 @@ _CHECK_PARAMS = {
     "jp_proofread": ("max_candidates",),
     "table_structure": ("max_candidates",),
     "pseudo_text": ("max_candidates", "min_len", "pages", "use_pdf_text"),
+    "image_text_overlap": ("max_candidates",),
+    "contd_chain": ("max_candidates",),
 }
 
 #: check -> 实现函数（单项返回旧工具的完整契约）
@@ -3600,6 +5120,8 @@ _CHECK_IMPLS = {
     "jp_proofread": _jp_proofread_impl,
     "table_structure": _table_structure_impl,
     "pseudo_text": _pseudo_text_impl,
+    "image_text_overlap": _image_text_overlap_impl,
+    "contd_chain": _contd_chain_impl,
 }
 
 
@@ -3623,29 +5145,31 @@ def _readability_checks(params):
 
 @tool(
     name="readability_scan",
-    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~14 项——"
+    summary="可读性巡检（只读、只报候选，失败方向=少报）：checks=[...] 一次跑 1~16 项——"
             "running_head 运行头/页码泄漏 / chapter_boundary 章节边界吞章 / "
-            "note_block 连续注文块（N./[N]/①-⑳/a)）/ "
+            "note_block 连续注文块＋原始text误标page_footnote待核候选 / "
             "section_number_body 独立编号正文段 / paragraph_continuation 段末延续断段 / "
             "quote_pair 日文引号配对 / quote 引号方向 / "
             "readability_sample 抽读 N 页 digest / heading_coverage 目录↔Stage1↔标题三方覆盖 / "
             "latex_glyph TeX 缺字形与损坏字符 / cover_guard 封面三格式+源图守卫 / "
             "jp_proofread 日文 OCR 校对（年号/拉丁 O/close-only 引号）/ table_structure 表格结构（colspan/列数/空列）/ "
-            "pseudo_text 生成失败伪文字候选（图片内文字/幻觉循环/乱码串）；"
+            "pseudo_text 生成失败伪文字候选（图片内文字/幻觉循环/乱码串）/ "
+            "image_text_overlap BCA新增裁图覆盖同页既有文字（只读，不自动删图或删字）/ "
+            "contd_chain 续写链（悬空/渲染断链/文本证据不符，只报不写）；"
             "单 check 返回平铺旧契约，多 check 返回 results 分组",
     params={
         "checks": {"type": "list[str]", "required": True,
-                   "desc": "要跑的巡检项（可多选，共 14 项）：running_head / chapter_boundary / "
+                   "desc": "要跑的巡检项（可多选，共 16 项）：running_head / chapter_boundary / "
                            "note_block / section_number_body / paragraph_continuation / "
                            "quote_pair / quote / readability_sample / heading_coverage / "
                            "latex_glyph / cover_guard / jp_proofread / table_structure / "
-                           "pseudo_text"},
+                           "pseudo_text / image_text_overlap / contd_chain"},
         "max_candidates": {"type": "int", "required": False,
                            "desc": "候选列表最多返回条数（各 check 缺省：running_head 200 / "
                                    "chapter_boundary 200 / note_block 100 / section_number_body 200 / "
                                    "paragraph_continuation 400 / quote_pair 200 / heading_coverage 200 / "
                                    "latex_glyph 200 / cover_guard 50 / jp_proofread 200 / table_structure 100 / "
-                                   "pseudo_text 200）；cap 只影响返回条数，"
+                                   "pseudo_text 200 / image_text_overlap 100 / contd_chain 200）；cap 只影响返回条数，"
                                    "total/counts 仍是全量（截断看 truncated；超出 cap 时按全量顺序均匀抽取，"
                                    "back matter 也有代表；jp_proofread 按高严重度在前截断）"},
         "page_tolerance": {"type": "int", "required": False, "default": 2,
@@ -3693,7 +5217,9 @@ def _readability_checks(params):
         "evidence/kinds": "（heading_coverage 候选带 evidence{toc_text/popo_ids/stage1_idx}；"
                           "latex_glyph/cover_guard/jp_proofread 候选带 kind/char 或 format/detail；"
                           "pseudo_text 候选带 page/block_id/bbox/snippet/len/kinds/confidence/"
-                          "overlap/evidence{signals}）",
+                          "overlap/evidence{signals}；contd_chain 候选带 kind(confidence)/"
+                          "block_id/contd/next_page/target_found/between_types/tail/next_head/why/"
+                          "evidence{source/target/blockers/should_merge}）",
         # 多 check
         "results": "dict[check -> 该 check 的完整旧契约 payload]（多 check 时）",
     },

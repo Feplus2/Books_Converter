@@ -15,9 +15,22 @@ sup / 裸上标 / 方括号编号…）↔ 注文（page_footnote 块 / 章末�
                       按编号配对，输出候选 binding（原 endnote_pair，M4 合并入口，行为不变）；
 - footnote_bind       写：全量校验一批 binding → dry_run（默认 true）→ 真写
                       workdir/footnote_bindings.json（旧文件快照 + 审计日志）；任一条
-                      非法则整批不写；
+                      非法则整批不写；目标必须是 page_footnote（渲染层只消费它，
+                      text 型目标在写入前整批拒绝，不写"成功但渲染忽略"的条目）；
+                      rebuild_invalid=true（默认 false）额外处理「旧文件结构硬失效」：
+                      只把已不可能渲染的旧行移出活动 bindings 并逐字归档到文件内
+                      rebuild_log（原文含 evidence + 失效原因 + pending/superseded），
+                      结构仍合法的中/高/低置信原样保留（evidence 原样保留，不折叠数组）；
+                      硬失效判据与 footnote_audit 共用 `_binding_structure_issues`：
+                      marker/注文块缺失、marker 容器非法或原串不在块、目标非
+                      page_footnote、注文首号与 marker 不对应、同 marker 多目标；
+                      无号续注/合法共享注（首号对得上至少一个 claimant）/legacy 缺页图
+                      只标 preserved_soft + preserved_pending，不判失效。无旧文件/
+                      无硬失效/本批无合法新增时整批拒绝、原文件字节不动、不拍快照；
+                      永不按旧 id 猜目标；
 - footnote_audit      只读：读 popo + footnote_bindings.json 查链接图（marker/注文
                       存在性、一 marker 多目标冲突、未绑定 marker、未引用注文），
+                      未绑 marker 按证据归一个原因（counts.unbound_by_cause 五类互斥），
                       可选 mode=products 统计 EPUB/md 产物的 noteref/脚注锚点。
 
 工具面合并（2026-11-01 M4）：原 endnote_pair 并入 footnote_candidates(mode=endnote)，
@@ -49,6 +62,7 @@ sup / 裸上标 / 方括号编号…）↔ 注文（page_footnote 块 / 章末�
 from __future__ import annotations
 
 import re
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -86,11 +100,14 @@ ENDNOTE_SECTION_MIN_NOTES = 2
 NOTE_RUN_PAGE_GAP = 1
 #: 注释节内相邻注文允许的页差
 SECTION_PAGE_GAP = 2
+#: 注释节 scope：章界未证（不进 endnote 自动候选，不冒充章末）
+UNRESOLVED_SCOPE = "unresolved"
 #: 单块最多扫描字符数（防异常超长块拖慢；正常正文块远小于此值）
 BLOCK_SCAN_MAX = 20000
 
-#: marker 可出现的块类型（正文/标题/段落；注文块不做 marker 容器）
-MARKER_CONTAINER_TYPES = ("text", "title", "paragraph")
+#: marker 可出现的块类型（正文/标题/段落/图表题注；注文块不做容器）
+MARKER_CONTAINER_TYPES = (
+    "text", "title", "paragraph", "image_caption", "table_caption")
 #: 可作 binding 目标的注文块类型（text/paragraph 需开头编号与 marker 对应）
 NOTE_TYPES = ("page_footnote", "text", "paragraph", "footnote")
 CONFIDENCES = ("high", "medium", "low")
@@ -104,7 +121,7 @@ _SYMBOL_CHARS = "*†‡§¶"
 # ── marker 正则 ─────────────────────────────────────────────────
 
 #: LaTeX 上标（MinerU 主形态）：$^{①}$ / $^{26}$ / $^{*}$
-_LATEX_SUP_RE = re.compile(r"\$\^\{([^{}]{1,8})\}\$")
+_LATEX_SUP_RE = re.compile(r"\$[ \t]*\^\{([^{}]{1,8})\}[ \t]*\$")
 #: HTML 上标：<sup>①</sup>（渲染产物/手写）
 _HTML_SUP_RE = re.compile(r"<sup>([^<]{1,12})</sup>", re.I)
 #: 裸上标：^{26} / ^{①}（是否在数学区外另判）
@@ -135,7 +152,7 @@ _CIP_LIKE_RE = re.compile(
 )
 
 #: 旧规则（stage3_epub._fn_marker_of）口径复制：仅用于报告"当前规则是否已链"。
-_STAGE3_FN_MARK_RE = re.compile(r"^\s*([①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}[.、]|\[\d{1,2}\])")
+_STAGE3_FN_MARK_RE = re.compile(r"^\s*(③4|[①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}[.、]|\[\d{1,2}\])")
 
 #: 章末注列表里"看起来是目录行"的块（末尾 / 页码 或 …… 页码）：text 型注文 run 排除
 _TOC_LIKE_RE = re.compile(r"(?:[/／]\s*\d{1,4}|[.·…]{3,}\s*\d{1,4})\s*$")
@@ -196,6 +213,8 @@ def _keys_numeric_equiv(a, b):
 def _display_marker(raw):
     if raw is None:
         return None
+    if raw.strip() == "③4":
+        return "㉞"
     key = _marker_key(raw)
     if key is None:
         return str(raw).strip() or None
@@ -213,6 +232,7 @@ def _marker_key(raw):
 
     kind ∈ number（1..999）/ circled（①..㉟）/ alpha（单字母）/ symbol（*†‡§¶）。
     容忍方括号/圆括号包裹与尾随点号（"1." / "[1]" / "①"）。
+    仅原页证实的拆分圈码"③4"按"㉞"识别；其他混合形态不猜。
     """
     if not isinstance(raw, str):
         return None
@@ -226,9 +246,11 @@ def _marker_key(raw):
         return None
     # Unicode 上标数字 → ASCII（¹→1）；否则 text.isdigit() 为 True 时 int() 会炸。
     text = text.translate(_UNICODE_SUP_TRANS)
+    if text == "③4":
+        return ("circled", CIRCLED_INDEX["㉞"])
     if text in CIRCLED_INDEX:
         return ("circled", CIRCLED_INDEX[text])
-    if text.isdigit():
+    if text.isdigit() and not any(char in CIRCLED_INDEX for char in text):
         value = int(text)
         return ("number", value) if 0 < value <= 999 else None
     if len(text) == 1 and text.isascii() and text.isalpha():
@@ -241,6 +263,26 @@ def _marker_key(raw):
 def _mask_spans(chars, start, end):
     for index in range(max(0, start), min(len(chars), end)):
         chars[index] = " "
+
+
+def _occurrence_flags(content, occurrence):
+    """一次 marker 出现的形态标记：block_start / circled_adjacent。
+
+    块首圈码/方括号、或紧邻另一个圈码的圈码更像列表编号（`_is_list_numbering_marker`
+    据此少报）。footnote_tools 与 exam.footnote_link_audit 共用这一份口径。
+    """
+    flags = []
+    start = occurrence.get("start")
+    if not isinstance(content, str) or not isinstance(start, int):
+        return flags
+    if not content[:start].strip():
+        flags.append("block_start")
+    if occurrence.get("form") == "circled":
+        previous_char = content[start - 1] if start > 0 else ""
+        next_char = content[start + 1] if start + 1 < len(content) else ""
+        if previous_char in CIRCLED_INDEX or next_char in CIRCLED_INDEX:
+            flags.append("circled_adjacent")
+    return flags
 
 
 def _marker_occurrences(content):
@@ -367,7 +409,7 @@ def _note_leading(content, allow_space_number=True):
     if not text:
         return None
 
-    match = re.match(r"^\$\^\{([^{}]{1,8})\}\$", text)
+    match = re.match(r"^\$[ \t]*\^\{([^{}]{1,8})\}[ \t]*\$", text)
     if match:
         key = _marker_key(match.group(1))
         if key is not None:
@@ -414,10 +456,10 @@ def _stage3_fn_marker(text):
     value = (text or "").strip()
     match = re.match(r"^\$\^\{(.+?)\}\$", value)
     if match:
-        return match.group(1)
+        return _display_marker(match.group(1)) if match.group(1) == "③4" else match.group(1)
     match = _STAGE3_FN_MARK_RE.match(value)
     if match:
-        return match.group(1)
+        return _display_marker(match.group(1)) if match.group(1) == "③4" else match.group(1)
     match = re.match(r"^([a-z])[.)]\s", value)
     if match:
         return match.group(1)
@@ -525,7 +567,7 @@ def _text_note_item(block, block_index):
 
 
 def _detect_text_note_runs(blocks):
-    """连续编号 text 型注文块 run（编号逐个 +1、页差 ≤1、≥3 连）。"""
+    """连续数字／圈码 text 型注文块 run（编号逐个 +1、页差 ≤1、≥3 连）。"""
     runs = []
     current = []
     for index, block in enumerate(blocks):
@@ -543,6 +585,7 @@ def _detect_text_note_runs(blocks):
             )
             key_ok = (
                 item["key"][0] == previous["key"][0]
+                and item["key"][0] in ("number", "circled")
                 and item["key"][1] == previous["key"][1] + 1
             )
             if page_ok and key_ok:
@@ -593,10 +636,12 @@ def _can_join_section(previous, item):
     previous_key = previous.get("key")
     key = item.get("key")
     if key is not None and previous_key is not None:
-        return (
-            key[0] == previous_key[0]
-            and key[1] == previous_key[1] + 1
-        )
+        if key[0] in ("number", "circled"):
+            return (
+                key[0] == previous_key[0]
+                and key[1] == previous_key[1] + 1
+            )
+        return gap == 0
     if key is None and previous_key is not None:
         # 无编号注文（续注/整段引文）允许并入当前注节
         return gap == 0
@@ -605,7 +650,111 @@ def _can_join_section(previous, item):
     return False
 
 
-def _finalize_section(items, section_number, structure, markers_by_page):
+# ── 章界证据（复用渲染层的 spine 判据）──────────────────────────
+# 章（spine）层直接取渲染层 stage3_epub 的 `_spine_from_toc`，顶层"编"识别用它的
+# `_PARTITION_HINT`：判据只有一份，渲染层改判据时这里跟着变，不会静默分叉
+# （分叉的表现是"标签悄悄变松 → 多给 high → 自动绑定"，不会报错）。
+# 依赖方向：stage3_epub 不 import bca，`bca/export_tools.py::_load_stage3_epub`
+# 已有同型懒加载先例；渲染层不可用（缺模块/缺依赖）时返回 None，调用方按
+# "无结构证据"处理 —— 不猜、不动作。
+def _load_stage3_epub():
+    """懒加载渲染层模块；不可用返回 None（不抛，调用方降级）。"""
+    try:
+        import stage3_epub as module
+        return module
+    except ImportError:
+        pass
+    except Exception:  # noqa: BLE001
+        return None
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        import stage3_epub as module
+        return module
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _render_layer_spine_rules():
+    """渲染层的 (编词形正则, 目录→层级) 判据；取不到返回 None。"""
+    module = _load_stage3_epub()
+    partition_hint = getattr(module, "_PARTITION_HINT", None)
+    spine_from_toc = getattr(module, "_spine_from_toc", None)
+    if partition_hint is None or not callable(spine_from_toc):
+        return None
+    return {"partition_hint": partition_hint, "spine_from_toc": spine_from_toc}
+
+
+def _spine_level_from_headings(headings, partition_hint):
+    """无目录词形证据时按标题层级回退（渲染层 :2651-2665 同口径）。
+
+    与渲染层的**有意分歧**：没有标题块时返回 None（渲染层默认 spine=1）——
+    本判据判不出章层就落 unresolved，不猜。
+    """
+    levels = sorted({level for _index, level, _title in headings})
+    if not levels:
+        return None
+    spine_level = levels[0]
+    if len(levels) >= 2:
+        top_titles = [title for _index, level, title in headings
+                      if level == levels[0]]
+        hinted = sum(1 for title in top_titles if partition_hint.match(title))
+        if hinted >= max(1, len(top_titles) // 2):
+            spine_level = levels[1]
+    return spine_level
+
+
+def _heading_outline(blocks, structure):
+    """正文标题的块序 + 章（spine）层级：注节章界判据的唯一证据源。
+
+    只认 type=title 且 level>0 的块（level=-1 是页眉页脚/图片标题等噪声）；
+    spine 层优先取渲染层 `_spine_from_toc`（目录词形是绝对真值），无目录词形证据时
+    回退标题层级。渲染层判据不可用 → spine_level=None（注节一律 unresolved）。
+    """
+    headings = []
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict) or _block_type(block) != "title":
+            continue
+        level = block.get("level")
+        if _is_int(level) and level > 0:
+            headings.append((index, level, _block_content(block).strip()))
+    rules = _render_layer_spine_rules()
+    spine_level = None
+    if rules is not None:
+        if isinstance(structure, dict):
+            _partition_level, spine_level = rules["spine_from_toc"](
+                structure.get("toc_entries"))
+            if not _is_int(spine_level):
+                spine_level = None
+        if spine_level is None:
+            spine_level = _spine_level_from_headings(
+                headings, rules["partition_hint"])
+    return {
+        "spine_level": spine_level,
+        "headings": [(index, level) for index, level, _title in headings],
+    }
+
+
+def _chapter_end_evidenced(outline, last_block_index):
+    """注节之后的第一个标题是否落在章级（level ≤ spine 层）。
+
+    True=章界已证；False=后续标题只到小节级（同一章内的节界）；
+    None=没有结构证据（无标题块/无 spine 层/后面再没有标题）——不得当章末。
+    """
+    if not isinstance(outline, dict) or not _is_int(last_block_index):
+        return None
+    spine_level = outline.get("spine_level")
+    if not _is_int(spine_level):
+        return None
+    for index, level in outline.get("headings") or []:
+        if index <= last_block_index:
+            continue
+        return level <= spine_level
+    return None
+
+
+def _finalize_section(items, section_number, structure, markers_by_page, outline=None):
     pages = []
     for item in items:
         page = item.get("page")
@@ -629,7 +778,13 @@ def _finalize_section(items, section_number, structure, markers_by_page):
     elif matter_scope == "front_matter":
         scope = "front_matter"
     else:
-        scope = "chapter_end"
+        # 章界必须有证据：注节之后第一个标题要落在章级（≤ spine 层）。
+        # 只到小节级/判不出来 → unresolved（不进 endnote 自动候选，不猜章末）。
+        indexes = [item.get("block_index") for item in items
+                   if _is_int(item.get("block_index"))]
+        evidenced = _chapter_end_evidenced(
+            outline, max(indexes) if indexes else None)
+        scope = "chapter_end" if evidenced else UNRESOLVED_SCOPE
     keys = [item["key"] for item in items if item.get("key")]
     return {
         "section_id": "s{}".format(section_number),
@@ -648,7 +803,7 @@ def _finalize_section(items, section_number, structure, markers_by_page):
     }
 
 
-def _build_note_sections(note_items, structure, markers_by_page):
+def _build_note_sections(note_items, structure, markers_by_page, outline=None):
     sections = []
     current = []
     for item in note_items:
@@ -659,12 +814,51 @@ def _build_note_sections(note_items, structure, markers_by_page):
             current.append(item)
             continue
         sections.append(_finalize_section(
-            current, len(sections) + 1, structure, markers_by_page))
+            current, len(sections) + 1, structure, markers_by_page, outline))
         current = [item]
     if current:
         sections.append(_finalize_section(
-            current, len(sections) + 1, structure, markers_by_page))
+            current, len(sections) + 1, structure, markers_by_page, outline))
     return sections
+
+
+def _symbol_note_keys_by_page(blocks):
+    keys_by_page = {}
+    for block in blocks:
+        if not isinstance(block, dict) or _block_type(block) != "page_footnote":
+            continue
+        page = _block_page(block)
+        leading = _note_leading(_block_content(block), allow_space_number=True)
+        if _is_int(page) and leading and leading["key"][0] == "symbol":
+            keys_by_page.setdefault(page, set()).add(leading["key"])
+    return keys_by_page
+
+
+def _block_marker_occurrences(analysis, block):
+    """在原形态上补充有同页注文佐证的裸符号；无佐证时不扩识别。"""
+    content = _block_content(block)
+    occurrences = _marker_occurrences(content)
+    symbol_keys = analysis.get("symbol_keys_by_page", {}).get(_block_page(block), set())
+    if not content or not symbol_keys:
+        return occurrences
+    excluded_spans = [(match.start(), match.end()) for match in _MATH_SPAN_RE.finditer(content)]
+    excluded_spans += [(match.start(), match.end())
+                       for match in re.finditer(r"(?<!\w)\*[^*\n]+\*", content)]
+    for match in re.finditer("[" + _SYMBOL_CHARS + "]", content):
+        key = ("symbol", match.group(0))
+        if key not in symbol_keys or any(start <= match.start() < end for start, end in excluded_spans):
+            continue
+        previous = content[match.start() - 1] if match.start() else ""
+        following = content[match.end()] if match.end() < len(content) else ""
+        if not previous or not (previous.isalpha() or previous in ".!?…。！？)]}》〉’”\"'"):
+            continue
+        if following and not (following.isspace() or following in ",.;:!?…，。；：！？"):
+            continue
+        occurrences.append({
+            "marker": match.group(0), "form": "plain_symbol", "start": match.start(), "key": key,
+        })
+    occurrences.sort(key=lambda item: item["start"])
+    return occurrences
 
 
 # ── 全书分析（inventory / candidates / audit 共用）──
@@ -677,6 +871,8 @@ def _analyze(ctx):
     blocks = ctx.popo_blocks
     by_id = _index_blocks(blocks)
     structure = _structure_or_none(ctx)
+    symbol_keys_by_page = _symbol_note_keys_by_page(blocks)
+    symbol_analysis = {"symbol_keys_by_page": symbol_keys_by_page}
 
     markers = []
     markers_by_page = {}
@@ -694,21 +890,12 @@ def _analyze(ctx):
             continue
         page = _block_page(block)
         seen_in_block = set()
-        for occurrence in _marker_occurrences(content):
+        for occurrence in _block_marker_occurrences(symbol_analysis, block):
             dedupe_key = (block.get("id"), occurrence["marker"])
             if dedupe_key in seen_in_block:
                 continue
             seen_in_block.add(dedupe_key)
-            flags = []
-            if not content[:occurrence["start"]].strip():
-                flags.append("block_start")
-            if occurrence["form"] == "circled":
-                position = occurrence["start"]
-                previous_char = content[position - 1] if position > 0 else ""
-                next_char = (
-                    content[position + 1] if position + 1 < len(content) else "")
-                if previous_char in CIRCLED_INDEX or next_char in CIRCLED_INDEX:
-                    flags.append("circled_adjacent")
+            flags = _occurrence_flags(content, occurrence)
             entry = {
                 "marker_block_id": block.get("id"),
                 "page": page,
@@ -739,7 +926,9 @@ def _analyze(ctx):
             item.get("block_index") if _is_int(item.get("block_index")) else 10 ** 9
         ),
     )
-    sections = _build_note_sections(all_items, structure, markers_by_page)
+    sections = _build_note_sections(
+        all_items, structure, markers_by_page,
+        _heading_outline(blocks, structure))
     block_to_section = {}
     for section in sections:
         for block_id in section["block_ids"]:
@@ -793,6 +982,7 @@ def _analyze(ctx):
         "sections": sections,
         "block_to_section": block_to_section,
         "cip_like_blocks_skipped": cip_like_blocks,
+        "symbol_keys_by_page": symbol_keys_by_page,
     }
     result["slots"] = _marker_slots(result)
     return result
@@ -826,6 +1016,7 @@ def _read_bindings(ctx, strict=False):
         "bindings": [],
         "unbound": [],
         "notes_unreferenced": [],
+        "rebuild_log": None,
     }
     if not info["exists"]:
         return info
@@ -887,8 +1078,10 @@ def _read_bindings(ctx, strict=False):
             return info
         evidence = item.get("evidence")
         if strict:
-            evidence = _normalize_evidence(evidence, allow_none=True)
-            if evidence is _INVALID:
+            # 只校验、不改写：数组证据（same_page+numbering）必须原样保留，
+            # 否则"留存行 evidence 不变"的承诺不成立（评审 m1）。
+            checked = _normalize_evidence(evidence, allow_none=True)
+            if checked is _INVALID:
                 raise BcaError(
                     "{} bindings[{}].evidence 非法（须为 {{kind, detail}} 或该对象数组）"
                     .format(BINDINGS_NAME, index))
@@ -904,7 +1097,58 @@ def _read_bindings(ctx, strict=False):
     for key in ("unbound", "notes_unreferenced"):
         value = data.get(key)
         info[key] = value if isinstance(value, list) else []
+    log = data.get("rebuild_log")
+    issue = _check_rebuild_log(log, strict=strict)
+    if issue is not None:
+        if strict:
+            raise BcaError(issue)
+        info["error"] = issue
+        return info
+    info["rebuild_log"] = log
     return info
+
+
+def _check_rebuild_log(log, strict=False):
+    """rebuild_log 结构校验：顶层数组 + 每条 record 的 removed/binding 字段合法。
+
+    未知扩展字段一律保留（历史证据不能因校验被丢）；返回错误信息或 None。
+    """
+    if log is None:
+        return None
+    if not isinstance(log, list):
+        return "{} 的 rebuild_log 必须是数组（历史重建归档不可丢）".format(
+            BINDINGS_NAME)
+    if not strict:
+        return None
+    for position, record in enumerate(log):
+        prefix = "{} rebuild_log[{}]".format(BINDINGS_NAME, position)
+        if not isinstance(record, dict):
+            return prefix + " 必须是对象"
+        removed = record.get("removed")
+        if not isinstance(removed, list):
+            return prefix + ".removed 必须是数组（历史归档记录必须可追溯）"
+        for offset, entry in enumerate(removed):
+            where = "{}.removed[{}]".format(prefix, offset)
+            if not isinstance(entry, dict):
+                return where + " 必须是对象"
+            binding = entry.get("binding")
+            if not isinstance(binding, dict):
+                return where + ".binding 必须是对象"
+            marker_block_id = binding.get("marker_block_id")
+            note_block_id = binding.get("note_block_id")
+            marker = binding.get("marker")
+            if not (_is_int(marker_block_id) and _is_int(note_block_id)
+                    and isinstance(marker, str) and marker.strip()):
+                return where + ".binding 缺 marker_block_id/note_block_id/marker"
+            if not isinstance(entry.get("invalid_reason"), str) \
+                    or not entry["invalid_reason"].strip():
+                return where + ".invalid_reason 必须是非空字符串"
+            if entry.get("status") not in ("pending", "superseded"):
+                return where + ".status 只允许 pending/superseded"
+            superseded_by = entry.get("superseded_by")
+            if superseded_by is not None and not _is_int(superseded_by):
+                return where + ".superseded_by 必须是整数或 null"
+    return None
 
 
 def _bound_marker_map(bindings):
@@ -1022,6 +1266,36 @@ def _section_same_key_competition(analysis, section, key, sections=None):
     return count
 
 
+def _marker_span_next_page(analysis, slot):
+    """可能跨页块中唯一 marker 的下一正文页提示，不是实际页证明。
+
+    只在同一 marker 串唯一出现、下一正文块恰在下一页时给候选页。
+    不假设 marker 必在块尾；其它情况一律 None，不移动绑定、不生成页图证据，
+    也不提升置信度。
+    """
+    page = slot.get("page")
+    block = analysis["by_id"].get(slot.get("marker_block_id"))
+    if not _is_int(page) or block is None:
+        return None
+    content = _block_content(block)
+    if not content or len(content) > BLOCK_SCAN_MAX:
+        return None
+    occurrences = [item for item in _block_marker_occurrences(analysis, block)
+                   if item.get("marker") == slot.get("marker")]
+    if len(occurrences) != 1:
+        return None
+    following = False
+    for other in analysis["blocks"]:
+        if other is block:
+            following = True
+            continue
+        if not following or _block_type(other) not in MARKER_CONTAINER_TYPES:
+            continue
+        next_page = _block_page(other)
+        return next_page if next_page == page + 1 else None
+    return None
+
+
 def _candidates_for_slot(analysis, slot, max_candidates, max_distance):
     """给一个 marker slot 生成候选注文（按置信度/距离排序，按 note id 去重合并证据）。"""
     key = slot.get("key")
@@ -1098,6 +1372,21 @@ def _candidates_for_slot(analysis, slot, max_candidates, max_distance):
             })
         add(note, confidence, evidence, 0)
 
+    if same_key and same_key_marker_count > 1:
+        next_page = _marker_span_next_page(analysis, slot)
+        if next_page is not None:
+            for note in analysis["notes_by_page"].get(next_page, []):
+                if key is None or note.get("key") != key:
+                    continue
+                add(note, "medium", [{
+                    "kind": "same_page",
+                    "detail": "块起始页 p{} 的跨页块内 marker 可能位于下一正文页 p{}；"
+                              "按该页查到注文块 id={} 同号 {}，仅供页图核对，"
+                              "不能据此自动改绑".format(
+                                  page, next_page, note.get("note_block_id"),
+                                  note.get("marker")),
+                }], next_page - page)
+
     for note in fuzzy:
         add(note, "medium", [{
             "kind": "same_page",
@@ -1128,7 +1417,10 @@ def _candidates_for_slot(analysis, slot, max_candidates, max_distance):
         return _finalize_candidates(merged, max_candidates)
 
     section_candidates = []
-    for section in analysis["sections"]:
+    # unresolved 注节（章界未证）不进 endnote 自动候选：没有章界证据就不配对。
+    endnote_sections = [section for section in analysis["sections"]
+                        if section.get("scope") != UNRESOLVED_SCOPE]
+    for section in endnote_sections:
         distance = _section_distance(section, page)
         if distance is None or distance < 0 or distance > max_distance:
             continue
@@ -1143,6 +1435,8 @@ def _candidates_for_slot(analysis, slot, max_candidates, max_distance):
         section_candidates.sort(key=lambda item: (
             item[0], item[1].get("start_page") or 10 ** 9))
         first_section = None
+        # "最近注节"竞争看全部注节（含 unresolved）：章界未证的注节虽然不产
+        # 候选，但仍是更近的可能归属，不能让更远的注节因此升为 high。
         for section in analysis["sections"]:
             distance = _section_distance(section, page)
             if distance is None or distance < 0 or distance > max_distance:
@@ -1206,16 +1500,39 @@ def _candidates_for_slot(analysis, slot, max_candidates, max_distance):
     return _finalize_candidates(merged, max_candidates)
 
 
-def _finalize_candidates(merged, max_candidates):
-    candidates = list(merged.values())
-    candidates.sort(key=lambda item: (
+def _candidate_sort_key(item):
+    return (
         CONFIDENCE_RANK.get(item["confidence"], 9),
         item["distance_pages"] if item["distance_pages"] is not None else 10 ** 9,
         item["note_block_id"],
-    ))
-    if max_candidates is not None:
-        candidates = candidates[:max_candidates]
-    return candidates
+    )
+
+
+def _finalize_candidates(merged, max_candidates):
+    """排序后按 cap 截断；跨页候选不得把同页候选挤出 cap。
+
+    排序（置信度 → 页距 → 注文块 id）与 high/medium/low 语义不变，只改截断：
+    同页候选自带最强位置证据，被跨页 medium 挤掉后正确配对在候选层就不可见
+    （p15：同页唯一 low 候选被 5 条跨页 medium 挤到第 6 位消失）。
+    """
+    candidates = list(merged.values())
+    candidates.sort(key=_candidate_sort_key)
+    if max_candidates is None or len(candidates) <= max_candidates:
+        return candidates
+    kept = candidates[:max_candidates]
+    for replacement in candidates[max_candidates:]:
+        if replacement["distance_pages"] != 0:
+            continue
+        # 只从第二位起让位：cap=1 时仍返回排序第一名（最强候选），
+        # 不让同页 low 顶掉唯一的 medium/high 首候选。
+        for index in range(len(kept) - 1, 0, -1):
+            if kept[index]["distance_pages"] != 0:
+                kept[index] = replacement
+                break
+        else:
+            break
+    kept.sort(key=_candidate_sort_key)
+    return kept
 
 
 # ── 工具 1：footnote_inventory ──────────────────────────────────
@@ -1225,7 +1542,10 @@ _INVENTORY_NOTE = (
     "^{26}、方括号 [1]、裸圈码 ①；CIP/版权编目串块整块跳过=少报）；notes 含 "
     "type=page_footnote 与连续编号注释节里的 text 型注文候选；markers 的 flags="
     "block_start/circled_adjacent 表示更像列表编号（candidates 会跳过）。"
-    "note_sections 是连续编号注节（章末/书末注）。current_rule_linked 是旧渲染规则（stage3 同页"
+    "note_sections 是连续编号注节（章末/书末注）。scope=chapter_end 必须有章界证据"
+    "（注节之后第一个标题落在章级 spine 层，spine 层运行时复用渲染层判据）；只到小节级或"
+    "没有结构证据的记 unresolved，不算章末、自身不产候选（仍参与最近注节竞争）。"
+    "current_rule_linked 是旧渲染规则（stage3 同页"
     "同名匹配）的估算，不是 binding 实际状态；binding 状态看 footnote_bindings.json"
     "（bindings_file 字段）。"
 )
@@ -1242,7 +1562,10 @@ _INVENTORY_RETURNS = {
              "（cap 见 max_notes）",
     "note_sections": "list[{section_id, source, scope, matter_label, start_page, end_page,"
                      " pages, block_ids, note_count, markers, marker_range}]"
-                     "（scope=page|front_matter|chapter_end|book_end；cap 见 max_sections）",
+                     "（scope=page|front_matter|chapter_end|book_end|unresolved；"
+                     "chapter_end 需章界证据——注节之后第一个标题落在 spine 层"
+                     "（spine 层运行时复用渲染层判据）；只到小节级或判不出来=unresolved，"
+                     "自身不产候选但仍参与最近注节竞争；cap 见 max_sections）",
     "counts": "dict 全量计数：markers_total/markers_by_form/markers_by_block_type/"
               "marker_pages/markers_current_rule_linked/markers_with_page_footnote_on_page/"
               "markers_flagged_list_numbering/"
@@ -1491,6 +1814,10 @@ _CANDIDATES_NOTE = (
     "注节前同编号 marker 唯一）；medium=存在歧义/形态差异/非最近注节/单条注节/"
     "同编号重复；low=仅『同页唯一无编号注文』这类弱证据。"
     "同页已有编号对应时不再给跨页注节候选；块首圈码/方括号与紧邻圈码视为列表编号跳过。"
+    "同号重复且块内同串唯一、下一正文块在下一页时，可补一条下一页 medium 候选，"
+    "只作页图复核提示，不是 marker 实际页证明，也不自动改绑。"
+    "marker 容器含 text/title/paragraph/image_caption/table_caption；候选可含 text_run 供人工复核，"
+    "footnote_bind 仍只接受 page_footnote，须先按原页确认注文身份再纠正类型，candidate_available 不等于可绑。"
     "无候选返回空数组并说明；本工具不写盘，落盘用 footnote_bind。"
 )
 
@@ -1690,19 +2017,64 @@ _EVIDENCE_KINDS = EVIDENCE_KINDS
 _INVALID = object()
 
 
+def _check_binding_page_evidence(ctx, raw, confidence, index,
+                                 marker_page, note_page):
+    if raw is not None and not isinstance(raw, (dict, list)):
+        return raw, None
+    records = raw if isinstance(raw, list) else [raw]
+    normalized = []
+    has_page_image = False
+    for item in records:
+        if not isinstance(item, dict) or item.get("kind") != "page_image":
+            normalized.append(item)
+            continue
+        has_page_image = True
+        try:
+            from .evidence import checked_page_evidence
+            checked = checked_page_evidence(ctx, item, "footnote")
+        except BcaError as exc:
+            return raw, "bindings[{}] 的页图证据无效: {}".format(index, exc)
+        expected = {marker_page} if confidence == "low" else {marker_page, note_page}
+        expected.discard(None)
+        if checked["page"] not in expected:
+            allowed_note = ("low 仅允许 marker 页" if confidence == "low"
+                            else "medium/high 允许 marker 页或注文页")
+            return raw, (
+                "bindings[{}] 页图 page={} 与 marker 页 {} / 注文页 {} 不对应"
+                "（{}）".format(
+                    index, checked["page"], marker_page, note_page, allowed_note))
+        normalized.append({
+            "kind": "page_image", "detail": item.get("detail"),
+            "path": checked["path"], "sha256": checked["sha256"],
+            "page": checked["page"],
+        })
+    if confidence == "low" and not has_page_image:
+        return raw, (
+            "bindings[{}].confidence=low 必须提供 kind=page_image 的真实页图 "
+            "（run_dir 内 path + sha256 + marker 页 page）；不得以无证据配对"
+            .format(index))
+    if isinstance(raw, list):
+        return normalized, None
+    return (normalized[0] if normalized else raw), None
+
+
 def _normalize_evidence(raw, allow_none=True):
-    """evidence 归一：接受 {kind, detail} 或该对象数组 → 单个 {kind, detail}。"""
+    """归一说明性证据；数组含 page_image 时保留数组及其 artifact 字段。"""
     if raw is None:
         return None if allow_none else _INVALID
     if isinstance(raw, dict):
-        unknown = [key for key in raw if key not in ("kind", "detail")]
+        unknown = [key for key in raw if key not in ("kind", "detail", "path", "sha256", "page")]
         if unknown:
             return _INVALID
         kind = raw.get("kind")
         detail = raw.get("detail")
         if kind not in _EVIDENCE_KINDS or not isinstance(detail, str):
             return _INVALID
-        return {"kind": kind, "detail": detail}
+        normalized = {"kind": kind, "detail": detail}
+        for key in ("path", "sha256", "page"):
+            if key in raw:
+                normalized[key] = raw[key]
+        return normalized
     if isinstance(raw, list):
         if not raw:
             return None if allow_none else _INVALID
@@ -1712,6 +2084,8 @@ def _normalize_evidence(raw, allow_none=True):
             if one is _INVALID:
                 return _INVALID
             normalized.append(one)
+        if any(item["kind"] == "page_image" for item in normalized):
+            return normalized
         kinds = []
         details = []
         for item in normalized:
@@ -1774,7 +2148,7 @@ def _validate_binding_entry(analysis, item, index):
             .format(prefix, marker_block_id, _block_type(marker_block),
                     "/".join(MARKER_CONTAINER_TYPES)))
     content = _block_content(marker_block)
-    occurrences = _marker_occurrences(content)
+    occurrences = _block_marker_occurrences(analysis, marker_block)
     if not any(occurrence["marker"] == marker for occurrence in occurrences):
         return None, (
             "{}.marker {!r} 不在块 id={} 的正文里（该块实际 marker: {}；"
@@ -1791,28 +2165,22 @@ def _validate_binding_entry(analysis, item, index):
         return None, (
             "{}.note_block_id={} 块类型 {!r} 不能作注文（只允许 {}）"
             .format(prefix, note_block_id, note_type, "/".join(NOTE_TYPES)))
-    note_content = _block_content(note_block)
-    leading = _note_leading(note_content, allow_space_number=True)
-    if note_type == "page_footnote":
-        if leading is not None and leading["key"] is not None \
-                and not _keys_equal(leading["key"], marker_key) \
-                and not _keys_numeric_equiv(leading["key"], marker_key):
-            return None, (
-                "{}.note_block_id={} 开头编号 {!r} 与 marker {!r} 不一致"
-                "（拒绝错误配对）".format(
-                    prefix, note_block_id, leading["marker"], marker))
-    else:
-        strict = _note_leading(note_content, allow_space_number=False)
-        if strict is None:
-            return None, (
-                "{}.note_block_id={} 是 {} 型块，但开头没有可识别的注文编号，"
-                "不能作注文目标（可考虑先把该块标成 page_footnote）".format(
-                    prefix, note_block_id, note_type))
-        if strict["key"] != marker_key:
-            return None, (
-                "{}.note_block_id={} 开头编号 {!r} 与 marker {!r} 不一致"
-                "（text 型注文要求编号严格对应）".format(
-                    prefix, note_block_id, strict["marker"], marker))
+    if note_type != "page_footnote":
+        # 渲染层只消费 page_footnote 目标；写进来会"写成功但渲染静默忽略"，
+        # 故在写入前整批拒绝（消费层扩展前不放行，失败方向=不动作）
+        return None, (
+            "{}.note_block_id={} 的块类型是 {!r}，不是 page_footnote：渲染层只消费 "
+            "page_footnote 目标，写进来会被静默忽略，故在写入前整批拒绝"
+            "（如需绑 text 型注文请先确认渲染层支持，或先把该块标成 page_footnote）"
+            .format(prefix, note_block_id, note_type))
+    leading = _note_leading(_block_content(note_block), allow_space_number=True)
+    if leading is not None and leading["key"] is not None \
+            and not _keys_equal(leading["key"], marker_key) \
+            and not _keys_numeric_equiv(leading["key"], marker_key):
+        return None, (
+            "{}.note_block_id={} 开头编号 {!r} 与 marker {!r} 不一致"
+            "（拒绝错误配对）".format(
+                prefix, note_block_id, leading["marker"], marker))
 
     confidence = item.get("confidence", "medium")
     if confidence not in CONFIDENCES:
@@ -1820,13 +2188,20 @@ def _validate_binding_entry(analysis, item, index):
             prefix, confidence)
 
     marker_page = _block_page(marker_block)
+    binding_page = marker_page
     if "page" in item:
         page = item["page"]
         if not _is_int(page):
             return None, "{}.page 必须是整数".format(prefix)
         if marker_page is not None and page != marker_page:
-            return None, "{}.page={} 与 marker 块实际页码 {} 不一致".format(
-                prefix, page, marker_page)
+            if confidence != "low":
+                return None, (
+                    "{}.page={} 与 marker 块实际页码 {} 不一致"
+                    "（仅 low 可用对应实际页图覆盖）".format(
+                        prefix, page, marker_page))
+            if page < 1:
+                return None, "{}.page 必须是正整数".format(prefix)
+            binding_page = page
 
     evidence = _normalize_evidence(item.get("evidence"), allow_none=True)
     if evidence is _INVALID:
@@ -1834,11 +2209,11 @@ def _validate_binding_entry(analysis, item, index):
             "{}.evidence 非法（须为 {{kind: same_page|numbering|endnote|page_image,"
             " detail: str}} 或该对象数组）".format(prefix))
     if evidence is None:
-        evidence = _default_evidence(marker_page, _block_page(note_block))
+        evidence = _default_evidence(binding_page, _block_page(note_block))
 
     return {
         "marker_block_id": marker_block_id,
-        "page": marker_page,
+        "page": binding_page,
         "marker": marker,
         "note_block_id": note_block_id,
         "confidence": confidence,
@@ -1853,25 +2228,389 @@ def _binding_sort_key(binding):
     return (page, binding.get("marker_block_id") or 0, binding.get("marker") or "")
 
 
+# ── 结构判定（rebuild_invalid / footnote_audit 共用；Task B 2026-11-05）──────
+#
+# 单一判据来源：`_binding_structure_issues` 同时供 `footnote_audit`（逐条 finding）
+# 与 `footnote_bind(rebuild_invalid)`（逐行原因）使用，避免两处口径漂移。
+#
+# 硬失效（当前真实块里该行已不可能渲染成正确链接）：
+#   binding_marker_block_missing / binding_marker_container_invalid /
+#   binding_marker_not_in_block / binding_note_block_missing /
+#   binding_note_not_renderable / binding_note_number_mismatch / marker_multi_target
+# 软异常（不触发 rebuild，只在 audit/rebuild 里标待证）：
+#   binding_note_not_note_like（audit 旧口径「看起来不像注文」）、
+#   binding_note_unnumbered（无开头编号 → continuation/page_image 待证）、
+#   note_multi_source（合法共享注）、legacy 低置信缺页图。
+
+#: 单行结构问题的完整 kind 词汇表（audit 与 rebuild 共用）
+BINDING_ISSUE_KINDS = (
+    "binding_marker_block_missing",
+    "binding_marker_container_invalid",
+    "binding_marker_not_in_block",
+    "binding_note_block_missing",
+    "binding_note_not_note_like",
+    "binding_note_not_renderable",
+    "binding_note_number_mismatch",
+    "binding_note_unnumbered",
+    "marker_multi_target",
+)
+
+#: 判 rebuild 硬失效的 kind（其余为待证，不进 removed）
+REBUILD_INVALID_REASONS = (
+    "binding_marker_block_missing",
+    "binding_marker_container_invalid",
+    "binding_marker_not_in_block",
+    "binding_note_block_missing",
+    "binding_note_not_renderable",
+    "binding_note_number_mismatch",
+    "marker_multi_target",
+)
+
+#: 每行只记一个 invalid_reason 时的优先级（同一行可同时有多个 issue）
+BINDING_ISSUE_PRECEDENCE = (
+    "marker_multi_target",
+    "binding_marker_block_missing",
+    "binding_note_block_missing",
+    "binding_marker_container_invalid",
+    "binding_marker_not_in_block",
+    "binding_note_not_renderable",
+    "binding_note_number_mismatch",
+    "binding_note_not_note_like",
+    "binding_note_unnumbered",
+)
+
+#: payload 里 rebuild.removed 的预览上限（文件内 rebuild_log 是全量）
+REBUILD_PREVIEW_MAX = 50
+
+
+def _has_page_image_evidence(evidence):
+    if isinstance(evidence, dict):
+        return evidence.get("kind") == "page_image"
+    if isinstance(evidence, list):
+        return any(isinstance(item, dict) and item.get("kind") == "page_image"
+                   for item in evidence)
+    return False
+
+
+def _binding_structure_issues(analysis, binding, shared_notes=frozenset(),
+                              multi_claim_notes=frozenset()):
+    """单行结构问题全量清单：[{kind, detail}]；只看当前块，不猜内容。
+
+    `footnote_audit` 逐条报、`rebuild_invalid` 取首个硬失效作原因——同一份判据。
+    与 `_validate_binding_entry`（新写闸门）的关系：
+    - marker 容器必须是 text/title/paragraph/image_caption/table_caption
+      （page_footnote 等不算，原串在也不算）；
+    - marker 原串必须在块里；
+    - 目标必须是 page_footnote（渲染层只消费它）；
+    - 目标若开头有编号，编号须与 marker 对应（`_keys_equal`/`_keys_numeric_equiv`，
+      与写闸门同规则、不额外放宽）；无开头编号 → `binding_note_unnumbered`（待证）。
+    `shared_notes`＝首号与至少一个结构合法 claimant 对应的多源注文（合法共享注，
+    不再判首号不符）；`multi_claim_notes`＝所有多源注文（其无号问题已由
+    note_multi_source 覆盖，不再重复报 unnumbered）。
+    """
+    issues = []
+    marker_block_id = binding.get("marker_block_id")
+    note_block_id = binding.get("note_block_id")
+    marker = binding.get("marker")
+    marker_block = analysis["by_id"].get(marker_block_id)
+    if marker_block is None:
+        issues.append({"kind": "binding_marker_block_missing",
+                       "detail": "marker 块 id={} 在当前块表里不存在".format(
+                           marker_block_id)})
+    else:
+        marker_type = _block_type(marker_block)
+        occurrences = _block_marker_occurrences(analysis, marker_block)
+        if marker_type not in MARKER_CONTAINER_TYPES:
+            issues.append({
+                "kind": "binding_marker_container_invalid",
+                "detail": ("marker 块 id={} 的类型是 {!r}，不能承载正文 marker"
+                           "（只允许 {}）".format(
+                               marker_block_id, marker_type,
+                               "/".join(MARKER_CONTAINER_TYPES)))})
+        if not any(occurrence["marker"] == marker for occurrence in occurrences):
+            issues.append({
+                "kind": "binding_marker_not_in_block",
+                "detail": ("marker {!r} 不在块 id={} 的当前正文里（块内容已漂移；"
+                           "当前 marker: {}）".format(
+                               marker, marker_block_id,
+                               [occurrence["marker"]
+                                for occurrence in occurrences][:8] or "无"))})
+    note_block = analysis["by_id"].get(note_block_id)
+    if note_block is None:
+        issues.append({"kind": "binding_note_block_missing",
+                       "detail": "注文块 id={} 在当前块表里不存在".format(
+                           note_block_id)})
+        return issues
+
+    note_type = _block_type(note_block)
+    marker_key = _marker_key(marker)
+    # audit 旧口径（不得改动）：非 NOTE_TYPES，或非 page_footnote 且严格首号不对应
+    note_like = note_type in NOTE_TYPES
+    if note_type != "page_footnote" and note_like:
+        strict = _note_leading(_block_content(note_block), allow_space_number=False)
+        note_like = strict is not None and _keys_equal(strict["key"], marker_key)
+    if not note_like:
+        issues.append({
+            "kind": "binding_note_not_note_like",
+            "detail": ("目标块 id={}（type={}）不像该 marker 的注文"
+                       "（text 型要求开头编号对应）".format(note_block_id, note_type))})
+    if note_type != "page_footnote":
+        issues.append({
+            "kind": "binding_note_not_renderable",
+            "detail": ("目标块 id={} 类型是 {!r}，不是渲染层会消费的 page_footnote"
+                       .format(note_block_id, note_type))})
+        return issues
+
+    if note_block_id in shared_notes:
+        return issues
+    leading = _note_leading(_block_content(note_block), allow_space_number=True)
+    if leading is None or leading["key"] is None:
+        if note_block_id not in multi_claim_notes:
+            issues.append({
+                "kind": "binding_note_unnumbered",
+                "detail": ("目标块 id={} 没有开头编号：可能是合法续注，也可能是正文被误标 "
+                           "page_footnote；需页图/续注证据（不自动判失效）".format(
+                               note_block_id))})
+    elif not _keys_equal(leading["key"], marker_key) \
+            and not _keys_numeric_equiv(leading["key"], marker_key):
+        issues.append({
+            "kind": "binding_note_number_mismatch",
+            "detail": ("目标块 id={} 的开头编号 {!r} 与 marker {!r} 不对应"
+                       "（数字/圈码数值等价除外）".format(
+                           note_block_id, leading["marker"], marker))})
+    return issues
+
+
+def _binding_structure_problem(analysis, binding, shared_notes=frozenset()):
+    """单行首个硬失效 (reason, detail)；无硬失效返回 None。"""
+    issues = _binding_structure_issues(analysis, binding, shared_notes)
+    for kind in BINDING_ISSUE_PRECEDENCE:
+        if kind not in REBUILD_INVALID_REASONS:
+            continue
+        for issue in issues:
+            if issue["kind"] == kind:
+                return (issue["kind"], issue["detail"])
+    return None
+
+
+def _binding_claim_slot(analysis, binding):
+    """旧行 → marker slot 形态（form/flags），供 `_is_list_numbering_marker` 判列表编号。"""
+    block = analysis["by_id"].get(binding.get("marker_block_id"))
+    if block is None or _block_type(block) not in MARKER_CONTAINER_TYPES:
+        return None
+    content = _block_content(block)
+    for occurrence in _block_marker_occurrences(analysis, block):
+        if occurrence["marker"] != binding.get("marker"):
+            continue
+        return {"form": occurrence["form"],
+                "flags": _occurrence_flags(content, occurrence),
+                "key": occurrence["key"],
+                "page": _block_page(block)}
+    return None
+
+
+def _shared_note_claims(analysis, bindings):
+    """统计共享注：claims（注文→claimant slot）、legit（首号对得上 claimant）、
+    unverified（多个 claimant 但首号谁也对不上）。
+
+    块首/紧邻圈码属列表编号，不能充当 claimant（与 candidate 层同一守卫）。
+    """
+    claims = {}
+    for binding in bindings:
+        slot = _binding_claim_slot(analysis, binding)
+        if slot is None or _is_list_numbering_marker(slot):
+            continue
+        note_block = analysis["by_id"].get(binding.get("note_block_id"))
+        if note_block is None or _block_type(note_block) != "page_footnote":
+            continue
+        key = (binding["marker_block_id"], binding["marker"])
+        claims.setdefault(binding["note_block_id"], {})[key] = slot
+    legit, unverified = set(), set()
+    for note_id, claimants in claims.items():
+        if len(claimants) < 2:
+            continue
+        leading = _note_leading(_block_content(analysis["by_id"][note_id]),
+                                allow_space_number=True)
+        leading_key = (leading or {}).get("key")
+        matched = leading_key is not None and any(
+            _keys_equal(leading_key, slot["key"])
+            or _keys_numeric_equiv(leading_key, slot["key"])
+            for slot in claimants.values())
+        (legit if matched else unverified).add(note_id)
+    return claims, legit, unverified
+
+
+def _rebuild_invalid_plan(analysis, bindings):
+    """把旧文件行分成『结构仍合法（原样保留）』与『结构硬失效（移出并归档）』。
+
+    只读、确定性：同 marker 多目标整组判失效（不替人挑哪个目标对）；无号目标与合法
+    共享注不判失效，但计入 preserved_soft / preserved_pending 让审阅者看见待证。
+    """
+    claims, legit_shared, unverified_shared = _shared_note_claims(analysis, bindings)
+    multi_claim_notes = {note_id for note_id, claimants in claims.items()
+                         if len(claimants) > 1}
+
+    issues_by_index = {}
+    for index, binding in enumerate(bindings):
+        issues = _binding_structure_issues(
+            analysis, binding, legit_shared, multi_claim_notes)
+        if issues:
+            issues_by_index[index] = issues
+
+    by_key = {}
+    for index, binding in enumerate(bindings):
+        key = (binding["marker_block_id"], binding["marker"])
+        by_key.setdefault(key, []).append(index)
+    for key, indexes in by_key.items():
+        note_ids = sorted({bindings[index]["note_block_id"] for index in indexes})
+        if len(note_ids) < 2:
+            continue
+        detail = ("同一 marker（块 id={} / {!r}）有多个目标 {}：无法确定哪个正确，"
+                  "整组保持 pending".format(key[0], key[1], note_ids))
+        for index in indexes:
+            issues_by_index.setdefault(index, []).append(
+                {"kind": "marker_multi_target", "detail": detail})
+
+    preserved = []
+    preserved_by_confidence = dict.fromkeys(CONFIDENCES, 0)
+    preserved_pending = []
+    preserved_soft = dict.fromkeys(
+        ("unnumbered_note", "legacy_low_without_page_image"), 0)
+    preserved_rows_total = 0
+    deduplicated_total = 0
+    seen_keys = set()
+    removed = []
+    by_reason = dict.fromkeys(REBUILD_INVALID_REASONS, 0)
+    issue_counts = dict.fromkeys(BINDING_ISSUE_KINDS, 0)
+    for index, binding in enumerate(bindings):
+        issues = issues_by_index.get(index) or []
+        hard = [issue for issue in issues
+                if issue["kind"] in REBUILD_INVALID_REASONS]
+        for issue in hard:
+            issue_counts[issue["kind"]] += 1
+        if hard:
+            reason, detail = next(
+                (issue["kind"], issue["detail"]) for kind in BINDING_ISSUE_PRECEDENCE
+                for issue in hard if issue["kind"] == kind)
+            by_reason[reason] += 1
+            removed.append({"binding": dict(binding), "invalid_reason": reason,
+                            "invalid_detail": detail, "index": index,
+                            "issue_kinds": sorted({issue["kind"]
+                                                   for issue in hard})})
+            continue
+        preserved_rows_total += 1
+        key = (binding["marker_block_id"], binding["marker"])
+        if key in seen_keys:
+            deduplicated_total += 1
+            continue
+        seen_keys.add(key)
+        preserved.append(dict(binding))
+        preserved_by_confidence[binding["confidence"]] += 1
+        soft_reasons = [issue["kind"] for issue in issues]
+        if binding["confidence"] == "low" \
+                and not _has_page_image_evidence(binding.get("evidence")):
+            soft_reasons.append("binding_legacy_low_without_page_image")
+            preserved_soft["legacy_low_without_page_image"] += 1
+        if "binding_note_unnumbered" in soft_reasons:
+            preserved_soft["unnumbered_note"] += 1
+        if soft_reasons:
+            preserved_pending.append({
+                "marker_block_id": binding["marker_block_id"],
+                "page": binding.get("page"),
+                "marker": binding["marker"],
+                "note_block_id": binding["note_block_id"],
+                "reason": soft_reasons[0],
+                "reasons": sorted(set(soft_reasons)),
+            })
+    return {
+        "preserved": preserved,
+        "preserved_by_confidence": preserved_by_confidence,
+        "preserved_rows_total": preserved_rows_total,
+        "deduplicated_total": deduplicated_total,
+        "preserved_soft": preserved_soft,
+        "preserved_pending": preserved_pending,
+        "removed": removed,
+        "by_reason": dict((key, value) for key, value in by_reason.items() if value),
+        "issue_counts": dict((key, value) for key, value in issue_counts.items()
+                             if value),
+        "invalid_total": len(removed),
+        "shared_notes": len(legit_shared),
+        "shared_note_unverified": len(unverified_shared),
+        "shared_note_unverified_notes": sorted(unverified_shared),
+    }
+
+
+def _rebuild_entries(removed, added):
+    """给归档行加 status：本批同 slot 重新绑定 = superseded，其余 pending（未修复）。"""
+    added_by_key = {}
+    for binding in added:
+        added_by_key[(binding["marker_block_id"], binding["marker"])] = binding
+    entries = []
+    for item in removed:
+        binding = item["binding"]
+        key = (binding["marker_block_id"], binding["marker"])
+        replacement = added_by_key.get(key)
+        entries.append({
+            "binding": binding,
+            "invalid_reason": item["invalid_reason"],
+            "invalid_detail": item["invalid_detail"],
+            "status": "superseded" if replacement is not None else "pending",
+            "superseded_by": (replacement["note_block_id"]
+                              if replacement is not None else None),
+        })
+    return entries
+
+
+def _rebuild_preview(entries, limit=REBUILD_PREVIEW_MAX):
+    return [{
+        "marker_block_id": entry["binding"]["marker_block_id"],
+        "page": entry["binding"].get("page"),
+        "marker": entry["binding"]["marker"],
+        "note_block_id": entry["binding"]["note_block_id"],
+        "confidence": entry["binding"]["confidence"],
+        "invalid_reason": entry["invalid_reason"],
+        "invalid_detail": entry["invalid_detail"],
+        "status": entry["status"],
+        "superseded_by": entry["superseded_by"],
+    } for entry in entries[:limit]]
+
+
 @tool(
     name="footnote_bind",
-    summary="校验一批脚注 binding（marker 存在/注文存在/一 marker 一目标）后写 "
-            "workdir/footnote_bindings.json；dry_run 默认 true、旧文件快照、审计日志，"
-            "任一条非法则整批不写",
+    summary="校验一批脚注 binding（marker 存在/注文存在/目标必须是 page_footnote/"
+            "一 marker 一目标/low 必须有真实页图）后写 workdir/footnote_bindings.json；"
+            "dry_run 默认 true、旧文件快照、审计日志，任一条非法则整批不写不拍快照",
     params={
         "bindings": {"type": "list[{marker_block_id, marker, note_block_id,"
                      " confidence?, evidence?, page?}]",
                      "required": True,
                      "desc": "要写入的 binding 批次（非空）：marker_block_id=正文/标题块 id；"
                              "marker=该块里的 marker 原串（如 ① / 1 / [1]，见 inventory）；"
-                             "note_block_id=注文块 id；confidence=high|medium|low（默认 "
-                             "medium）；evidence=证据（同页/编号/注节，可给对象或数组）；"
-                             "page 可选（必须与 marker 块实际页码一致）"},
+                             "note_block_id=注文块 id（只接受 page_footnote；渲染层不消费 "
+                             "text 型目标，写入前整批拒绝）；confidence=high|medium|low（默认 "
+                             "medium）；evidence=证据（同页/编号/注节，可给对象或数组）。"
+                             "low 必须含 kind=page_image 的 run_dir 内 path、sha256、"
+                             "marker 页 page；medium 的确定性 numbering/endnote 仍可写，"
+                             "但声明 page_image 时 page 必须属于 marker 页或注文页。"
+                             "含 page_image 的数组保留各 artifact；任一错误整批拒绝；"
+                             "page 可选：默认取 marker 块起始页；仅 low 可声明跨页合块中的"
+                             "实际 marker 页，且必须附该实际页的真实页图；medium/high 仍须"
+                             "与块起始页一致"},
         "dry_run": {"type": "bool", "required": False,
                     "desc": "可选：true 只预览不写盘（默认 true）"},
         "replace": {"type": "bool", "required": False,
                     "desc": "可选：true=覆盖旧文件里的 bindings（默认 false=与旧文件合并，"
                             "同一 marker 已有不同目标则拒绝）"},
+        "rebuild_invalid": {"type": "bool", "required": False,
+                            "desc": "可选：true=结构失效重建（默认 false）。只把当前真实块里"
+                                    "已结构失效的旧行移出活动 bindings 并逐字归档到文件内 "
+                                    "rebuild_log：marker 块/注文块缺失、marker 容器不能承载"
+                                    "正文 marker（如 page_footnote）或原串不在块、目标不是"
+                                    "可渲染 page_footnote 或开头编号与 marker 不对应、同 "
+                                    "marker 多目标。结构仍合法的中/高/低置信原样保留"
+                                    "（共享注、无号续注、legacy 缺页图证据不触发重建）。"
+                                    "无旧文件/无硬失效/本批无合法新增时整批拒绝、原文件字节不动、"
+                                    "不拍快照；与 replace 互斥"},
         "reason": {"type": "str", "required": False,
                    "desc": "可选：为什么绑定（写审计日志；默认 footnote_bind）"},
         "evidence": {"type": "str", "required": False,
@@ -1894,6 +2633,15 @@ def _binding_sort_key(binding):
         "backup": "str|null 旧 footnote_bindings.json 的快照名（首次写/无旧文件时 null）",
         "backup_dir": "str 快照目录（真写且旧文件存在时）",
         "warnings": "list[str] 非致命提示（如旧文件已有悬空条目）",
+        "rebuild": "dict 结构失效重建视图：{requested, status(not_requested|would_rebuild|"
+                   "rebuilt), invalid_total, by_reason(每行一个原因，合计=invalid_total), "
+                   "issue_counts(每类 issue 计数，可重叠), preserved_total(去重后，与 "
+                   "base_map 同口径), preserved_rows_total, deduplicated_total, "
+                   "preserved_by_confidence, preserved_soft{unnumbered_note, "
+                   "legacy_low_without_page_image}, preserved_pending[待证明细], "
+                   "preserved_pending_total, shared_notes, shared_note_unverified, "
+                   "shared_note_unverified_notes, removed_total, pending_total, "
+                   "superseded_total, removed[预览], truncated}",
     },
     tags=("footnote", "write"),
 )
@@ -1903,6 +2651,11 @@ def footnote_bind(ctx, params):
         raise BcaError("bindings 必须是非空数组")
     dry_run = optional_bool(params, "dry_run", True)
     replace = optional_bool(params, "replace", False)
+    rebuild_invalid = optional_bool(params, "rebuild_invalid", False)
+    if rebuild_invalid and replace:
+        raise BcaError(
+            "rebuild_invalid 与 replace 互斥：replace 是全量覆盖（会连合法行一起丢），"
+            "rebuild_invalid 只移出结构失效行并归档；二选一")
     reason = optional_str(params, "reason") or "footnote_bind"
     evidence_text = optional_str(params, "evidence")
 
@@ -1913,6 +2666,13 @@ def footnote_bind(ctx, params):
     normalized = []
     for index, item in enumerate(raw_bindings):
         binding, error = _validate_binding_entry(analysis, item, index)
+        if not error:
+            note_block = analysis["by_id"][binding["note_block_id"]]
+            checked_evidence, error = _check_binding_page_evidence(
+                ctx, item.get("evidence"), binding["confidence"], index,
+                binding["page"], _block_page(note_block))
+        if not error and checked_evidence is not None:
+            binding["evidence"] = _normalize_evidence(checked_evidence, allow_none=True)
         if error:
             errors.append(error)
             continue
@@ -1933,9 +2693,22 @@ def footnote_bind(ctx, params):
                             if len(errors) > 20 else ""))
 
     existing = _read_bindings(ctx, strict=True)
+    rebuild_plan = _rebuild_invalid_plan(analysis, existing["bindings"])
+    if rebuild_invalid:
+        if not existing["exists"]:
+            raise BcaError(
+                "rebuild_invalid 要求已存在 {}：没有旧文件时无权重建"
+                "（禁止无旧文件 rebuild），未做任何改动".format(BINDINGS_NAME))
+        if not rebuild_plan["invalid_total"]:
+            raise BcaError(
+                "旧 {} 没有结构失效行（marker/注文块缺失、marker 容器非法或原串不在块、"
+                "目标非 page_footnote 或开头编号不对应、同 marker 多目标均为 0）："
+                "禁止无失效 rebuild；共享注（note_multi_source）、无号续注与 legacy "
+                "缺页图证据属待证，不触发重建。未做任何改动".format(BINDINGS_NAME))
     base = []
     if not replace:
-        for item in existing["bindings"]:
+        rows = rebuild_plan["preserved"] if rebuild_invalid else existing["bindings"]
+        for item in rows:
             base.append(dict(item))
     base_map = {}
     warnings = []
@@ -1962,6 +2735,11 @@ def footnote_bind(ctx, params):
         raise BcaError("footnote_bind 校验失败（未做任何改动）: " + "；".join(
             errors[:20]) + ("…（共 {} 条错误）".format(len(errors))
                             if len(errors) > 20 else ""))
+    if rebuild_invalid and not added:
+        raise BcaError(
+            "rebuild_invalid 只在『确有结构失效 + 本批有合法新增绑定』时写盘；"
+            "本批没有新增（already_bound={}、duplicates={}），不因想消 pending 而"
+            "移出旧行，未做任何改动".format(already_bound, duplicates))
 
     merged = sorted(base_map.values(), key=_binding_sort_key)
 
@@ -1973,18 +2751,17 @@ def footnote_bind(ctx, params):
         elif binding["note_block_id"] not in analysis["by_id"]:
             warnings.append("旧 binding 的注文块已不存在: id={}".format(
                 binding["note_block_id"]))
-    for binding in added:
-        note_block = analysis["by_id"].get(binding["note_block_id"])
-        if note_block is not None and _block_type(note_block) != "page_footnote":
-            warnings.append(
-                "本批目标注文块 id={} 的 type={!r} 不是 page_footnote：当前渲染层"
-                "只消费 page_footnote 目标（该 binding 会被忽略，注文内容不丢）；"
-                "如需渲染 text 型注文请先与渲染层确认".format(
-                    binding["note_block_id"], _block_type(note_block)))
-
     bound_keys = set((binding["marker_block_id"], binding["marker"])
                      for binding in merged)
     bound_note_ids = set(binding["note_block_id"] for binding in merged)
+    rebuild_entries = _rebuild_entries(rebuild_plan["removed"], added) \
+        if rebuild_invalid else []
+    pending_reason = {}
+    for entry in rebuild_entries:
+        if entry["status"] != "pending":
+            continue
+        key = (entry["binding"]["marker_block_id"], entry["binding"]["marker"])
+        pending_reason[key] = entry["invalid_reason"]
     unbound = []
     for slot in _marker_slots(analysis):
         key = (slot["marker_block_id"], slot["marker"])
@@ -1994,12 +2771,34 @@ def footnote_bind(ctx, params):
             "marker_block_id": slot["marker_block_id"],
             "page": slot["page"],
             "marker": slot["marker"],
-            "reason": "未绑定（无候选/置信不足/待人工核对）",
+            "reason": ("未绑定（无候选/置信不足/待人工核对）" if key not in pending_reason
+                       else "rebuild 后待重建：旧绑定结构失效（{}），需候选/页图复核"
+                            .format(pending_reason[key])),
         })
     notes_unreferenced = [
         note["note_block_id"] for note in analysis["page_footnote_notes"]
         if note["note_block_id"] not in bound_note_ids
     ]
+
+    rebuild_log = list(existing.get("rebuild_log") or [])
+    record = None
+    if rebuild_invalid:
+        record = {
+            "at": _now_iso(),
+            "mode": "rebuild_invalid",
+            "reason": reason,
+            "tool_evidence": evidence_text,
+            "preserved": {
+                "total": len(rebuild_plan["preserved"]),
+                "by_confidence": rebuild_plan["preserved_by_confidence"],
+            },
+            "removed": rebuild_entries,
+            "pending_total": sum(1 for entry in rebuild_entries
+                                 if entry["status"] == "pending"),
+            "superseded_total": sum(1 for entry in rebuild_entries
+                                    if entry["status"] == "superseded"),
+        }
+        rebuild_log.append(record)
 
     document = {
         "version": BINDINGS_VERSION,
@@ -2009,6 +2808,35 @@ def footnote_bind(ctx, params):
         "bindings": merged,
         "unbound": unbound,
         "notes_unreferenced": notes_unreferenced,
+    }
+    if rebuild_log:
+        document["rebuild_log"] = rebuild_log
+
+    rebuild_payload = {
+        "requested": rebuild_invalid,
+        "status": ("would_rebuild" if dry_run else "rebuilt") if rebuild_invalid
+                  else "not_requested",
+        "invalid_total": rebuild_plan["invalid_total"],
+        "by_reason": rebuild_plan["by_reason"],
+        "issue_counts": rebuild_plan["issue_counts"],
+        "preserved_total": len(rebuild_plan["preserved"]),
+        "preserved_rows_total": rebuild_plan["preserved_rows_total"],
+        "deduplicated_total": rebuild_plan["deduplicated_total"],
+        "preserved_by_confidence": rebuild_plan["preserved_by_confidence"],
+        "preserved_soft": rebuild_plan["preserved_soft"],
+        "preserved_pending": rebuild_plan["preserved_pending"][:REBUILD_PREVIEW_MAX],
+        "preserved_pending_total": len(rebuild_plan["preserved_pending"]),
+        "shared_notes": rebuild_plan["shared_notes"],
+        "shared_note_unverified": rebuild_plan["shared_note_unverified"],
+        "shared_note_unverified_notes":
+            rebuild_plan["shared_note_unverified_notes"][:REBUILD_PREVIEW_MAX],
+        "removed_total": len(rebuild_entries),
+        "pending_total": sum(1 for entry in rebuild_entries
+                             if entry["status"] == "pending"),
+        "superseded_total": sum(1 for entry in rebuild_entries
+                                if entry["status"] == "superseded"),
+        "removed": _rebuild_preview(rebuild_entries),
+        "truncated": len(rebuild_entries) > REBUILD_PREVIEW_MAX,
     }
 
     payload = {
@@ -2029,6 +2857,7 @@ def footnote_bind(ctx, params):
         "backup_dir": None,
         "warnings": warnings,
         "replace": replace,
+        "rebuild": rebuild_payload,
     }
     if dry_run:
         return payload
@@ -2037,18 +2866,27 @@ def footnote_bind(ctx, params):
     backup_dir = None
     if existing["exists"]:
         snapshot = create_snapshot(
-            ctx, label="footnote_bind", files=[BINDINGS_NAME])
+            ctx, label=("footnote_bind_rebuild" if rebuild_invalid
+                        else "footnote_bind"), files=[BINDINGS_NAME])
         backup = snapshot["snapshot"]
         backup_dir = snapshot["dir"]
     write_json_atomic(ctx.workdir / BINDINGS_NAME, document)
+    summary = "写脚注 binding {} 条（新增 {}，已有 {}，未绑定 marker {}）".format(
+        len(merged), len(added), already_bound, len(unbound))
+    if rebuild_invalid:
+        summary += "；结构失效重建：移出 {} 条（保留 {} 条，pending {}）".format(
+            len(rebuild_entries), len(rebuild_plan["preserved"]),
+            rebuild_payload["pending_total"])
     ctx.record_action(
         "footnote_bind",
         {"dataset": BINDINGS_NAME, "replace": replace, "reason": reason,
          "evidence": evidence_text, "added": len(added),
          "already_bound": already_bound, "duplicates": duplicates,
-         "merged_total": len(merged)},
-        "写脚注 binding {} 条（新增 {}，已有 {}，未绑定 marker {}）".format(
-            len(merged), len(added), already_bound, len(unbound)),
+         "merged_total": len(merged), "rebuild_invalid": rebuild_invalid,
+         "rebuild_removed": len(rebuild_entries),
+         "rebuild_pending": rebuild_payload["pending_total"],
+         "rebuild_preserved": len(rebuild_plan["preserved"])},
+        summary,
         extra={"backup": backup, "file": BINDINGS_NAME,
                "notes_unreferenced": len(notes_unreferenced)})
     payload.update({
@@ -2061,10 +2899,94 @@ def footnote_bind(ctx, params):
 
 # ── 工具 4：footnote_audit ─────────────────────────────────────
 
+#: 未绑原因分类（互斥；一条 marker 恰落一类，见 counts.unbound_by_cause）
+UNBOUND_CAUSES = ("low_conf", "candidate_available", "no_page_footnote",
+                  "notes_unnumbered", "number_mismatch", "no_candidate")
+#: 页级编号旁轴（与候选层无关，不参与六类分区；见 counts.unbound_page_numbering）
+PAGE_NUMBERING_CAUSES = ("no_page_footnote", "notes_unnumbered",
+                         "number_mismatch", "same_number_numbered")
+
+
+def _page_numbering_cause(slot, page_notes):
+    """同页编号证据旁轴：注文有没有号、与 marker 同不同形同号。
+
+    - no_page_footnote：同页没有 page_footnote 注文块；
+    - notes_unnumbered：同页注文全部无开头编号（整页丢号）；
+    - number_mismatch：同页注文有号，但没有一条与 marker 同形同号；
+    - same_number_numbered：同页有同形同号注文。
+    这一轴与六类分区正交：有候选的 slot 在六类里是 candidate_available，
+    但仍可能是 notes_unnumbered / number_mismatch（Task 1 baseline 的 16/73/155 用它对照）。
+    """
+    if not page_notes:
+        return "no_page_footnote"
+    keyed = [note for note in page_notes if note.get("key") is not None]
+    if not keyed:
+        return "notes_unnumbered"
+    key = slot.get("key")
+    if key is not None and any(note.get("key") == key for note in keyed):
+        return "same_number_numbered"
+    return "number_mismatch"
+
+
+def _unbound_cause(slot, candidates, page_notes):
+    """按现有证据给未绑 marker 归一个原因（不用文本猜测补配）。
+
+    判定优先级（互斥）：low_conf > candidate_available > no_page_footnote >
+    notes_unnumbered > number_mismatch > no_candidate。
+    - low_conf：同页候选全为 low（如同页唯一无编号注文，证据不足）；
+    - candidate_available：候选层已给出候选（同页或跨页，high/medium/low 不限），
+      只是还没落 binding——这是处置提示，不是自动绑定/自动豁免；
+    - no_page_footnote：没有候选，且同页没有 page_footnote 注文块（无可绑目标）；
+    - notes_unnumbered：没有候选，且同页注文全部没有开头编号（整页丢号）；
+    - number_mismatch：没有候选，且同页注文有编号但没有一条与 marker 同形同号
+      （含仅数值等价、形态不同的圈码↔数字）；
+    - no_candidate：没有候选，但同页确有同形同号注文（如块首圈码被判成列表编号
+      而跳过）——候选层真的没给候选。
+    """
+    same_page = [item for item in candidates if item.get("distance_pages") == 0]
+    if same_page and all(item["confidence"] == "low" for item in same_page):
+        return "low_conf"
+    if candidates:
+        return "candidate_available"
+    if not page_notes:
+        return "no_page_footnote"
+    keyed = [note for note in page_notes if note.get("key") is not None]
+    if not keyed:
+        return "notes_unnumbered"
+    key = slot.get("key")
+    if key is not None and any(note.get("key") == key for note in keyed):
+        return "no_candidate"
+    return "number_mismatch"
+
+
 _AUDIT_NOTE = (
     "只读审计：binding 的 marker 块/注文块是否存在、marker 是否真在该块里、"
-    "同一 marker 是否多目标、未绑定 marker（report_unbound=with_candidates 只报"
-    "有候选者）、未引用注文（info）。mode=products 额外统计产物 EPUB 的 noteref/"
+    "marker 容器类型能不能承载正文 marker（container_invalid）、marker 是否多目标、"
+    "未绑定 marker（report_unbound=with_candidates 只报有候选者）、未引用注文（info）。"
+    "结构判据与 footnote_bind(rebuild_invalid) 共用同一 helpers："
+    "binding_marker_block_missing / binding_marker_container_invalid（如 marker 块已是 "
+    "page_footnote）/ binding_marker_not_in_block / binding_note_block_missing / "
+    "binding_note_not_note_like（旧口径「看起来不像注文」）/ binding_note_not_renderable"
+    "（目标不是 page_footnote，渲染层不消费）/ binding_note_number_mismatch（目标开头"
+    "编号与 marker 不对应）/ binding_note_unnumbered（目标无开头编号：可能是合法续注，"
+    "也可能是正文被误标 page_footnote → 待证，不是已证）——后两类不会自动判失败，"
+    "但必须在 verify 里给出页图/续注证据才能放行。"
+    "未绑 marker 按现有证据归一个原因"
+    "（counts.unbound_by_cause，六类互斥：low_conf/candidate_available/"
+    "no_page_footnote/notes_unnumbered/number_mismatch/no_candidate）；"
+    "原因只是证据，candidate_available 只表示「有候选待落 binding」，不是自动绑定、"
+    "也不豁免任何未绑 marker。counts.unbound_page_numbering 是与六类正交的页级编号"
+    "旁轴（同页注文有没有号/同不同号），不参与分区与处置判定；counts.markers_total/"
+    "markers_bound/marker_coverage 是 marker 口径的覆盖率（分母来自 _marker_slots，"
+    "不是 bindings 行数）。note_multi_source（medium）只报「同一注文被多个实际 marker "
+    "slot 绑定」的候选：悬空 binding 不制造共享注候选；首号与至少一个结构合法"
+    " claimant 对应时不按硬失效重建（块首列表编号不算 claimant），但不代表映射已证；"
+    "verify 须逐 claimant 页图举证，编号 mismatch 不得豁免，同块多 marker 的证据"
+    "还必须带对应 marker，不自动判错也不自动放行。"
+    "pages_with_notes_without_markers 是有注文但无 marker 的页；"
+    "note_pages_without_markers 进一步按注文是否已引用分流：合法跨页/章末注仅提示，"
+    "未引用注文在 verify 中逐页待证，可能是续注，也可能是 OCR 漏号。"
+    "mode=products 额外统计产物 EPUB 的 noteref/"
     "脚注锚点与 md 的 [^id] 引用/定义（产物缺失或解析失败→软失败，不改变数据层结论）。"
     "findings 只报证据，不写盘、不改 binding。"
 )
@@ -2072,11 +2994,33 @@ _AUDIT_NOTE = (
 _AUDIT_RETURNS = {
     "bindings_file": "{path, exists, error, version, bindings_total}",
     "findings": "list[{kind, severity, page?, marker_block_id?, marker?, note_block_id?,"
-                " detail}]（cap 见 max_findings；counts 是全量）",
-    "counts": "dict：bindings_total/findings_total/by_kind/by_severity/"
+                " cause?, detail}]（cap 见 max_findings；counts 是全量；cause 只在"
+                " unbound_marker 上出现；note_multi_source 另有 marker_slots=[{block_id,"
+                " marker, page, note_number_status(match/unnumbered/mismatch)}]，供 verify"
+                " 逐 claimant 对齐证据与 marker/注文页；同块多 marker 须另带 marker）；"
+                "nested_note_unmapped 另含 note_type/source_id/parent_source_id/"
+                "parent_block_id/content/reason（原始嵌套字段索引与父块证据）",
+    "pages_with_notes_without_markers": "list[int]：有注文但无 marker 的页；"
+                                       "合法续注与整页丢号均可能，需按引用关系分流",
+    "note_pages_without_markers": "list[{page, notes:[{note_block_id, referenced}]}]："
+                                  "未引用注文需页图证明 continuation/no_marker_in_source，"
+                                  "或实际恢复 marker；已引用跨页注只提示",
+    "counts": "dict：bindings_total/markers_total/markers_bound/marker_coverage"
+              "（markers_bound 来自 _marker_slots ∩ bound_map，无 marker 时 coverage=None；"
+              "不用 bindings 行数、也不用 exam 少报分母）/pages_with_notes_without_markers"
+              "（上项页数）/findings_total/by_kind/by_severity/"
               "binding_marker_missing/binding_note_missing/marker_not_in_block/"
-              "marker_multi_target/unbound_markers/notes_total/notes_referenced/"
-              "notes_unreferenced",
+              "marker_container_invalid/note_not_note_like/note_not_renderable/"
+              "note_number_mismatch/note_unnumbered/"
+              "marker_multi_target/note_multi_source/nested_unmapped_total（cap前全量）/"
+              "unbound_markers_total/"
+              "unbound_markers_reported/"
+              "unbound_markers_with_candidates/unbound_by_cause（六类互斥，和等于 "
+              "unbound_markers_total）/unbound_page_numbering（页级编号旁轴："
+              "no_page_footnote/notes_unnumbered/number_mismatch/same_number_numbered，"
+              "与六类正交，用于对照 Task 1 baseline 的 16/73/155）/"
+              "notes_total/notes_referenced/notes_unreferenced",
+
     "products": "dict|null：mode=products 时的 EPUB/md 统计（失败为 {error}）",
     "truncated": "bool findings 是否被 max_findings 截断",
     "note": "str 口径说明",
@@ -2250,6 +3194,98 @@ def _collect_products_audit(ctx, params, findings):
     return products
 
 
+_NESTED_NOTE_PARENT = {"image_footnote": "image", "table_footnote": "table"}
+
+
+def _nested_note_findings(ctx, blocks):
+    """按原字段索引对账嵌套注文；无法确定映射或父块时只报候选，不猜。"""
+    records = ctx.discover_stage1().get("content_list") or []
+    parents_by_source = {}
+    notes_by_source = {}
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        source_id = block.get("source_id")
+        if not isinstance(source_id, str):
+            continue
+        if block.get("type") in ("image", "table"):
+            parents_by_source.setdefault(source_id, []).append(block)
+        if block.get("type") in _NESTED_NOTE_PARENT:
+            notes_by_source.setdefault(source_id, []).append(block)
+
+    findings = []
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            continue
+        page_idx = record.get("page_idx")
+        page = page_idx + 1 if _is_int(page_idx) and page_idx >= 0 else None
+        parent_source = "{}:{}".format(ctx.book, index)
+        for note_type, parent_type in _NESTED_NOTE_PARENT.items():
+            values = record.get(note_type)
+            parents = [block for block in parents_by_source.get(parent_source, [])
+                       if block.get("type") == parent_type]
+            parent_id = parents[0]["id"] if len(parents) == 1 else None
+            if not isinstance(values, list):
+                if values is not None and (not isinstance(values, str) or values.strip()):
+                    findings.append({
+                        "kind": "nested_note_unmapped",
+                        "severity": "medium",
+                        "note_type": note_type,
+                        "source_id": parent_source,
+                        "parent_source_id": parent_source,
+                        "parent_block_id": parent_id,
+                        "page": page,
+                        "content": values,
+                        "reason": "invalid_value",
+                        "detail": "嵌套字段 {} 不是数组（原因=invalid_value；"
+                                  "无法确定原字段索引，不伪造.fn0）".format(parent_source),
+                    })
+                continue
+            nonempty = [value for value in values
+                        if isinstance(value, str) and value.strip()]
+            duplicated = {value for value in nonempty if nonempty.count(value) > 1}
+            for field_index, value in enumerate(values):
+                if value is None or isinstance(value, str) and not value.strip():
+                    continue
+                source_id = "{}.fn{}".format(parent_source, field_index)
+                candidates = notes_by_source.get(source_id, [])
+                mapped = [block for block in candidates
+                          if block.get("type") == note_type]
+                reason = None
+                if not isinstance(value, str):
+                    reason = "invalid_value"
+                elif record.get("type") != parent_type:
+                    reason = "parent_type_mismatch"
+                elif not parents:
+                    reason = "missing_parent"
+                elif len(parents) != 1 or len(mapped) > 1:
+                    reason = "ambiguous_parent"
+                elif not mapped:
+                    if candidates:
+                        reason = "wrong_type"
+                    else:
+                        reason = "ambiguous_content" if value in duplicated else "missing_binding"
+                elif mapped[0].get("image", -1) != parent_id:
+                    reason = "wrong_parent"
+                if reason is None:
+                    continue
+                findings.append({
+                    "kind": "nested_note_unmapped",
+                    "severity": "medium",
+                    "note_type": note_type,
+                    "source_id": source_id,
+                    "parent_source_id": parent_source,
+                    "parent_block_id": parent_id,
+                    "page": page,
+                    "content": value,
+                    "reason": reason,
+                    "detail": "嵌套注文 {} 未正确映射（原因={}；父块 source_id={}；"
+                              "原字段索引={}；不按文本相似度猜图）".format(
+                                  source_id, reason, parent_source, field_index),
+                })
+    return findings
+
+
 @tool(
     name="footnote_audit",
     summary="只读审计脚注链接图：marker/注文存在性、一 marker 多目标、未绑定 marker、"
@@ -2297,70 +3333,74 @@ def footnote_audit(ctx, params):
     bound_map, conflicts = _bound_marker_map(bindings)
     referenced_notes = _notes_referenced(bindings)
 
-    findings = []
+    nested_findings = _nested_note_findings(ctx, ctx.popo_blocks)
+    findings = list(nested_findings)
 
+    # 与 rebuild_invalid 共用一份判据（`_binding_structure_issues`）：容器/原串/目标类型/
+    # 首号对应/无号都走同一函数，避免 audit 与重建口径漂移；软异常不 fail 但必须可见。
+    _claims, legit_shared, _unverified = _shared_note_claims(analysis, bindings)
+    multi_claim_notes = {note_id for note_id, claimants in _claims.items()
+                         if len(claimants) > 1}
     for index, binding in enumerate(bindings):
         marker_block_id = binding["marker_block_id"]
         note_block_id = binding["note_block_id"]
         marker = binding["marker"]
         page = binding.get("page")
         marker_block = analysis["by_id"].get(marker_block_id)
-        if marker_block is None:
-            findings.append({
-                "kind": "binding_marker_block_missing",
-                "severity": "high",
-                "page": page,
+        note_block = analysis["by_id"].get(note_block_id)
+        for issue in _binding_structure_issues(
+                analysis, binding, legit_shared, multi_claim_notes):
+            kind = issue["kind"]
+            if kind.startswith("binding_marker_"):
+                page_value = (page if marker_block is None
+                              else _block_page(marker_block))
+            else:
+                page_value = (page if note_block is None
+                              else _block_page(note_block))
+            entry = {
+                "kind": kind,
+                "severity": ("high" if kind in ("binding_marker_block_missing",
+                                                "binding_marker_container_invalid",
+                                                "binding_marker_not_in_block",
+                                                "binding_note_block_missing")
+                             else "medium"),
+                "page": page_value,
                 "marker_block_id": marker_block_id,
                 "marker": marker,
-                "detail": "binding[{}] 的 marker 块不存在: id={}（悬空 binding）".format(
-                    index, marker_block_id),
-            })
-        else:
-            occurrences = _marker_occurrences(_block_content(marker_block))
-            if not any(occurrence["marker"] == marker for occurrence in occurrences):
-                findings.append({
-                    "kind": "binding_marker_not_in_block",
-                    "severity": "high",
-                    "page": _block_page(marker_block),
-                    "marker_block_id": marker_block_id,
-                    "marker": marker,
-                    "detail": "binding[{}] 的 marker {!r} 不在块 id={} 正文里（块内容已变？）"
-                              .format(index, marker, marker_block_id),
-                })
-        note_block = analysis["by_id"].get(note_block_id)
-        if note_block is None:
+                "detail": "binding[{}]：{}".format(index, issue["detail"]),
+            }
+            if kind in ("binding_note_block_missing", "binding_note_not_note_like",
+                        "binding_note_not_renderable",
+                        "binding_note_number_mismatch",
+                        "binding_note_unnumbered"):
+                entry["note_block_id"] = note_block_id
+            if kind == "binding_note_unnumbered":
+                entry["note_page"] = _block_page(note_block)
+            findings.append(entry)
+        if marker_block is None or note_block is None:
+            continue
+        if _block_type(marker_block) not in MARKER_CONTAINER_TYPES \
+                or _block_type(note_block) != "page_footnote":
+            continue
+        occurrences = _block_marker_occurrences(analysis, marker_block)
+        if not any(occurrence["marker"] == marker for occurrence in occurrences):
+            continue
+        _checked, evidence_error = _check_binding_page_evidence(
+            ctx, binding.get("evidence"), binding["confidence"], index,
+            binding.get("page", _block_page(marker_block)), _block_page(note_block))
+        if evidence_error:
             findings.append({
-                "kind": "binding_note_block_missing",
-                "severity": "high",
-                "page": page,
+                "kind": "binding_page_evidence_invalid",
+                "severity": "medium",
+                "page": _block_page(marker_block),
                 "marker_block_id": marker_block_id,
                 "note_block_id": note_block_id,
                 "marker": marker,
-                "detail": "binding[{}] 的注文块不存在: id={}（悬空 binding）".format(
-                    index, note_block_id),
+                "confidence": binding["confidence"],
+                "binding_index": index,
+                "detail": "既有 binding 的页图证据需要补齐/修复：{}".format(
+                    evidence_error),
             })
-        else:
-            note_type = _block_type(note_block)
-            valid = note_type in NOTE_TYPES
-            if note_type != "page_footnote" and valid:
-                strict = _note_leading(
-                    _block_content(note_block), allow_space_number=False)
-                marker_key = _marker_key(marker)
-                valid = (
-                    strict is not None and strict["key"] == marker_key
-                )
-            if not valid:
-                findings.append({
-                    "kind": "binding_note_not_note_like",
-                    "severity": "medium",
-                    "page": _block_page(note_block),
-                    "marker_block_id": marker_block_id,
-                    "note_block_id": note_block_id,
-                    "marker": marker,
-                    "detail": "binding[{}] 的目标块 id={}（type={}）不像该 marker 的注文"
-                              "（text 型要求开头编号对应）".format(
-                                  index, note_block_id, note_type),
-                })
 
     for conflict in conflicts:
         findings.append({
@@ -2373,39 +3413,110 @@ def footnote_audit(ctx, params):
                                      conflict["note_block_ids"]),
         })
 
-    # 未绑定 marker
-    unbound_total = 0
-    unbound_reported = 0
+    # 同一注文被多个实际存在的 marker slot 绑定：可能是合法共享注（同前注/合注），
+    # 也可能是一对多错绑——只报候选（medium），不自动判错；悬空行只进硬失败。
+    actual_slot_keys = {
+        (slot["marker_block_id"], slot["marker"]) for slot in _marker_slots(analysis)
+    }
+    slots_by_note = {}
+    for binding in bindings:
+        note_id = binding.get("note_block_id")
+        marker_block_id = binding.get("marker_block_id")
+        marker = binding.get("marker")
+        if note_id not in analysis["by_id"] \
+                or (marker_block_id, marker) not in actual_slot_keys:
+            continue
+        slots_by_note.setdefault(note_id, {})[(marker_block_id, marker)] = binding.get("page")
+    for note_id, slot_pages in slots_by_note.items():
+        if len(slot_pages) < 2:
+            continue
+        slots = sorted(slot_pages, key=lambda pair: (pair[0], pair[1] or ""))
+        note_block = analysis["by_id"][note_id]
+        leading = _note_leading(_block_content(note_block), allow_space_number=True)
+        leading_key = (leading or {}).get("key")
+        marker_slots = []
+        for block_id, marker in slots:
+            marker_key = _marker_key(marker)
+            if leading_key is None:
+                number_status = "unnumbered"
+            elif marker_key is None:
+                number_status = "unrecognized"
+            elif _keys_equal(leading_key, marker_key) \
+                    or _keys_numeric_equiv(leading_key, marker_key):
+                number_status = "match"
+            else:
+                number_status = "mismatch"
+            block_page = _block_page(analysis["by_id"][block_id])
+            saved_page = slot_pages[(block_id, marker)]
+            actual_page = saved_page if _is_int(saved_page) and saved_page > 0 else block_page
+            marker_slots.append({
+                "block_id": block_id, "marker": marker,
+                "page": block_page, "block_page": block_page,
+                "actual_marker_page": actual_page,
+                "note_number_status": number_status,
+            })
+        findings.append({
+            "kind": "note_multi_source",
+            "severity": "medium",
+            "page": _block_page(note_block),
+            "note_block_id": note_id,
+            "marker_block_ids": sorted({slot[0] for slot in slots}),
+            "marker_slots": marker_slots,
+            "markers": [slot[1] for slot in slots],
+            "detail": ("注文块 id={} 被 {} 个 marker slot 绑定（{}）；"
+                       "合法共享注（同前注/合注）需页图核对，不自动判错；"
+                       "门禁要求 kind=footnote_shared + action=shared_note 的页图证据"
+                       .format(note_id, len(slots), "、".join(
+                           "块 {}:{}".format(*slot) for slot in slots))),
+        })
+
+    # 未绑定 marker：先全量算候选与原因（counts 始终全量），再按报送口径出 findings
+    page_footnotes = {}
+    for note in analysis["page_footnote_notes"]:
+        if _is_int(note.get("page")):
+            page_footnotes.setdefault(note["page"], []).append(note)
+    unbound_entries = []
+    unbound_by_cause = dict.fromkeys(UNBOUND_CAUSES, 0)
+    page_numbering = dict.fromkeys(PAGE_NUMBERING_CAUSES, 0)
     unbound_with_candidates = 0
+    for slot in _marker_slots(analysis):
+        key = (slot["marker_block_id"], slot["marker"])
+        if key in bound_map:
+            continue
+        page_notes = page_footnotes.get(slot["page"], [])
+        candidates = _candidates_for_slot(
+            analysis, slot, max_candidates=CANDIDATE_MAX_DEFAULT,
+            max_distance=ENDNOTE_DISTANCE_DEFAULT)
+        if candidates:
+            unbound_with_candidates += 1
+        cause = _unbound_cause(slot, candidates, page_notes)
+        unbound_by_cause[cause] += 1
+        page_numbering[_page_numbering_cause(slot, page_notes)] += 1
+        unbound_entries.append((slot, candidates, cause))
+
+    unbound_reported = 0
     if report_unbound != "none":
-        for slot in _marker_slots(analysis):
-            key = (slot["marker_block_id"], slot["marker"])
-            if key in bound_map:
+        for slot, candidates, cause in unbound_entries:
+            if report_unbound == "with_candidates" and not candidates:
                 continue
-            unbound_total += 1
-            candidates = []
-            if report_unbound == "with_candidates":
-                candidates = _candidates_for_slot(
-                    analysis, slot, max_candidates=1,
-                    max_distance=ENDNOTE_DISTANCE_DEFAULT)
-                if not candidates:
-                    continue
-                unbound_with_candidates += 1
             unbound_reported += 1
-            finding = {
+            if candidates:
+                detail = ("marker 未绑定（原因={}；候选注文块 id={}，置信度 {}；可用 "
+                          "footnote_candidates 复核后 footnote_bind 落盘）".format(
+                              cause, candidates[0]["note_block_id"],
+                              candidates[0]["confidence"]))
+            else:
+                detail = ("marker 未绑定（原因={}；当前没有候选注文；"
+                          "按失败方向=不动作保留现状）".format(cause))
+            findings.append({
                 "kind": "unbound_marker",
                 "severity": "medium" if candidates else "info",
+                "cause": cause,
                 "page": slot["page"],
                 "marker_block_id": slot["marker_block_id"],
                 "marker": slot["marker"],
-                "detail": "marker 未绑定（候选注文块 id={}，置信度 {}；可用 "
-                          "footnote_candidates 复核后 footnote_bind 落盘）".format(
-                              candidates[0]["note_block_id"],
-                              candidates[0]["confidence"])
-                          if candidates else
-                          "marker 未绑定（当前没有候选注文；按失败方向=不动作保留现状）",
-            }
-            findings.append(finding)
+                "detail": detail,
+            })
 
     # 未引用注文（info；page_footnote 是确定的注文块；text 型候选不算）
     notes_unreferenced = [
@@ -2434,6 +3545,21 @@ def footnote_audit(ctx, params):
     for finding in findings:
         by_kind[finding["kind"]] = by_kind.get(finding["kind"], 0) + 1
         by_severity[finding["severity"]] = by_severity.get(finding["severity"], 0) + 1
+    slots = _marker_slots(analysis)
+    markers_total = len(slots)
+    markers_bound = sum(
+        1 for slot in slots
+        if (slot["marker_block_id"], slot["marker"]) in bound_map)
+    marker_coverage = (
+        round(markers_bound / markers_total, 4) if markers_total else None)
+    marker_pages = {slot["page"] for slot in slots}
+    notes_only_pages = sorted(set(page_footnotes) - marker_pages)
+    note_pages_without_markers = [{
+        "page": page,
+        "notes": [{"note_block_id": note["note_block_id"],
+                   "referenced": note["note_block_id"] in referenced_notes}
+                  for note in page_footnotes[page]],
+    } for page in notes_only_pages]
     return {
         "bindings_file": {
             "path": BINDINGS_NAME,
@@ -2443,20 +3569,34 @@ def footnote_audit(ctx, params):
             "bindings_total": len(bindings),
         },
         "findings": findings[:max_findings],
+        "pages_with_notes_without_markers": notes_only_pages,
+        "note_pages_without_markers": note_pages_without_markers,
         "counts": {
             "bindings_total": len(bindings),
+            "markers_total": markers_total,
+            "markers_bound": markers_bound,
+            "marker_coverage": marker_coverage,
+            "pages_with_notes_without_markers": len(notes_only_pages),
             "findings_total": len(findings),
             "by_kind": by_kind,
             "by_severity": by_severity,
             "binding_marker_missing": by_kind.get("binding_marker_block_missing", 0),
             "binding_note_missing": by_kind.get("binding_note_block_missing", 0),
             "marker_not_in_block": by_kind.get("binding_marker_not_in_block", 0),
+            "marker_container_invalid": by_kind.get(
+                "binding_marker_container_invalid", 0),
+            "note_not_note_like": by_kind.get("binding_note_not_note_like", 0),
+            "note_not_renderable": by_kind.get("binding_note_not_renderable", 0),
+            "note_number_mismatch": by_kind.get("binding_note_number_mismatch", 0),
+            "note_unnumbered": by_kind.get("binding_note_unnumbered", 0),
             "marker_multi_target": by_kind.get("marker_multi_target", 0),
-            "unbound_markers_total": sum(
-                1 for slot in _marker_slots(analysis)
-                if (slot["marker_block_id"], slot["marker"]) not in bound_map),
+            "note_multi_source": by_kind.get("note_multi_source", 0),
+            "nested_unmapped_total": len(nested_findings),
+            "unbound_markers_total": len(unbound_entries),
             "unbound_markers_reported": unbound_reported,
             "unbound_markers_with_candidates": unbound_with_candidates,
+            "unbound_by_cause": dict(unbound_by_cause),
+            "unbound_page_numbering": dict(page_numbering),
             "notes_total": len(analysis["page_footnote_notes"]),
             "notes_referenced": len(
                 referenced_notes & {note["note_block_id"]
@@ -2473,7 +3613,10 @@ def footnote_audit(ctx, params):
 
 _ENDNOTE_NOTE = (
     "只读配对建议：把章末/书末注释节（连续注文块 + 编号，scope=chapter_end/"
-    "front_matter/book_end）与正文 marker 按编号配对。每节取 marker 之后最近"
+    "front_matter/book_end）与正文 marker 按编号配对。scope=unresolved 的注节"
+    "（章界未证：注节之后只到小节级，或没有结构证据）**自身不产候选**，但仍参与"
+    "「最近注节」竞争；最近的注节是 unresolved 时本 mode 不给候选（默认 candidates "
+    "mode 可能把更远的注节列成 medium 供人工复核，不当 high）。每节取 marker 之后最近"
     "（或同页）的注文；编号精确对应为主证据，编号连续为副证据；同页注节默认"
     "不列（scope=page，归 footnote_candidates 管，include_page_sections=true 可放开）。"
     "输出只是建议，不写盘；确认后用 footnote_bind 落盘。"
@@ -2499,7 +3642,8 @@ def _endnote_impl(ctx, params):
     include_page_sections = optional_bool(params, "include_page_sections", False)
 
     analysis = _analyze(ctx)
-    sections = []
+    # 旧口径的注节池（含 unresolved）：决定"最近注节"与归属竞争。
+    pool = []
     for section in analysis["sections"]:
         if not include_text_notes and section["source"] == "text_run_section":
             continue
@@ -2509,8 +3653,11 @@ def _endnote_impl(ctx, params):
         # 连续块注节至少 2 条（text 型 run 本身已要求 ≥3 连）。
         if section["note_count"] < ENDNOTE_SECTION_MIN_NOTES:
             continue
-        sections.append(section)
-    sections.sort(key=_section_sort_key)
+        pool.append(section)
+    pool.sort(key=_section_sort_key)
+    # 章界未证的注节不作为配对目标（失败方向=不动作：不标章末、不给候选）
+    sections = [section for section in pool
+                if section["scope"] != UNRESOLVED_SCOPE]
 
     bindings_info = _read_bindings(ctx)
     bound, _conflicts = _bound_marker_map(bindings_info["bindings"])
@@ -2546,7 +3693,7 @@ def _endnote_impl(ctx, params):
         considered += 1
         first_section = None
         matched = None
-        for section in sections:
+        for section in pool:
             distance = _section_distance(section, page)
             if distance is None or distance < 0 or distance > max_distance:
                 continue
@@ -2561,6 +3708,9 @@ def _endnote_impl(ctx, params):
         if matched is None:
             continue
         _rank, section, note, distance = matched
+        if section["scope"] == UNRESOLVED_SCOPE:
+            # 章界未证的最近注节：不产候选，也不让更远的注节顶上
+            continue
         evidence = [{
             "kind": "endnote",
             "detail": "注节 {}（{}，p{}–p{}）注文块 id={} 开头编号 {} 与 marker {} 精确对应；"
@@ -2595,7 +3745,7 @@ def _endnote_impl(ctx, params):
         else:
             confidence = "high"
         competition = _section_same_key_competition(
-            analysis, section, marker_key, sections)
+            analysis, section, marker_key, pool)
         if competition > 1:
             confidence = "medium"
             evidence.append({

@@ -148,7 +148,7 @@ class TestEpubToolsContract(unittest.TestCase):
         spec = TOOLS["epub_inspect"]
         self.assertIn("mode", spec.params)
         self.assertEqual(spec.params["mode"].get("enum"),
-                         ["nav", "validate", "locate"])
+                         ["nav", "validate", "locate", "read"])
         compare = TOOLS["compare_epub_text"]
         for param in ("before", "after", "max_samples"):
             self.assertIn(param, compare.params)
@@ -574,6 +574,196 @@ class TestBaciEpubRealEvidence(unittest.TestCase):
         after_hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in watch if p is not None}
         self.assertEqual(before_hashes, after_hashes)
+
+
+class TestCompareInsertedRunningHead(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_ctx(self, name):
+        book = self.root / name / "book"
+        book.mkdir(parents=True)
+        return BcaContext(book, run_dir=self.root / name / "run"), book
+
+    def test_original_character_sequence_with_header_is_not_loss(self):
+        ctx, book = self.make_ctx("running-head")
+        first = "一年生もすっかり学校になれて、それぞれなかよしをつくったり、おねえさまをもったりして、"
+        second = "無邪気ななかにも、少女らしい競争心をはたらかせ、繊細な感情のもつれもおこるようになった。"
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [first + second])
+        text_epub(after, [first + "乙女の港" + second])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["missing_paragraphs"][0]["reason"], "boundary")
+
+    def test_real_suffix_deletion_still_fails(self):
+        ctx, book = self.make_ctx("running-head-loss")
+        first = "一年生もすっかり学校になれて、それぞれなかよしをつくったり、おねえさまをもったりして、"
+        second = "無邪気ななかにも、少女らしい競争心をはたらかせ、繊細な感情のもつれもおこるようになった。"
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [first + second])
+        text_epub(after, [first + "乙女の港"])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["content_preserved"])
+        self.assertEqual(result["real_loss_total"], 1)
+
+
+    def test_header_as_separate_paragraph_does_not_hide_original_text(self):
+        ctx, book = self.make_ctx("running-head-split")
+        first = "一年生もすっかり学校になれて、それぞれなかよしをつくったり、おねえさまをもったりして、"
+        second = "無邪気ななかにも、少女らしい競争心をはたらかせ、繊細な感情のもつれもおこるようになった。"
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [first + second])
+        text_epub(after, [first, "乙女の港", second])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["missing_paragraphs"][0]["reason"], "boundary")
+
+
+    def test_replaced_sentence_is_not_boundary(self):
+        ctx, book = self.make_ctx("replaced-sentence")
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, ["研究必须专门校勘善本，不能随意删掉原句。"])
+        text_epub(after, ["研究必须专门核对拓片，不能随意删掉原句。",
+                          "另一段也提到校勘善本，旧词仍出现于书中。"])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 1)
+
+    def test_reordered_paragraphs_are_not_boundary(self):
+        ctx, book = self.make_ctx("reordered-paragraphs")
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, ["第一段完整保留原句内容，后面还有第二段。"])
+        text_epub(after, ["后面还有第二段。", "第一段完整保留原句内容，"])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 1)
+
+
+    def test_tail_replacement_with_old_words_next_block_is_not_boundary(self):
+        prefix = "版本目录学和史学根本就是两种学问，做史料研究的人不必专门去"
+        for old_tail, new_tail in (("校勘善本", "核对拓片"),
+                                   ("版本校勘善本", "重新核对拓片"),
+                                   ("专门校勘善本", "改查出土拓片")):
+            with self.subTest(old_tail=old_tail):
+                ctx, book = self.make_ctx("tail-replacement-" + old_tail)
+                before = book / "before.epub"
+                after = book / "after.epub"
+                text_epub(before, [prefix + old_tail])
+                text_epub(after, [prefix + new_tail,
+                                  "有人曾经说过，" + old_tail + "这件事并不轻松。"])
+                result = call_tool("compare_epub_text", {
+                    "before": str(before), "after": str(after)}, ctx)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertFalse(result["content_preserved"], result)
+                self.assertEqual(result["real_loss_total"], 1)
+
+    def test_unpunctuated_neighbor_prefix_cannot_hide_tail_replacement(self):
+        original = "版本目录学和史学根本就是两种学问，做史料研究的人不必专门去校勘善本"
+        changed = "版本目录学和史学根本就是两种学问，做史料研究的人不必专门去核对拓片"
+        for prefix in ("有人曾经说过", "由此可知"):
+            with self.subTest(prefix=prefix):
+                ctx, book = self.make_ctx("unpunctuated-neighbor-" + prefix)
+                before = book / "before.epub"
+                after = book / "after.epub"
+                text_epub(before, [original])
+                text_epub(after, [changed, prefix + "校勘善本这件事并不轻松。"])
+                result = call_tool("compare_epub_text", {
+                    "before": str(before), "after": str(after)}, ctx)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertFalse(result["content_preserved"], result)
+                self.assertEqual(result["real_loss_total"], 1)
+
+    def test_duplicate_marker_collapse_is_display_change(self):
+        ctx, book = self.make_ctx("duplicate-marker")
+        original = "③③罗世烈：《墨家的专制主义》，载《四川大学学报》（哲学社会科学版）1999年第5期。"
+        collapsed = original[1:]
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [original])
+        text_epub(after, [collapsed])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result)
+        self.assertEqual(result["display_changes_total"], 1)
+
+    def test_deleting_text_after_duplicate_is_not_duplicate_fold(self):
+        ctx, book = self.make_ctx("not-duplicate-fold")
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, ["③③罗世烈"])
+        text_epub(after, ["③"])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 1)
+
+    def test_punctuation_and_superscript_are_display_change(self):
+        ctx, book = self.make_ctx("punctuation-display")
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, ["この本について（村松定孝）^{26}"])
+        text_epub(after, ["この本について(村松定孝), 26"])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["display_changes_total"], 1)
+
+    def test_short_original_split_across_header_is_boundary(self):
+        ctx, book = self.make_ctx("short-split")
+        original = "因此，秦汉史研究的史料基本上不太依靠所谓的珍本、善本、孤本、稿本这一类的文献，除非专门做版本校勘，而且版本目录学和史学根本就是两种学问。"
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [original])
+        text_epub(after, [original[:40], "秦汉史研究", original[40:]])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["missing_paragraphs"][0]["reason"], "boundary")
+
+    def test_short_prefix_unrelated_block_and_suffix_are_boundary(self):
+        ctx, book = self.make_ctx("short-prefix-split")
+        original = "甲乙丙丁戊己庚辛壬癸" * 3
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [original])
+        text_epub(after, [original[:15], "另一段完全无关的话。", original[15:]])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 0)
+        self.assertEqual(result["missing_paragraphs"][0]["reason"], "boundary")
+
+    def test_local_middle_deletion_is_not_hidden_by_similarity(self):
+        ctx, book = self.make_ctx("local-deletion")
+        prefix = "因此，秦汉史研究的史料基本上不太依靠所谓的珍本、善本、孤本、稿本这一类的文献，"
+        suffix = "除非专门做版本校勘，而且版本目录学和史学根本就是两种学问。"
+        before = book / "before.epub"
+        after = book / "after.epub"
+        text_epub(before, [prefix + "这些原文证据必须逐字保留，不能由相似度豁免。" + suffix])
+        text_epub(after, [prefix + "这些原文证据必须逐字保留，由相似度豁免。" + suffix])
+        result = call_tool("compare_epub_text", {"before": str(before), "after": str(after)}, ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["content_preserved"], result)
+        self.assertEqual(result["real_loss_total"], 1)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,98 @@ _CHAPTER_TOKEN = re.compile(
 )
 
 
+_FOOTER_CIRCLED_CHARS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
+_FOOTER_NOTE_RE = re.compile(r"^\s*([" + _FOOTER_CIRCLED_CHARS + r"])")
+_LATEX_SUP_SHORT_RE = re.compile(r"\$\^\{([^{}]{1,8})\}\$")
+
+
+_LONG_FOOTER_NOISE_RE = re.compile(
+    r"责任编辑|出版发行|书号|ISBN|定价|资料来源|图片来源|版权所有|资助", re.I)
+_LONG_FOOTER_SENTENCE_END_RE = re.compile(r"[。！？!?；;，,、：:][\"'”’」』）)]?$")
+
+
+def _long_footer_body_ok(text):
+    """长文本像正文或跨页正文片段才捞回；出版项与图注来源行不猜。"""
+    return not _LONG_FOOTER_NOISE_RE.search(text) \
+        and bool(_LONG_FOOTER_SENTENCE_END_RE.search(text))
+
+
+def _front_imprint_footer_ok(content_list, index):
+    """唯一前置出版社行须有下一页明确版权文字互证，其余页脚不猜。"""
+    block = content_list[index]
+    page = block.get("page_idx")
+    text = block.get("text") or ""
+    if not isinstance(page, int) or isinstance(page, bool) or not 0 <= page < 15:
+        return False
+    if not re.search(r"\bpress\b", text, re.I):
+        return False
+    for other in content_list[index + 1:]:
+        if other.get("page_idx") != page + 1 or other.get("type") != "text":
+            continue
+        following = other.get("text") or ""
+        if re.search(r"\bcopyright\b", following, re.I) \
+                and re.search(r"\bpress\b", following, re.I):
+            return True
+    return False
+
+
+def _footer_note_marker(text):
+    match = _FOOTER_NOTE_RE.match(text) if isinstance(text, str) else None
+    return match.group(1) if match else None
+
+
+def _note_marker_matches(raw, marker):
+    if not isinstance(raw, str):
+        return []
+    text = _LATEX_SUP_SHORT_RE.sub(lambda match: match.group(1), raw)
+    matches = []
+    for match in re.finditer(re.escape(marker), text):
+        start = match.start()
+        if not text[:start].strip():
+            continue
+        previous = text[start - 1] if start else ""
+        following = text[start + 1] if start + 1 < len(text) else ""
+        if (previous and previous in _FOOTER_CIRCLED_CHARS) \
+                or (following and following in _FOOTER_CIRCLED_CHARS):
+            continue
+        matches.append(match)
+    return matches
+
+
+def _page_has_note_marker(page_blocks, marker):
+    """原始同页正文有非块首、非连续圈码的对应 marker 才允许恢复注文。"""
+    return any(str(other.get("type", "")) == "text"
+               and _note_marker_matches(other.get("text") or "", marker)
+               for _index, other in page_blocks)
+
+
+def _span_footer_note_marker(content_list, footer_index, marker):
+    """页底长块跨到 footer 页的唯一同号 marker 线索；没有跨度证据不恢复。"""
+    footer_page = content_list[footer_index].get("page_idx")
+    if not isinstance(footer_page, int) or isinstance(footer_page, bool):
+        return False
+    candidates = []
+    for index, block in enumerate(content_list[:footer_index]):
+        if not isinstance(block, dict) or block.get("type") != "text" \
+                or block.get("page_idx") != footer_page - 1:
+            continue
+        bbox = _norm_bbox(block.get("bbox"))
+        text = block.get("text") or ""
+        if bbox is None or bbox[1] < 0.5 or len(re.sub(r"\s+", "", text)) < 80:
+            continue
+        if len(_note_marker_matches(text, marker)) != 1:
+            continue
+        for other in content_list[index + 1:]:
+            if not isinstance(other, dict):
+                break
+            if other.get("type") in _SKIP_TYPES | {"page_footnote"}:
+                continue
+            if other.get("page_idx") == footer_page:
+                candidates.append(index)
+            break
+    return len(candidates) == 1
+
+
 def _looks_like_title_name(text: str) -> bool:
     """章名候选：短、无句末标点、不是纯页码。失败方向=不动作。"""
     if not isinstance(text, str):
@@ -93,19 +185,43 @@ def _unescape_md(text):
 
     失败方向 = 不动作：
     - 没有工件 token → 原样返回；
-    - 文本里仍有未转义 `$`（可能数学区）或含 `\\(`/`\\[` 数学定界 → 混排拿不准，整段原样；
-    - 否则 `\\$`→`$`、`\\_`→`_`。
+    - 除显式上标记号外，文本里仍有未转义 `$`（可能数学区）或含 `\\(`/`\\[` 数学定界 → 混排拿不准，整段原样；
+    - 仅数字前的 `\\$` 还原为 `$`，`\\_`→`_`；真数学区保持原样。
     """
     if not isinstance(text, str) or not text:
         return text
     if not any(tok in text for tok in _MD_ESCAPE_TRIGGER):
         return text
-    # 只替换"未被反斜杠转义的 +$ / +_"（双反斜杠 \$/\\_ 不属于目标工件）
-    without = re.sub(r"(?<!\\)\\\$", "$", text)
-    # 去掉转义后仍有未转义 $ / LaTeX 数学定界 → 拿不准，原样（不破坏 LaTeX）
-    if re.search(r"(?<!\\)\$", text) or "\\(" in text or "\\[" in text:
+    math_evidence = _LATEX_SUP_SHORT_RE.sub("", text)
+    if re.search(r"(?<!\\)\$", math_evidence) or "\\(" in text or "\\[" in text:
         return text
+    without = re.sub(r"(?<!\\)\\\$(?=\d)", "$", text)
     return re.sub(r"(?<!\\)\\_", "_", without)
+
+
+def _link_nested_footnotes(blocks):
+    """按嵌套字段索引和原始 source_id 链接父视觉块；无法对齐时保持 -1。"""
+    parents = {}
+    for block in blocks:
+        if block.get("type") in ("image", "table"):
+            parents[block.get("source_id")] = (block.get("id"), block["type"])
+    linked = set()
+    for block in blocks:
+        block_type = block.get("type")
+        if block_type not in ("image_footnote", "table_footnote"):
+            continue
+        parent_source, separator, field_index = str(block.get("source_id", "")).rpartition(".fn")
+        if not separator or not field_index.isdigit():
+            continue
+        parent = parents.get(parent_source)
+        expected_type = "image" if block_type == "image_footnote" else "table"
+        if parent is None or parent[1] != expected_type:
+            continue
+        if not isinstance(parent[0], int) or isinstance(parent[0], bool):
+            continue
+        block["image"] = parent[0]
+        linked.add(block["id"])
+    return linked
 
 
 def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict[str, list[dict]]:
@@ -134,6 +250,11 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
                 _k = re.sub(r"\s+", "", _t)
                 header_counts[_k] += 1
                 header_first_idx.setdefault(_k, _bi)
+    footer_counts = Counter(
+        re.sub(r"\s+", "", _b.get("text") or "")
+        for _b in content_list
+        if isinstance(_b, dict) and str(_b.get("type", "")) == "footer"
+    )
 
     # R3 预扫描：页顶唯一「第X章」banner（只有章号）+ 同页紧邻下方章名块
     # → 记录配对，供主循环合并成完整章题（失败方向=不动作：任一条件不满足则无配对）。
@@ -232,6 +353,14 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
                     cap_bbox = [bbox[0], bbox[3], bbox[2], bbox[3]]
                     emit("image_caption", cap_text, bbox_vals=cap_bbox,
                          sid=f"{source_id}.cap{n}")
+            footnotes = block.get("image_footnote")
+            if isinstance(footnotes, list):
+                for n, note in enumerate(footnotes):
+                    if not isinstance(note, str) or not note.strip():
+                        continue
+                    emit("image_footnote", note,
+                         bbox_vals=[bbox[0], bbox[3], bbox[2], bbox[3]],
+                         sid=f"{source_id}.fn{n}")
 
         elif src_type == "table":
             captions = block.get("table_caption")
@@ -245,6 +374,29 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
                     emit("table_caption", cap_text, bbox_vals=cap_bbox,
                          sid=f"{source_id}.cap{n}")
             emit("table", block.get("table_body"))
+            footnotes = block.get("table_footnote")
+            if isinstance(footnotes, list):
+                for n, note in enumerate(footnotes):
+                    if not isinstance(note, str) or not note.strip():
+                        continue
+                    emit("table_footnote", note,
+                         bbox_vals=[bbox[0], bbox[3], bbox[2], bbox[3]],
+                         sid=f"{source_id}.fn{n}")
+
+        elif src_type == "chart":
+            image_path = block.get("img_path") or block.get("image_path")
+            if not image_path:
+                continue
+            emit("image", None)
+            captions = block.get("chart_caption")
+            if isinstance(captions, list):
+                for n, cap in enumerate(captions):
+                    cap_text = str(cap).strip()
+                    if not cap_text:
+                        continue
+                    cap_bbox = [bbox[0], bbox[3], bbox[2], bbox[3]]
+                    emit("image_caption", cap_text, bbox_vals=cap_bbox,
+                         sid=f"{source_id}.cap{n}")
 
         elif src_type in ("equation", "interline_equation"):
             emit("equation", block.get("text"))
@@ -262,6 +414,32 @@ def content_list_to_pages(content_list: list[dict], doc_id: str = "doc") -> dict
         elif src_type == "page_footnote":
             # 页脚注：保留，由 stage3 做锚点匹配并渲染为章末尾注
             emit("page_footnote", block.get("text"))
+
+        elif src_type == "footer":
+            # 唯一长文本可捞回正文；圈码注文须有同页或受限跨度证据。
+            # 同文重复、页顶、块首列表或重复 footer 都不猜。
+            footer_text = (block.get("text") or "").strip()
+            footer_key = re.sub(r"\s+", "", footer_text)
+            same_page_text = any(
+                str(other.get("type", "")) == "text"
+                and re.sub(r"\s+", "", other.get("text") or "") == footer_key
+                for _j, other in _page_blocks.get(page_idx, []))
+            note_marker = _footer_note_marker(footer_text)
+            if note_marker is not None and bbox[1] >= 0.5 \
+                    and footer_counts.get(footer_key, 0) == 1 and not same_page_text \
+                    and (_page_has_note_marker(_page_blocks.get(page_idx, []), note_marker)
+                         or _span_footer_note_marker(content_list, idx, note_marker)):
+                emit("page_footnote", footer_text)
+                continue
+            if _front_imprint_footer_ok(content_list, idx) and note_marker is None \
+                    and bbox[1] >= 0.5 and footer_counts.get(footer_key, 0) == 1 \
+                    and not same_page_text:
+                emit("text", footer_text)
+                continue
+            if len(footer_text) >= 80 and _long_footer_body_ok(footer_text) and bbox[1] >= 0.5 \
+                    and footer_counts.get(footer_key, 0) == 1 and not same_page_text:
+                emit("text", footer_text)
+                continue
 
         elif src_type in _SKIP_TYPES:
             # 页眉分类（R2 规则层；病例 065 P1-A / 066 P2-A / 070 / 073）：

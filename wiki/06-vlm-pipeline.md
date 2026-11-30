@@ -1,5 +1,14 @@
 # 06 VLM 逐页读书引擎 — 调研评估与测试方案（提案）
 
+> **图像 artifact 维护（2026-11-05，评审中）**：相同最终 bbox 才合并裁图，
+> 多 caption 全量保留并记录 `plate_evidence`（源 PDF、源模型、原始块、bbox、hash、
+> pending_review）。不同框不只凭相同图像 hash 合并；无来源块、退化裁图、无框
+> caption 与提取失败均保持待证，不删除影印转录。成功后只清本页未引用的生成 PNG；
+> metadata 按真实引用计数。p021 离线重放为一个图像、两个完整 caption，旧探针未改。
+> 这不等于影印识别完成：block 57/430 仍未匹配，75 个正常版式未重新跑 OCR。
+> 测试：`tests.test_stage1_vlm + tests.test_raster_snap` 34 项；暂存证据
+> `_regress/agent-runs/bca-quality-gates-001/vlm-artifact-regression/`。
+
 > 状态：**已实现并真书回归通过（2026-09-12）**——`stage1_vlm.py` +
 > `vlm_client.py` 落地，民法总论（6编15章/脚注 476 链/图 92）与
 > Born a Crime（QC 全绿、超长章题入目录）双书验证，已导入 SageRead dev
@@ -195,7 +204,7 @@ prompt 集，走 AGENTS.md 强制验证链（单测 + 真书回归 + 亲读产�
 
 ---
 
-## 8. 实验报告（2026-09-12，T0–T6 全绿通过）
+## 8. 历史实验报告（2026-09-12，T0–T6 当轮通过；非当前全书验收）
 
 实验资产：`scripts/vlm_lab/`（脚本）+ `_regress/vlm-lab/`（数据/结果/NOTES.md
 逐案记录）。主考场民法总论（扫描版 561p，MinerU 缓存为对比真值），
@@ -256,3 +265,35 @@ prompt 集，走 AGENTS.md 强制验证链（单测 + 真书回归 + 亲读产�
 按 §7 接缝实现 `stage1_vlm.py`（OcrProvider 协议）+ SQLite 状态库
 （pages/book_state 两表，每页事务），prompt 集沉淀自本实验（含逐字纪律
 强化版），走 AGENTS.md 强制验证链。实施前请用户确认本报告。
+
+
+## 9. 图版 artifact 与证据门（2026-11-05 当前增量）
+
+§8 是历史选型实验，不代表影印页识别或全书质量已经收敛。本轮 `_extract_images`
+只按最终框去重，不按文件 hash 合并不同区域；同框的多个 caption 保留，Markdown
+只嵌一次。原始块索引、bbox、crop bbox、模型和 crop hash 分开记录。失败保留题注
+占位与 `stale_img_path`，页级写 `error` 并允许重试；缓存证据标为未核实，不冒充
+模型／人工确认。合并重试只检查存活块的错误状态，运行内部分图片失败以
+`images_pending_evidence` 表示，不与整页 `failed_pages` 混为一谈。
+
+独立复审：`vlm-evidence-review.md` 抓到“有图无证据也放行”后，fix1 已补全书
+图片数／引用／证据集合对账与复核件 hash 对齐，获 `vlm-evidence-fix1-review.md`
+**Approved（0 Important）**。相关 147 项测试通过。几何检查只覆盖自带 bbox 的块，
+且当前仅完全不相交才报；首跑无 bbox 不做配对几何证明，阈值不凭猜测提高。
+
+真实取样（不是全书回归）：`vlm-real-samples/` 用 glm-5.3-flash 实跑秦汉 p21／22／98
+和 izuno p2／3，并实际执行 `_plate_gate`。秦汉 p21 两张不同图版及各自题注已亲读
+确认；p98 两个图版只有一个来源块、izuno p2 另有装饰区域，均保留 pending，不能
+强行配对或删除。izuno p3 纯文本没有生成图版。75 个正常版式没有重新识别，当前
+不能宣称 12/12、整页影印 OCR 恢复或后续新书收敛。
+
+
+## 10. 原生手稿图版回退（2026-11-07，病例158，scoped Approved＋Minor挂账）
+
+复核：`agent-44` scoped **Approved（0 Critical/Important，2 Minor）**。M1 题注下方正文未纳入判定，保留 deferred，不把“题注外无正文”写成已闭合；M2 p292 字段前产物缺 crop_source，已用当前代码复验为 `model_bbox` 并关闭。评审原文 `_regress/agent-runs/bca-footnote-next-001/facsimile-cross-book-001/review/independent-review.md`。
+
+`_extract_images` 在模型 bbox 为空时，新增 `_native_manuscript_box` 的保守回退：仅一个 `t=image` 块、caption 含 `manuscript/书页/書頁`，PDF 文本层下半页也有相应题注，题注外无正文，且唯一原生图像覆盖整页时才裁切。任一条件不成立仍 `image_extraction_failed`，不把普通正文页图片化。模型定位成功的路径不变；成功回退在 `plate_evidence.crop_source` 标 `pdf_native_manuscript`，`pending_review` 不因裁切成功自动放行。
+
+真实样本来自暂存《德意志意识形态》p64/p292（原书库只读）：两页都是真手稿图版。p292 模型定位成功并保留图版，无伪转录；p64 原先只有题注占位和 `images_pending_evidence=1`，回退后恢复图版，metadata 为 `images=1`、`pending_review=1`，没有伪转录。最终调用曾输出截断／非法 JSON 并重试一次，日志保留，不能写成零错误。原 `metadata.review=false` 不回写，接受证据需显式重放。
+
+四个新用例覆盖成功、无手稿题注拒绝、同页正常正文拒绝、上半页题注拒绝；合成 PDF 的题注截断和原生图未覆盖整页两个夹具问题已修正，未为通过测试放宽守卫。禁用回退时正例仍失败，修正后四项通过，Stage 1 VLM 35项通过。强制链与十模块 exit0，全 BCA 1157项仍只有既有1 failure＋3 errors（Stage 1 VLM 单列不累加）。证据 `_regress/agent-runs/bca-footnote-next-001/facsimile-cross-book-001/review/native-facsimile-summary.json` 与同目录图版、metadata。**这不是旧 `facsimile_transcript` 正例、整本OCR或影印OCR类闭环；最终评审状态以 HANDOFF 为准。**

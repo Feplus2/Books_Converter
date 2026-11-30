@@ -1,5 +1,5 @@
 /**
- * J2：模型多模态（图片）能力表 —— 纯静态枚举（2026-08-27 定稿，最近更新 2026-10-25）。
+ * J2：模型多模态（图片）能力表 —— 纯静态枚举（2026-08-27 定稿，最近更新 2026-11-05）。
  *
  * 范围（用户裁定）：**能生成文本的聊天模型**——只回答"text-to-text 还是 any-to-text
  * （含图片输入）"；图像/视频生成、语音系不在本表范围。
@@ -14,9 +14,9 @@
  * 是无声的功能残废（用户不知道为什么加不了图）。漏收 DENY 行的代价 = 一次报错，
  * 漏收 ALLOW 行的代价 = 零（放行恰好正确）。
  *
- * 仅存的两条"身份归一"不是能力推断：① OpenRouter 的 "作者/" 前缀剥离（同一型号的
- * 聚合写法）；② 日期后缀剥离（厂商文档口径：日期 ID 是基名型号的快照别名，
- * gpt-4o-2024-11-20 就是 gpt-4o；豆包用六位式 -260628，同理）——归一后仍查同一张表。
+ * 身份归一通常只做① OpenRouter 的 "作者/" 前缀剥离；② 日期快照后缀剥离
+ * （gpt-4o-2024-11-20 就是 gpt-4o；豆包用六位式 -260628）。能力随快照变化的系列
+ * （当前为 qwen3.7-max）只查精确行，未收录的新快照仍按上述未知型号默认处理。
  *
  * 维护：新型号上线 → 查官方文档 → 表里加一行（DENY 侧优先级高：用户真在用的
  * 文本聊天型号收全，报错才少）。调研底稿与各家官方链接：docs/archive/vision-map-research.md。
@@ -74,6 +74,7 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "o3-mini": false, // 官方页明确 "Image: Not supported"
   "gpt-3.5-turbo": false, // 纯文本，2026-09/10 陆续停服
   "gpt-4": false,
+  "gpt-4-0613": false,
   "gpt-4-turbo": false, // 旧快照系 2026-10-23 停服（turbo 历史有 vision，停服口径下拦了无害）
   "gpt-oss-120b": false,
   "gpt-oss-20b": false, // 开放权重，官方页仅文本/推理/工具
@@ -195,9 +196,10 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "qwen3-vl-flash": true, // 旧 VL 系在售（"不再首选推荐"）；更多尺寸变体未收录→放行恰好正确
   "qvq-max": true,
   "qvq-plus": true, // 视觉推理"仅思考"系
-  "qwen3.7-max": true, // 基名=当前生产别名，跟随最新快照（2026-06-08 起带视觉）；更早的退役快照见下行显式拦截
+  "qwen3.7-max": false, // 基名当前等同 2026-05-20 纯文本快照；视觉快照用精确行单独放行
   "qwen3.7-max-2026-05-20": false, // 更早快照：官方警示"仅支持文本接口"（显式行先于归一命中）
   "qwen3.8-2.4t": false, // 2.4t 档为纯文本（官方文本生成页）
+  "qwen3.8-2.4t-a95b": false, // 正式 ID 输入模态仅 Text（官方模型页）
   "qwen3-max": false,
   "qwen3-max-preview": false,
   "qwen-plus": false,
@@ -378,11 +380,14 @@ const MODEL_VISION: Readonly<Record<string, boolean>> = {
   "llama-3-70b-instruct": false, // Llama 3 系纯文本
 };
 
-/** 身份归一（非能力推断）：OpenRouter "作者/" 前缀剥离 + 日期快照别名剥离（厂商口径：日期 ID 是基名快照；\d{6} 为豆包式 -260628） */
+/** 身份归一：OpenRouter 作者前缀与日期快照通常可剥离；能力随快照变化的系列只查精确行。 */
+const CAPABILITY_VARIES_BY_SNAPSHOT = new Set(["qwen3.7-max"]);
+
 function canonicalSlug(modelId: string): string[] {
   let slug = modelId.toLowerCase();
   if (slug.includes("/")) slug = slug.slice(slug.indexOf("/") + 1);
   const stripped = slug.replace(/-(\d{4}-\d{2}-\d{2}|\d{8}|\d{6})$/, "");
+  if (CAPABILITY_VARIES_BY_SNAPSHOT.has(stripped)) return [slug];
   return stripped === slug ? [slug] : [slug, stripped];
 }
 

@@ -278,6 +278,35 @@ def check_book(work_dir: str) -> dict:
             yellow.append(f"空章 {len(empties)} 个: "
                           f"{[e[:20] for e in empties[:5]]}")
 
+        from copy import deepcopy
+        from bca.diagnose_tools import _structure_role_issues
+        from stage2_common import _complete_matter_coverage
+        role_issues = _structure_role_issues(structure, cl)
+        stats["matter_role_issues"] = len(role_issues)
+        if role_issues:
+            red.append("前后页角色与正文范围冲突 {} 处: {}".format(
+                len(role_issues),
+                [(issue["kind"], issue.get("page"), issue.get("page_end"))
+                 for issue in role_issues[:5]]))
+        toc_pages = {
+            page
+            for item in structure.get("front_matter", [])
+            if isinstance(item, dict) and item.get("type") == "toc"
+            for page in range(item.get("page_start", 0), item.get("page_end", 0) + 1)
+        }
+        coverage = _complete_matter_coverage(
+            deepcopy(structure), cl, toc_pages=toc_pages)
+        uncovered = sum(item["page_end"] - item["page_start"] + 1
+                        for key in ("added_front", "added_back")
+                        for item in coverage[key])
+        stats["unassigned_nonempty_pages"] = uncovered
+        stats["matter_range_issues"] = len(coverage["issues"])
+        if coverage["issues"]:
+            red.append(f"前后页范围非法或重叠 {len(coverage['issues'])} 处: "
+                       f"{coverage['issues'][:5]}")
+        if uncovered:
+            red.append(f"未分配的非噪声页 {uncovered} 页（未进入前/后页保留范围）")
+
         # 页码覆盖：popo blocks 实际覆盖的页 + 前后页范围之外的连续空洞
         # （≥4 连续页无块才报，防空白页/插图页误报；≥10 页红牌）
         covered = set(b.get("page", 0) for b in popo)

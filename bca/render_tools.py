@@ -16,6 +16,7 @@ EPUB 读取（nav/validate）实现保留在本模块，由 epub_read_tools.epub
 from __future__ import annotations
 
 import hashlib
+import copy
 import html as _html
 import io
 import logging
@@ -204,19 +205,37 @@ def _render_epub_impl(ctx, params):
         if not isinstance(stem, str) or not stem.strip():
             raise BcaError("stem 必须是非空字符串")
         stem = stem.strip()
+    export_lang = params.get("export_lang", "orig")
+    if export_lang not in ("auto", "orig", "trans", "both"):
+        raise BcaError("export_lang 只允许 auto/orig/trans/both，收到 {!r}".format(
+            export_lang))
+    trans_lang = params.get("trans_lang", "zh")
+    if not isinstance(trans_lang, str) or not trans_lang.strip():
+        raise BcaError("trans_lang 必须是非空字符串")
+    trans_lang = trans_lang.strip()
 
     structure = ctx.structure
     metadata = structure.get("metadata")
     title = metadata.get("title") if isinstance(metadata, dict) else None
     book_name = title if isinstance(title, str) and title.strip() else ctx.book
     stem = stem or book_name
+    from pipeline import _epub_langs, _load_existing_translations
+    from stage3_export import LANG_SUFFIX
+    translations = _load_existing_translations(str(ctx.workdir))
+    languages = _epub_langs(export_lang, translations is not None)
+    suffix = LANG_SUFFIX.get(trans_lang, trans_lang)
+    output_stems = [stem if language == "orig" else "{}_{}".format(stem, suffix)
+                    for language in languages]
 
     stage1 = ctx.discover_stage1()
-    content_list = stage1.get("content_list") or []
+    # Stage3 adds render-local identities/types. Never leave display overrides
+    # behind in a reused BcaContext's immutable Stage1 cache.
+    content_list = copy.deepcopy(stage1.get("content_list") or [])
     epub_dir = ctx.workdir / "epub"
     old_epubs = sorted(epub_dir.glob("*.epub")) if epub_dir.is_dir() else []
     old_epubs = [p for p in old_epubs if p.is_file()]
-    out_name = _sanitize_filename(stem) + ".epub"
+    out_names = [_sanitize_filename(name) + ".epub" for name in output_stems]
+    out_name = out_names[-1]
 
     if dry_run:
         return {
@@ -226,6 +245,8 @@ def _render_epub_impl(ctx, params):
             "engine": structure.get("engine", ""),
             "toc_entries_count": len(structure.get("toc_entries") or []),
             "expected_output": str(epub_dir / out_name),
+            "expected_outputs": [str(epub_dir / name) for name in out_names],
+            "export_lang": export_lang,
             "old_epub": [str(p) for p in old_epubs],
         }
 
@@ -294,10 +315,20 @@ def _render_epub_impl(ctx, params):
     if level_changed:
         stage3_logger.setLevel(logging.INFO)
     stage3_logger.addHandler(log_handler)
+    generated = []
     try:
-        generated = generate_epub(
-            book_name, mineru_info, structure, str(ctx.workdir),
-            pdf_path=pdf_path, stem=stem)
+        for language, output_stem in zip(languages, output_stems):
+            language_structure = structure
+            language_translations = None
+            if language == "trans":
+                translated_meta = dict(metadata or {})
+                translated_meta.update(title=translated_meta.get("title_zh") or book_name,
+                                       language=trans_lang)
+                language_structure = {**structure, "metadata": translated_meta}
+                language_translations = translations
+            generated.append(generate_epub(
+                book_name, mineru_info, language_structure, str(ctx.workdir),
+                pdf_path=pdf_path, translations=language_translations, stem=output_stem))
     except Exception as exc:  # noqa: BLE001 —— 渲染失败必须不吞，且说明残留
         log_tail = list(log_handler.lines[-_LOG_TAIL_LIMIT:])
         residual = []
@@ -308,9 +339,10 @@ def _render_epub_impl(ctx, params):
                 residual.append(str(archive_dir / "cover.jpg"))
             except OSError:
                 residual.append(str(cover_path))
-        partial = ctx.workdir / out_name
-        if partial.is_file():
-            residual.append(str(partial))
+        for name in out_names:
+            partial = ctx.workdir / name
+            if partial.is_file():
+                residual.append(str(partial))
         raise BcaError(
             "EPUB 渲染失败（旧 EPUB 未改动，副本已归档 {}）: {}: {}；"
             "残留: {}；日志尾部: {}".format(
@@ -345,21 +377,25 @@ def _render_epub_impl(ctx, params):
                 "归档 cover.jpg 失败 {}: {}（新 EPUB 已生成于 {}）".format(
                     cover_path, exc, generated))
 
-    generated_path = Path(generated)
-    if not generated_path.is_file():
-        raise BcaError("generate_epub 返回但产物不存在: {}".format(generated_path))
+    generated_paths = [Path(path) for path in generated]
+    missing = [path for path in generated_paths if not path.is_file()]
+    if missing:
+        raise BcaError("generate_epub 返回但产物不存在: {}；旧 EPUB 未改动".format(missing))
+    destinations = []
     try:
         epub_dir.mkdir(parents=True, exist_ok=True)
-        destination = epub_dir / generated_path.name
-        os.replace(str(generated_path), str(destination))
+        for generated_path in generated_paths:
+            destination = epub_dir / generated_path.name
+            os.replace(str(generated_path), str(destination))
+            destinations.append(destination)
     except OSError as exc:
-        raise BcaError("移动新 EPUB 到 {} 失败: {}（产物仍在 {}）".format(
-            epub_dir, exc, generated_path))
+        raise BcaError("移动新 EPUB 到 {} 失败: {}（已移动: {}）".format(
+            epub_dir, exc, [str(path) for path in destinations]))
 
     # 旧 EPUB 已归档（副本在 archive），从 epub/ 移除；保留新产物
     for path in old_epubs:
         try:
-            if path.resolve() == destination.resolve():
+            if any(path.resolve() == destination.resolve() for destination in destinations):
                 continue
         except OSError:
             continue
@@ -368,17 +404,20 @@ def _render_epub_impl(ctx, params):
         except OSError:
             pass
 
+    destination = destinations[-1]
     size = destination.stat().st_size
     digest = _sha256_file(destination)
     ctx.record_action(
-        "render_epub", {"stem": stem, "dry_run": False},
-        "重渲染 EPUB -> {}".format(destination),
+        "render_epub", {"stem": stem, "export_lang": export_lang, "dry_run": False},
+        "重渲染 EPUB -> {}".format([str(path) for path in destinations]),
         extra={"archive_dir": str(archive_dir), "sha256": digest, "bytes": size,
                "previous_epub_archived": bool(archived_old),
                "cover_archived": cover_archived})
     return {
         "dry_run": False,
         "epub_path": str(destination),
+        "epub_paths": [str(path) for path in destinations],
+        "export_lang": export_lang,
         "bytes": size,
         "sha256": digest,
         "previous_epub_archived": bool(archived_old),
@@ -611,7 +650,8 @@ def _check_mode_param(params, names, condition, message):
         "dry_run": {"type": "bool", "required": False,
                     "desc": "true 只预览不写盘（默认 true；写工具统一默认）"},
         "stem": {"type": "str", "required": False,
-                 "desc": "仅 epub：输出文件名（不带 .epub），默认 structure.metadata.title 或书名"},
+                 "desc": "仅 epub：输出基础文件名（不带 .epub），默认 structure.metadata.title 或书名；"
+                         "译文另加语言后缀"},
         "md_split": {"type": "bool", "required": False,
                      "desc": "仅 md：按章拆分（index.md+chapters/），默认 false"},
         "md_dialect": {"type": "str", "required": False,
@@ -619,19 +659,20 @@ def _check_mode_param(params, names, condition, message):
         "tex_full": {"type": "bool", "required": False,
                      "desc": "仅 tex：完整可编译文档，默认 true"},
         "export_lang": {"type": "str", "required": False,
-                        "desc": "仅 md/tex：导出语言 auto|orig|trans|both，默认 orig"},
+                        "desc": "三种格式共用：导出语言 auto|orig|trans|both，默认 orig；"
+                                "auto 在 translations.json 有译文时输出译文"},
         "trans_lang": {"type": "str", "required": False,
-                       "desc": "仅 md/tex：译文语言后缀（默认 zh）"},
+                       "desc": "三种格式共用：译文语言后缀与 EPUB metadata 目标语言（默认 zh）"},
     },
     returns={
         "formats": "list[str]：本次产出的格式（回显，去重保序）",
         "dry_run": "bool",
         "written": "bool：是否真写了产物",
-        "epub": "dict|null：EPUB 渲染结果（同旧 render_epub 返回：epub_path/bytes/sha256/"
+        "epub": "dict|null：EPUB 渲染结果（epub_path/epub_paths/bytes/sha256/"
                 "previous_epub_archived/cover_archived/log_tail/archive_dir/dry_run）",
         "exports": "dict|null：md/tex 导出结果（同旧 refresh_exports 返回：produced/archived/"
                    "backup/cover/note/log_tail/dry_run）",
-        "produced": "dict fmt -> list[产物路径]（真写时；含 epub）",
+        "produced": "dict fmt -> list[产物路径]（真写时；含 epub，both 时两个 EPUB 都列出）",
         "archived": "str|null：最近一次归档目录（EPUB 或 md/tex）",
         "backup": "str|null：md/tex 导出前快照名",
         "cover": "dict|null：md/tex 封面就位情况",
@@ -651,10 +692,6 @@ def render_outputs(ctx, params):
                       "formats 不含 md 时不接受参数")
     _check_mode_param(params, _TEX_ONLY_PARAMS, "tex" in formats,
                       "formats 不含 tex 时不接受参数")
-    _check_mode_param(
-        params, _EXPORT_OPTION_PARAMS,
-        any(fmt in formats for fmt in _EXPORT_FORMAT_CHOICES),
-        "formats 不含 md/tex 时不接受参数")
 
     result = {
         "formats": formats,
@@ -674,13 +711,16 @@ def render_outputs(ctx, params):
         epub_params = {"dry_run": dry_run}
         if "stem" in params:
             epub_params["stem"] = params["stem"]
+        for name in _EXPORT_OPTION_PARAMS:
+            if name in params:
+                epub_params[name] = params[name]
         epub_payload = _render_epub_impl(ctx, epub_params)
         result["epub"] = epub_payload
         result["log_tail"].extend(epub_payload.get("log_tail") or [])
         if not dry_run:
             epub_path = epub_payload.get("epub_path")
-            if epub_path:
-                result["produced"]["epub"] = [epub_path]
+            result["produced"]["epub"] = epub_payload.get("epub_paths") or (
+                [epub_path] if epub_path else [])
             if epub_payload.get("archive_dir"):
                 result["archived"] = epub_payload.get("archive_dir")
 
@@ -1092,9 +1132,9 @@ def _render_page_grid_mode(doc, valid, dpi, bbox, binarize, out_dir, notes,
     name="render_page",
     summary="把真值 PDF 的页渲染成 PNG 供多模态模型看版式（可裁切/拼图/缩略图墙/二值化）："
             "mode=page 每页一张 / stitch 多页平铺一张 / contact 缩略图墙（标页码）；"
-            "bbox 用页内归一化坐标 0..1；返回每页有效像素元数据（谨防字太小）",
+            "bbox 用页内归一化坐标 0..1；mode=artifact读取EPUB/MD/TeX实际引用图片像素，无需PDF",
     params={
-        "pages": {"type": "list[int]", "required": True,
+        "pages": {"type": "list[int]", "required": False,
                   "desc": "1-based 页码列表（越界页软失败：跳过并记 page_out_of_range）"},
         "dpi": {"type": "int", "required": False, "default": 150,
                 "desc": "渲染分辨率 36..600（默认 150；越大字越清楚、越占内存）"},
@@ -1102,9 +1142,9 @@ def _render_page_grid_mode(doc, valid, dpi, bbox, binarize, out_dir, notes,
                  "desc": "可选裁切区域 [x0,y0,x1,y1]，页内归一化坐标 0..1（左上原点、y 向下，"
                          "与 popo block bbox 同口径；不是磅值），用于放大页眉条带/章首框等局部"},
         "mode": {"type": "str", "required": False, "default": "page",
-                 "enum": ["page", "stitch", "contact"],
+                 "enum": ["page", "stitch", "contact", "artifact"],
                  "desc": "page=每页一张；stitch=多页平铺一张（目录对开/页眉条带）；"
-                         "contact=缩略图墙（扫异常页，每格标页码）"},
+                         "contact=缩略图墙；artifact=主成品实际引用图片，给artifact_format/src，EPUB还需file；不接受PDF页图参数"},
         "cols": {"type": "int", "required": False,
                  "desc": "仅 stitch/contact：列数（stitch 默认 2，contact 默认 4；1..8）"},
         "binarize": {"type": "bool", "required": False, "default": False,
@@ -1112,8 +1152,12 @@ def _render_page_grid_mode(doc, valid, dpi, bbox, binarize, out_dir, notes,
                              "装饰框，核对版式请用 false 看原图）"},
         "out_dir": {"type": "str", "required": False,
                     "desc": "图片输出目录（相对路径按 run_dir 解析；缺省 <run_dir>/_bca_previews/<ts>/）"},
+        "artifact_format": {"type":"str","required":False,"enum":["epub","md","tex"],"desc":"仅mode=artifact：实际成品格式，不需要PDF"},
+        "file": {"type":"str","required":False,"desc":"仅artifact EPUB：精确XHTML成员名"},
+        "src": {"type":"str","required":False,"desc":"仅artifact：主成品/XHTML实际图片引用原串；非任意路径"},
     },
     returns={
+        "asset": "artifact模式：原资产身份、sha256/bytes/width/height；images为可缩放PNG预览，SHA不同不能混称",
         "pdf": "str：真值 PDF 绝对路径",
         "page_count": "int：PDF 总页数",
         "mode": "str：page|stitch|contact（回显）",
@@ -1129,6 +1173,13 @@ def _render_page_grid_mode(doc, valid, dpi, bbox, binarize, out_dir, notes,
     tags=("render", "image", "read"),
 )
 def render_page(ctx, params):
+    if params.get('mode') == 'artifact':
+        if any(k in params for k in {'pages','dpi','bbox','binarize','cols'}):
+            raise BcaError('artifact模式不接受PDF页图参数')
+        from .artifact_read import preview_image
+        return preview_image(ctx,params)
+    if any(k in params for k in {'artifact_format','file','src'}):
+        raise BcaError('成品图片参数仅适用于mode=artifact')
     Image, _ImageDraw = _render_pillow()
     mode = _render_page_mode(params)
     pages = _render_page_pages(params)

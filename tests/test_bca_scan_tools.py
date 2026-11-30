@@ -374,10 +374,10 @@ class TestScanRegistryContract(ScanFixtureBase):
                 self.assertIn("desc", meta, (name, param_name))
             self.assertGreaterEqual(len(payload["returns"]), 3, name)
 
-    def test_all_twelve_checks_dispatch(self):
-        # 注册表/文档同步：14 项 check 都能一次跑通（多 check 返回 results 分组）
+    def test_all_checks_dispatch(self):
+        # 注册表/文档同步：16 项 check 都能一次跑通（多 check 返回 results 分组）
         from bca.scan_tools import _READABILITY_CHECKS
-        self.assertEqual(len(_READABILITY_CHECKS), 14)
+        self.assertEqual(len(_READABILITY_CHECKS), 16)
         result = self.call("readability_scan", {"checks": list(_READABILITY_CHECKS)})
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(set(result["results"]), set(_READABILITY_CHECKS))
@@ -594,6 +594,84 @@ class TestNoteBlockScan(ScanFixtureBase):
         result = self.call("readability_scan", {"checks": ["note_block"], }, self.empty_ctx)
         self.assertFalse(result["ok"])
         self.assertIn("structure", result["error"])
+
+
+class SourceTextNoteRoleTest(ScanFixtureBase):
+    def _role_context(self, with_stage1=True):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        work = root / 'role-book'
+        work.mkdir(parents=True)
+        structure = {'metadata': {'language': 'zh'}, 'front_matter': [
+            {'type': 'cover', 'label': '封面', 'page_start': 1, 'page_end': 1, 'keep': True}],
+            'back_matter': [{'type': 'appendix', 'label': '后页', 'page_start': 4,
+                             'page_end': 4, 'keep': True}], 'toc_entries': []}
+        (work / 'structure.json').write_text(json.dumps(structure, ensure_ascii=False), encoding='utf-8')
+        blocks = [
+            {'id': 10, 'page': 2, 'type': 'page_footnote', 'source_label': 'text',
+             'source_id': 'role-book:0', 'content': '（1）正文列举，不是注文。',
+             'bbox': [0.112, 0.256, 0.907, 0.382]},
+            {'id': 11, 'page': 2, 'type': 'page_footnote', 'source_label': 'page_footnote',
+             'source_id': 'role-book:1', 'content': '① 真正的页脚注。',
+             'bbox': [0.112, 0.90, 0.907, 0.95]},
+            {'id': 12, 'page': 2, 'type': 'page_footnote', 'source_label': 'text',
+             'source_id': 'role-book:2', 'content': '（2）文字已被改动，不能冒充原块。',
+             'bbox': [0.112, 0.40, 0.907, 0.48]},
+            {'id': 13, 'page': 1, 'type': 'page_footnote', 'source_label': 'text',
+             'source_id': 'role-book:3', 'content': '（1）前后页角色仍需另行复核。',
+             'bbox': [0.112, 0.40, 0.907, 0.48]},
+        ]
+        (work / 'popo_blocks.json').write_text(json.dumps(blocks, ensure_ascii=False), encoding='utf-8')
+        if with_stage1:
+            (work / 'mineru').mkdir()
+            raw = [
+                {'page_idx': 1, 'type': 'text', 'text': '（1）正文列举，不是注文。',
+                 'bbox': [112, 256, 907, 382]},
+                {'page_idx': 1, 'type': 'page_footnote', 'text': '① 真正的页脚注。',
+                 'bbox': [112, 900, 907, 950]},
+                {'page_idx': 1, 'type': 'text', 'text': '（2）原始文字不同。',
+                 'bbox': [112, 400, 907, 480]},
+                {'page_idx': 0, 'type': 'text', 'text': '（1）前后页角色仍需另行复核。',
+                 'bbox': [112, 400, 907, 480]},
+            ]
+            (work / 'mineru/role-book_content_list.json').write_text(
+                json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        return BcaContext(work, pdf_path=self.pdf_path)
+
+    def test_exact_raw_text_note_role_candidate(self):
+        ctx = self._role_context()
+        result = self.call('readability_scan', {'checks': ['note_block']}, ctx=ctx)
+        hits = [row for row in result['candidates'] if row['check'] == 'source_text_note_role_review']
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]['block_id'], 10)
+        self.assertEqual(hits[0]['page'], 2)
+        self.assertEqual(hits[0]['source_id'], 'role-book:0')
+        self.assertEqual(hits[0]['stage1_index'], 0)
+        self.assertEqual(hits[0]['stage1_type'], 'text')
+        self.assertEqual(hits[0]['confidence'], 'medium')
+        self.assertIn('page_image', hits[0]['required_evidence'])
+        self.assertEqual(result['counts']['source_text_note_role_review'], 1)
+
+    def test_true_note_text_mismatch_and_front_matter_do_not_get_candidate(self):
+        result = self.call('readability_scan', {'checks': ['note_block']}, ctx=self._role_context())
+        hits = [row for row in result['candidates'] if row['check'] == 'source_text_note_role_review']
+        self.assertNotIn(11, [row['block_id'] for row in hits])
+        self.assertNotIn(12, [row['block_id'] for row in hits])
+        self.assertNotIn(13, [row['block_id'] for row in hits])
+
+    def test_note_role_scan_does_not_write_and_missing_stage1_is_no_clearance(self):
+        ctx = self._role_context()
+        before = ctx.popo_blocks_path.read_bytes()
+        result = self.call('readability_scan', {'checks': ['note_block']}, ctx=ctx)
+        self.assertTrue(result['ok'])
+        self.assertEqual(ctx.popo_blocks_path.read_bytes(), before)
+        missing = self.call('readability_scan', {'checks': ['note_block']},
+                            ctx=self._role_context(with_stage1=False))
+        self.assertTrue(missing['ok'])
+        self.assertFalse(any(row['check'] == 'source_text_note_role_review'
+                             for row in missing['candidates']))
+        self.assertIn('不能', missing['note'])
 
 
 # ---------------------------------------------------------------------------
@@ -835,7 +913,7 @@ class StructuralBodyChecksTest(unittest.TestCase):
             self.assertIn(name, _READABILITY_CHECKS)
             self.assertIn(name, _CHECK_IMPLS)
             self.assertIn(name, _CHECK_PARAMS)
-        self.assertEqual(len(_READABILITY_CHECKS), 14)
+        self.assertEqual(len(_READABILITY_CHECKS), 16)
         # 新 check 的参数按契约注册（其余参数拒绝由 readability_scan 统一处理）
         self.assertEqual(tuple(_CHECK_PARAMS["heading_coverage"]),
                          ("max_candidates", "page_tolerance"))
@@ -843,6 +921,101 @@ class StructuralBodyChecksTest(unittest.TestCase):
                          ("max_candidates", "include_text_formats"))
         self.assertEqual(tuple(_CHECK_PARAMS["cover_guard"]), ("max_candidates",))
         self.assertEqual(tuple(_CHECK_PARAMS["jp_proofread"]), ("max_candidates",))
+
+
+class ImageTextOverlapTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "book"
+        (self.work / "assets").mkdir(parents=True)
+        (self.work / "assets/crop.png").write_bytes(b"\x89PNG\r\n")
+        write_json(self.work / "structure.json", {
+            "engine": "hybrid", "metadata": {"title": "测试书", "language": "zh"},
+            "front_matter": [], "back_matter": [], "noise_ranges": [],
+        })
+        self.text = _block(7, 2, "text", "定价：158.00元",
+                           [0.75, 0.944, 0.9, 0.964])
+        self.text["source_id"] = "book:7"
+        self.image = _block(99, 2, "image", None,
+                            [0.55, 0.8, 0.96, 0.975], source="bca_insert_image")
+        self.image.update(source_id="book:bca_insert_image:p2:i0",
+                          asset="assets/crop.png")
+        self._scan([self.text, self.image])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _scan(self, blocks, **params):
+        write_json(self.work / "popo_blocks.json", blocks)
+        self.ctx = BcaContext(self.work, run_dir=self.root / "run")
+        return self.call("readability_scan", dict(params, checks=["image_text_overlap"]))
+
+    def call(self, name, params):
+        return call_tool(name, params, self.ctx)
+
+    def test_new_synthetic_crop_covering_short_existing_text_is_pending(self):
+        before = ((self.work / "popo_blocks.json").read_bytes(),
+                  (self.work / "structure.json").read_bytes(),
+                  (self.work / "assets/crop.png").read_bytes())
+        result = self._scan([self.text, self.image])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["total"], 1, result)
+        self.assertEqual(result["counts"], {"synthetic_image_text_overlap": 1})
+        item = result["candidates"][0]
+        self.assertEqual(item["kind"], "synthetic_image_text_overlap")
+        self.assertEqual(item["status"], "pending_evidence")
+        self.assertEqual((item["block_id"], item["image_id"], item["page"]), (7, 99, 2))
+        self.assertEqual(item["image_source_id"], "book:bca_insert_image:p2:i0")
+        self.assertEqual(item["asset"], "assets/crop.png")
+        self.assertEqual(item["overlap"], 1.0)
+        self.assertEqual(item["bbox"], [0.75, 0.944, 0.9, 0.964])
+        self.assertEqual(item["image_bbox"], [0.55, 0.8, 0.96, 0.975])
+        self.assertEqual(before, ((self.work / "popo_blocks.json").read_bytes(),
+                                  (self.work / "structure.json").read_bytes(),
+                                  (self.work / "assets/crop.png").read_bytes()))
+
+    def test_nonoverlap_original_images_and_invalid_evidence_stay_silent(self):
+        variants = {
+            "nonoverlap": dict(self.image, bbox=[0.1, 0.1, 0.4, 0.4]),
+            "original_image": dict(self.image, source_label="image"),
+            "wrong_source_book": dict(self.image, source_id="other:bca_insert_image:p2:i0"),
+            "missing_asset": dict(self.image, asset="assets/missing.png"),
+            "invalid_image_bbox": dict(self.image, bbox=None),
+            "invalid_text_bbox": dict(self.image),
+            "running_header": dict(self.image),
+        }
+        for name, image in variants.items():
+            with self.subTest(name=name):
+                text = dict(self.text)
+                if name == "invalid_text_bbox":
+                    text["bbox"] = None
+                elif name == "running_header":
+                    text["source_label"] = "header"
+                result = self._scan([text, image])
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["total"], 0, result)
+        self._scan([self.text, self.image])
+        (self.work / "popo_blocks.json").unlink()
+        self.ctx = BcaContext(self.work, run_dir=self.root / "run")
+        missing = self.call("readability_scan", {"checks": ["image_text_overlap"]})
+        self.assertTrue(missing["ok"], missing)
+        self.assertEqual(missing["total"], 0)
+        self.assertIn("不可读", missing["note"])
+
+    def test_overlap_cap_and_original_pseudo_short_text_exclusion(self):
+        texts = [dict(self.text, id=index, content=f"独立短行 {index}",
+                      bbox=[0.6, 0.82 + index * 0.01, 0.7, 0.83 + index * 0.01])
+                 for index in range(3)]
+        result = self._scan(texts + [self.image], max_candidates=2)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(len(result["candidates"]), 2)
+        self.assertTrue(result["truncated"])
+        pseudo = self.call("readability_scan", {
+            "checks": ["pseudo_text"], "use_pdf_text": False})
+        self.assertTrue(pseudo["ok"], pseudo)
+        self.assertEqual(pseudo["total"], 0)
 
 
 class TestDefendBaseline(unittest.TestCase):
@@ -998,6 +1171,85 @@ class TestDefendBaseline(unittest.TestCase):
         self.assertEqual(
             bca.scan_tools._body_range(structure, total_pages),
             stage3_epub._body_range(structure, total_pages))
+
+
+class BookTitleRunningHeadTest(unittest.TestCase):
+    """病例370：正文重复书名只给原页复核候选，不把合法title算入候选。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "book"
+        self.raw = []
+        self.blocks = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _text(self, block_id, page, content):
+        return {"id": block_id, "page": page, "type": "text", "content": content,
+                "level": -1, "title_level": 2, "source_label": "text",
+                "source_id": f"book:{block_id}", "bbox": [0.063, 0.04, 0.479, 0.065],
+                "contd": -1, "image": -1}
+
+    def _write_book(self, body_texts, title_type="title"):
+        self.blocks = [
+            {"id": 1, "page": 1, "type": title_type, "content": "The Innocent Anthropologist",
+             "level": 1, "title_level": 1, "source_label": "text",
+             "source_id": "book:1", "bbox": [0.063, 0.108, 0.479, 0.13]},
+            self._text(2, 2, body_texts[0]), self._text(3, 3, body_texts[1]),
+            self._text(4, 2, "Chapter Name"), self._text(5, 3, "Next Chapter"),
+        ]
+        self.raw = [
+            {"type": "text", "text": block["content"], "text_level": 2,
+             "page_idx": block["page"] - 1, "bbox": block["bbox"]}
+            for block in self.blocks
+        ]
+        self.work.mkdir(parents=True, exist_ok=True)
+        (self.work / "structure.json").write_text(json.dumps({
+            "engine": "hybrid",
+            "metadata": {"title": "The Innocent Anthropologist: Notes from a Mud Hut",
+                         "language": "en"},
+            "front_matter": [{"type": "title_page", "page_start": 1, "page_end": 1,
+                              "keep": True}],
+            "back_matter": [], "noise_ranges": [],
+            "toc_entries": [{"text": "Chapter Name", "level": 1, "page": 2},
+                            {"text": "Next Chapter", "level": 1, "page": 3}],
+        }), encoding="utf-8")
+        (self.work / "popo_blocks.json").write_text(json.dumps(self.blocks), encoding="utf-8")
+        raw = self.work / "paddleocr" / "book_content_list.json"
+        raw.parent.mkdir()
+        raw.write_text(json.dumps(self.raw), encoding="utf-8")
+        self.ctx = BcaContext(self.work, run_dir=self.root / "run")
+
+    def _candidates(self):
+        result = self.call("readability_scan", {"checks": ["running_head"]}, self.ctx)
+        self.assertTrue(result["ok"], result.get("error"))
+        return result["candidates"]
+
+    def call(self, name, params, ctx=None):
+        return call_tool(name, params, ctx)
+
+    def test_two_body_pages_with_exact_book_title_are_review_candidates(self):
+        self._write_book(["The Innocent Anthropologist", "The Innocent Anthropologist"])
+        hits = [c for c in self._candidates() if c["check"] == "repeated_header_text"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["block_ids"], [2, 3])
+        self.assertEqual(hits[0]["pages"], [2, 3])
+        self.assertEqual(hits[0]["confidence"], "medium")
+        self.assertNotIn(1, hits[0]["block_ids"])
+
+    def test_two_unrelated_texts_do_not_get_relaxed_threshold(self):
+        self._write_book(["Ordinary chapter label", "Ordinary chapter label"])
+        self.assertEqual(self._candidates(), [])
+
+    def test_actual_title_blocks_are_not_candidates(self):
+        self._write_book(["The Innocent Anthropologist", "The Innocent Anthropologist"],
+                         title_type="title")
+        self.blocks[1]["type"] = "title"
+        self.blocks[2]["type"] = "title"
+        (self.work / "popo_blocks.json").write_text(json.dumps(self.blocks), encoding="utf-8")
+        self.assertEqual(self._candidates(), [])
 
 
 if __name__ == "__main__":

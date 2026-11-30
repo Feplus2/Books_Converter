@@ -622,6 +622,58 @@ def test_calibrate_dedup_after_enrichment():
     assert titled[0]["content"] == "nine 3 MARCH 1976"
 
 
+def test_anchor_enrichment_preserves_book_title_suffix_and_notes_heading():
+    from stage2_common import _calibrate_levels
+    toc = [
+        {"text": "INTRODUCTION", "level": 1, "page": 1},
+        {"text": "CHAPTER 1 Is Democracy the Least Bad Political System?", "level": 1, "page": 14},
+        {"text": "CHAPTER 2 On the Selection of Good Leaders in a Political Meritocracy", "level": 1, "page": 63},
+        {"text": "CONCLUDING THOUGHTS: REALIZING THE CHINA MODEL", "level": 1, "page": 179},
+    ]
+    half_title = _title("THE CHINA MODEL", 2, id_=2)
+    half_title["type"] = "text"
+    half_title["level"] = -1
+    blocks = [
+        _title("CHINA MODEL", 1, id_=1),
+        half_title,
+        _title("INTRODUCTION", 16, id_=3),
+        _title("CHAPTER 1 Is Democracy the Least Bad Political System?", 29, id_=4),
+        _title("CHAPTER 2 On the Selection of Good Leaders in a Political Meritocracy", 78, id_=5),
+        _title("CONCLUDING THOUGHTS: REALIZING THE CHINA MODEL", 194, id_=6),
+        _title("Concluding Thoughts", 286, id_=7),
+    ]
+    _calibrate_levels(blocks, toc)
+    assert blocks[0]["content"] == "CHINA MODEL"
+    assert blocks[1]["content"] == "THE CHINA MODEL"
+    assert blocks[-1]["content"] == "Concluding Thoughts"
+
+
+def test_anchor_enrichment_requires_position_or_complementary_evidence():
+    from stage2_common import _calibrate_levels
+    toc = [{"text": "CONCLUDING THOUGHTS: REALIZING THE CHINA MODEL", "level": 1, "page": 179}]
+    blocks = [_title("Concluding Thoughts", 286, id_=1)]
+    _calibrate_levels(blocks, toc)
+    assert blocks[0]["content"] == "Concluding Thoughts"
+
+
+def test_anchor_enrichment_allows_truncated_title_at_supported_page():
+    from stage2_common import _calibrate_levels
+    toc = [
+        {"text": "INTRODUCTION", "level": 1, "page": 1},
+        {"text": "CHAPTER 1 Is Democracy the Least Bad Political System?", "level": 1, "page": 14},
+        {"text": "CHAPTER 2 On the Selection of Good Leaders in a Political Meritocracy", "level": 1, "page": 63},
+        {"text": "CONCLUDING THOUGHTS: REALIZING THE CHINA MODEL", "level": 1, "page": 179},
+    ]
+    blocks = [
+        _title("INTRODUCTION", 16, id_=1),
+        _title("CHAPTER 1 Is Democracy the Least Bad Political System?", 29, id_=2),
+        _title("CHAPTER 2 On the Selection", 78, id_=3),
+        _title("CONCLUDING THOUGHTS: REALIZING THE CHINA MODEL", 194, id_=4),
+    ]
+    _calibrate_levels(blocks, toc)
+    assert blocks[2]["content"] == "CHAPTER 2 On the Selection of Good Leaders in a Political Meritocracy"
+
+
 def test_strip_trailing_page():
     """行尾页码剥离：点线/空格/斜杠引导都要剥（'xxx / 060'）。"""
     from stage2_common import _strip_trailing_page as stp
@@ -663,6 +715,152 @@ def test_leader_line_toc_detection():
          "text": "第一节 某某 …… 100\n第二节 某某 …… 101\n第三节 某某 …… 103"},
     ]
     assert _detect_toc_pages_by_entries([], cl) == {5}
+
+
+def _fullwidth_toc_pages():
+    return [
+        {"type": "text", "page_idx": 19, "bbox": [0, 0, 1000, 1000],
+         "text": "第三编 戈尔巴乔夫时期\n第十五章 “加速发展战略”目标的演变……（615）\n"
+                "第一节 安德罗波夫的短期改革及其预示的改革方向……（615）\n"
+                "第二节 “加速发展战略”及其演变……（625）"},
+        {"type": "text", "page_idx": 20, "bbox": [0, 0, 1000, 1000],
+         "text": "第三节 筹划新联盟条约……（682）\n"
+                "第十七章 戈尔巴乔夫时期外交与苏联演变……（711）\n"
+                "第一节 戈尔巴乔夫时期苏联外交战略和外交理论的变化……（711）\n"
+                "第二节 调整对外政策……（716）"},
+        {"type": "text", "page_idx": 21, "bbox": [0, 0, 1000, 1000],
+         "text": "第十八章 苏联的解体 …… （753）\n第一节 民族危机的全面爆发是苏联解体的催化剂 …… （753）\n"
+                "第二节 苏共基层组织的瘫痪 …… （769）\n苏联兴亡大事记……（827）"},
+        {"type": "text", "page_idx": 40, "bbox": [0, 0, 1000, 1000],
+         "text": "第一节 小范围……（100）\n第二节 小范围……（101）\n第三节 小范围……（103）"},
+        {"type": "text", "page_idx": 41, "bbox": [0, 0, 1000, 1000],
+         "text": "第一节 未闭括号……（100\n第二节 未闭括号……（110\n第三节 未闭括号……（120"},
+    ]
+
+
+def test_leader_line_toc_detection_fullwidth_parentheses():
+    """中文目录点线＋全角括号不依赖LLM条目；窄跨度章内目录不动作。"""
+    from stage2_common import _detect_toc_pages_by_entries
+    assert _detect_toc_pages_by_entries([], _fullwidth_toc_pages()) == {19, 20, 21}
+
+
+def test_finish_structure_consumes_detected_toc_tail():
+    """识别到的目录尾页必须扩入front范围；不伪造LLM未交付的toc条目。"""
+    import tempfile
+    from unittest.mock import patch
+    import stage2_common
+    light = {"metadata": {"title": "苏联兴亡史纲", "language": "zh"},
+             "front_matter": [{"type": "toc", "label": "目录", "page_start": 11,
+                               "page_end": 19, "keep": False}],
+             "back_matter": [], "toc_entries": []}
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.object(stage2_common, "_light_metadata_pass", return_value=light), \
+                patch.object(stage2_common, "GLOBAL_LEVEL_PASS", False):
+            result = stage2_common.finish_structure(
+                [], _fullwidth_toc_pages(), "苏联兴亡史纲", tmp, "hybrid")
+    toc = [item for item in result["front_matter"] if item.get("type") == "toc"]
+    assert len(toc) == 1
+    assert toc[0]["page_start"] == 11
+    assert toc[0]["page_end"] == 22
+    assert toc[0]["keep"] is False
+    assert result["toc_entries"] == []
+
+
+def test_light_metadata_samples_complete_contiguous_toc():
+    """目录采样覆盖连续的完整目录，而不是把尾页误放进后部抽样。"""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import stage2_common
+    content = []
+    for page in range(11, 20):
+        lines = ["目录"] if page == 11 else []
+        lines += [f"第{offset}节 连续目录……（{(page - 10) * 10 + offset * 10}）"
+                  for offset in range(4)]
+        content.append({"type": "text", "page_idx": page - 1,
+                        "bbox": [0, 0, 1000, 1000], "text": "\n".join(lines)})
+    content.extend(_fullwidth_toc_pages()[:3])
+    content.append({"type": "text", "page_idx": 22, "bbox": [0, 0, 1000, 1000],
+                    "text": "第一编 列宁、斯大林时期"})
+    prompts = []
+
+    def fake_chat_create(client, **kwargs):
+        prompts.append(kwargs["messages"][0]["content"])
+        response = {"metadata": {"title": "苏联兴亡史纲", "language": "zh"},
+                    "front_matter": [], "back_matter": [], "toc_entries": []}
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=json.dumps(response, ensure_ascii=False)))])
+
+    with patch.object(stage2_common, "OpenAI", return_value=object()), \
+            patch.object(stage2_common, "chat_create", side_effect=fake_chat_create):
+        stage2_common._light_metadata_pass(content, "苏联兴亡史纲")
+    assert len(prompts) == 1
+    front_sample = prompts[0].split("（……中间正文略……）", 1)[0]
+    assert "[P20]" in front_sample
+    assert "[P21]" in front_sample
+    assert "[P22]" in front_sample
+    assert "苏联兴亡大事记" in front_sample
+    assert "[P23]" not in front_sample
+
+
+def test_light_toc_retry_chunks_require_all_parts():
+    """分段目录须完整严格解析并经全书定级；缺分段或缺层级ID均不采用。"""
+    import json
+    import re
+    import unittest
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import stage2_common
+    content = [{"type": "text", "page_idx": page - 1, "bbox": [0, 0, 1000, 1000],
+                "text": f"第{page}页的普通前言"} for page in (1, 2)]
+    for page in range(3, 9):
+        lines = ["目录"] if page == 3 else []
+        lines += [f"第{offset}节 连续目录……（{page * 10 + offset * 10}）"
+                  for offset in range(4)]
+        content.append({"type": "text", "page_idx": page - 1,
+                        "bbox": [0, 0, 1000, 1000], "text": "\n".join(lines)})
+
+    for fail_second, fail_global in ((False, False), (True, False), (False, True)):
+        with unittest.TestCase().subTest(fail_second=fail_second, fail_global=fail_global):
+            prompts = []
+
+            def fake_chat_create(client, **kwargs):
+                prompt = kwargs["messages"][0]["content"]
+                prompts.append(prompt)
+                if "全部候选标题" in prompt and "编号形状" in prompt:
+                    text = "[[1, 2]]" if fail_global else \
+                        "[[1, 2], [2, 3], [3, 2], [4, 3]]"
+                elif "请从目录页文本中提取全部目录条目" not in prompt:
+                    if len(prompts) == 1:
+                        text = "{"
+                    else:
+                        text = json.dumps({"metadata": {}, "front_matter": [],
+                                           "back_matter": [], "toc_entries": []})
+                elif "[P1]" in prompt and "[P7]" in prompt:
+                    text = '[["二 “哈佛计划”, 4, 694],\n["另一条目", 2, 20]]'
+                elif "[P7]" in prompt and fail_second:
+                    text = '[["二 “哈佛计划”, 4, 694],\n["另一条目", 2, 20]]'
+                elif "[P7]" in prompt:
+                    text = '[["第二章 后继", 1, 20], ["第二节 范围", 2, 30]]'
+                else:
+                    text = '[["第一章 起始", 1, 1], ["第一节 范围", 2, 10]]'
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content=text))])
+
+            with patch.object(stage2_common, "OpenAI", return_value=object()), \
+                    patch.object(stage2_common, "chat_create", side_effect=fake_chat_create), \
+                    patch.object(stage2_common, "DEEPSEEK_API_KEY", "test-only"):
+                result = stage2_common._light_metadata_pass(content, "分段目录")
+            assert len(prompts) == (5 if fail_second else 6)
+            assert re.findall(r"\[P(\d+)\]", prompts[3]) == ["3", "4", "5", "6"]
+            assert re.findall(r"\[P(\d+)\]", prompts[4]) == ["7", "8"]
+            if fail_second or fail_global:
+                assert result["toc_entries"] == []
+            else:
+                assert [entry["text"] for entry in result["toc_entries"]] == [
+                    "第一章 起始", "第一节 范围", "第二章 后继", "第二节 范围"]
+                assert [entry["page"] for entry in result["toc_entries"]] == [1, 10, 20, 30]
+                assert [entry["level"] for entry in result["toc_entries"]] == [2, 3, 2, 3]
 
 
 def test_running_head_convergence():
@@ -1164,6 +1362,178 @@ def test_rule_extract_dot_leaders_without_space():
     assert by["第一章 破冰—走出毛泽东的阴影"]["level"] == 2
     assert by["第一节 中国改革的初始状态"]["level"] == 3
     assert by["第八章 明天—重新争论中国向何处去"]["page"] == 495
+
+
+def _coverage_structure():
+    return {
+        "front_matter": [
+            {"type": "cover", "label": "封面", "page_start": 1, "page_end": 1,
+             "keep": False},
+            {"type": "preface", "label": "前言", "page_start": 3, "page_end": 3,
+             "keep": True},
+            {"type": "toc", "label": "目录", "page_start": 7, "page_end": 7,
+             "keep": False},
+        ],
+        "back_matter": [
+            {"type": "appendix", "label": "年谱", "page_start": 307, "page_end": 310,
+             "keep": True},
+        ],
+        "noise_ranges": [],
+        "tree": _coverage_tree(8),
+    }
+
+
+def _coverage_blocks():
+    return [
+        {"page_idx": 1, "type": "text", "text": "照片题注"},
+        {"page_idx": 7, "type": "text", "text": "正文第一页"},
+        {"page_idx": 311, "type": "text", "text": "定價：90元"},
+    ]
+
+
+def test_unassigned_nonempty_pages_get_generic_keep_sections():
+    from stage2_common import _complete_matter_coverage
+    structure = _coverage_structure()
+    result = _complete_matter_coverage(structure, _coverage_blocks(), toc_pages={7})
+    assert result["issues"] == []
+    assert [(item["page_start"], item["page_end"], item["keep"])
+            for item in result["added_front"]] == [(2, 2, True)]
+    assert [(item["page_start"], item["page_end"], item["keep"])
+            for item in result["added_back"]] == [(312, 312, True)]
+    assert result["added_front"][0]["type"] == "supplement"
+    assert result["added_back"][0]["type"] == "supplement"
+    assert structure["front_matter"][-1]["page_end"] == 7
+    assert structure["back_matter"][0]["page_start"] == 307
+
+
+def test_detected_unassigned_toc_is_explicit_exclusion_not_body():
+    from stage2_common import _complete_matter_coverage
+    structure = _coverage_structure()
+    structure["front_matter"] = structure["front_matter"][:2]
+    blocks = _coverage_blocks() + [
+        {"page_idx": 6, "type": "text", "text": "第一章 正文……1"},
+        {"page_idx": 0, "type": "image", "img_path": "images/cover.png"},
+    ]
+    result = _complete_matter_coverage(structure, blocks, toc_pages={7})
+    added = {(item["page_start"], item["type"], item["keep"])
+             for item in result["added_front"]}
+    assert (7, "toc", False) in added
+    assert (2, "supplement", True) in added
+    assert not any(item[1] == "cover" and item[2] for item in added)
+
+
+def test_unassigned_empty_or_noise_pages_do_not_create_sections():
+    from stage2_common import _complete_matter_coverage
+    structure = _coverage_structure()
+    structure["back_matter"] = []
+    blocks = [{"page_idx": 7, "type": "text", "text": "正文第一页"},
+        {"page_idx": 3, "type": "header", "text": "运行页眉"},
+        {"page_idx": 4, "type": "text", "text": "  "},
+    ]
+    before = repr(structure)
+    result = _complete_matter_coverage(structure, blocks, toc_pages={7})
+    assert result["issues"] == []
+    assert result["added_front"] == []
+    assert result["added_back"] == []
+    assert repr(structure) == before
+
+
+def test_invalid_or_overlapping_ranges_fail_closed():
+    from stage2_common import _complete_matter_coverage
+    for mutate in (
+            lambda item: item.update(page_end=0),
+            lambda item: item.update(page_start=1)):
+        structure = _coverage_structure()
+        mutate(structure["front_matter"][1])
+        before = repr(structure)
+        result = _complete_matter_coverage(structure, _coverage_blocks(), toc_pages={7})
+        assert result["issues"]
+        assert result["added_front"] == [] and result["added_back"] == []
+        assert repr(structure) == before
+
+
+def _coverage_tree(page=8):
+    return {"type": "root", "level": 0, "children": [
+        {"type": "chapter", "level": 1, "location": [{"page": page}], "children": []},
+    ]}
+
+
+def test_late_toc_never_widens_front_into_body():
+    from stage2_common import _complete_matter_coverage
+    structure = _coverage_structure()
+    structure["tree"] = _coverage_tree(8)
+    blocks = _coverage_blocks() + [
+        {"page_idx": 304, "type": "text", "text": "书末索引"},
+    ]
+    result = _complete_matter_coverage(structure, blocks, toc_pages={305})
+    assert result["issues"] == []
+    assert [(item["page_start"], item["page_end"])
+            for item in result["added_front"]] == [(2, 2)]
+    assert all(item["page_end"] < 8 for item in structure["front_matter"])
+    assert not any(item["type"] == "toc" and item["page_start"] >= 8
+                   for item in result["added_front"])
+
+
+def test_front_covering_first_body_page_fails_closed():
+    from stage2_common import _complete_matter_coverage
+    structure = _coverage_structure()
+    structure["front_matter"][1]["page_start"] = 1
+    structure["front_matter"][1]["page_end"] = 10
+    structure["tree"] = _coverage_tree(8)
+    before = repr(structure)
+    result = _complete_matter_coverage(structure, _coverage_blocks(), toc_pages={7})
+    assert result["issues"]
+    assert result["added_front"] == [] and result["added_back"] == []
+    assert repr(structure) == before
+
+
+def test_qc_uses_independent_structure_role_check():
+    """QC 与 verify 共用页界角色判据；合法前页不误报，outline 越界必须红牌。"""
+    import json
+    import tempfile
+    from qc_book import check_book
+
+    content = [
+        {"page_idx": 0, "type": "header", "text": "样书"},
+        {"page_idx": 1, "type": "text", "text": "前言"},
+        {"page_idx": 7, "type": "text", "text": "第一章 开始"},
+        {"page_idx": 11, "type": "text", "text": "出版说明"},
+    ]
+    popo = [
+        {"page": 2, "type": "text", "level": -1, "content": "前言",
+         "source_id": "sample:1"},
+        {"page": 8, "type": "title", "level": 1, "content": "第一章 开始",
+         "source_id": "sample:2"},
+        {"page": 12, "type": "text", "level": -1, "content": "出版说明",
+         "source_id": "sample:3"},
+    ]
+    structure = {
+        "engine": "paddleocr", "metadata": {"title": "样书"},
+        "toc_entries": [], "toc_source": "outline", "front_matter": [
+            {"type": "preface", "label": "前言", "page_start": 1,
+             "page_end": 3, "keep": True},
+        ], "back_matter": [], "noise_ranges": [], "tree": _coverage_tree(8),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "structure.json").write_text(
+            json.dumps(structure, ensure_ascii=False), encoding="utf-8")
+        (root / "popo_blocks.json").write_text(
+            json.dumps(popo, ensure_ascii=False), encoding="utf-8")
+        (root / "paddleocr").mkdir()
+        (root / "paddleocr" / "sample_content_list.json").write_text(
+            json.dumps(content, ensure_ascii=False), encoding="utf-8")
+        valid = check_book(str(root))
+        assert valid["stats"]["matter_role_issues"] == 0
+        assert valid["verdict"] != "RED", valid
+        structure["front_matter"][0]["page_end"] = 10
+        (root / "structure.json").write_text(
+            json.dumps(structure, ensure_ascii=False), encoding="utf-8")
+        overlap = check_book(str(root))
+        assert overlap["stats"]["matter_role_issues"] == 1
+        assert overlap["verdict"] == "RED"
+        assert any("structure_front_body_overlap" in item
+                   for item in overlap["red"]), overlap
 
 
 if __name__ == "__main__":

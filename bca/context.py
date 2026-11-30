@@ -184,10 +184,23 @@ class BcaContext:
 
     def _candidate_engine_dirs(self):
         candidates = []
+        stamp = self.workdir / "stage1_engine.json"
+        if stamp.is_file():
+            try:
+                data = read_json(stamp)
+            except BcaError:
+                data = None
+            engine = data.get("engine") if isinstance(data, dict) else None
+            if isinstance(engine, str):
+                engine = engine.strip()
+                if engine and Path(engine).name == engine and engine not in (".", ".."):
+                    d = self.workdir / engine
+                    if d.is_dir():
+                        candidates.append(d)
         engine = self.engine.strip()
         if engine:
             d = self.workdir / engine
-            if d.is_dir():
+            if d.is_dir() and d not in candidates:
                 candidates.append(d)
         for d in sorted(self.workdir.iterdir()):
             if d.is_dir() and d not in candidates:
@@ -195,7 +208,11 @@ class BcaContext:
         return candidates
 
     def discover_stage1(self):
-        """定位引擎原始产物：优先 <engine>/，否则任意含 content_list 的子目录。"""
+        """定位原始产物：本次运行引擎标记优先，再按 structure.engine 与旧目录回退。
+
+        返回的 engine 保留 structure.engine（Stage 2 别名）；真实 Stage 1 来源以
+        dir/content_list_path 为准，双缓存时不能用 engine 猜 source_id 属于哪套缓存。
+        """
         if self._stage1 is not None:
             return self._stage1
         for d in self._candidate_engine_dirs():

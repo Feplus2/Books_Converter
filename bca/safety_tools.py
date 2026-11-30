@@ -33,6 +33,7 @@ from .registry import tool
 SNAPSHOT_SCHEMA = 1
 MANIFEST_NAME = "manifest.json"
 DEFAULT_BACKUP_FILES = ("structure.json", "popo_blocks.json")
+OPTIONAL_BACKUP_FILES = ("footnote_bindings.json",)
 
 _MAX_DIFF_CHANGES = 300
 _MAX_DIFF_VALUE_CHARS = 200
@@ -99,17 +100,13 @@ def _unique_snapshot_dir(ctx):
 # ── 快照助手（供写工具复用） ────────────────────────────────────
 
 def create_snapshot(ctx, label=None, files=None, allow_missing=False):
-    """给 workdir 下的文件拍快照。
+    """给 workdir 下的文件拍快照，并记录当时不存在的可选文件。
 
-    Args:
-        label: 快照标签（写 manifest，便于 diff/审计辨识）。
-        files: 相对 workdir 的文件名列表，默认 structure.json + popo_blocks.json。
-        allow_missing: True 时跳过不存在的文件（回滚前的 pre-rollback 快照用）。
-
-    Returns:
-        {snapshot, dir, files:[{name, bytes, sha256}], created, label}
+    默认包含 structure/popo；footnote_bindings 存在时一并保存，不存在时写入
+    missing_files，供回滚删除快照后新建的绑定。显式 files/allow_missing 的语义不变。
     """
-    names = list(files) if files else list(DEFAULT_BACKUP_FILES)
+    names = (list(files) if files else
+             list(DEFAULT_BACKUP_FILES) + list(OPTIONAL_BACKUP_FILES))
     if not isinstance(names, list) or not names:
         raise BcaError("files 必须是非空数组")
 
@@ -123,9 +120,11 @@ def create_snapshot(ctx, label=None, files=None, allow_missing=False):
         seen.add(key)
         resolved.append((_norm_rel_name(name), target))
 
-    missing = [name for name, target in resolved if not target.is_file()]
-    if missing and not allow_missing:
-        raise BcaError("备份文件不存在: {}".format(", ".join(missing)))
+    missing_names = [name for name, target in resolved if not target.is_file()]
+    required_missing = [name for name in missing_names
+                        if files is not None or name not in OPTIONAL_BACKUP_FILES]
+    if required_missing and not allow_missing:
+        raise BcaError("备份文件不存在: {}".format(", ".join(required_missing)))
     existing = [(name, target) for name, target in resolved if target.is_file()]
     if not existing:
         raise BcaError("没有可备份的文件: {}".format(", ".join(names)))
@@ -160,10 +159,11 @@ def create_snapshot(ctx, label=None, files=None, allow_missing=False):
         "label": label or "",
         "book": ctx.book,
         "files": entries,
+        "missing_files": missing_names,
     }
     write_json_atomic(snap_dir / MANIFEST_NAME, manifest)
     return {"snapshot": tag, "dir": str(snap_dir), "files": entries,
-            "created": created, "label": label or ""}
+            "missing_files": missing_names, "created": created, "label": label or ""}
 
 
 # 兼容下划线调用习惯（契约里提到的模块内 helper）
@@ -224,6 +224,10 @@ def _load_manifest(snap_dir):
                 or not isinstance(entry.get("sha256"), str)):
             raise BcaError("快照 manifest 文件条目非法: {}".format(path))
         entries.append(entry)
+    missing_files = data.get("missing_files", [])
+    if not isinstance(missing_files, list) \
+            or any(not isinstance(name, str) for name in missing_files):
+        raise BcaError("快照 manifest.missing_files 格式非法: {}".format(path))
     return data, entries
 
 
@@ -268,12 +272,12 @@ def _snapshot_create_impl(ctx, params):
     ctx.record_action(
         "snapshot",
         {"action": "create", "label": label,
-         "files": files or list(DEFAULT_BACKUP_FILES)},
+         "files": files or list(DEFAULT_BACKUP_FILES) + list(OPTIONAL_BACKUP_FILES)},
         "快照 {}（{} 个文件）".format(snapshot["snapshot"], len(snapshot["files"])),
         extra={"snapshot": snapshot["snapshot"], "snapshot_dir": snapshot["dir"]})
     return {"snapshot": snapshot["snapshot"], "dir": snapshot["dir"],
-            "files": snapshot["files"], "created": snapshot["created"],
-            "label": snapshot["label"]}
+            "files": snapshot["files"], "missing_files": snapshot["missing_files"],
+            "created": snapshot["created"], "label": snapshot["label"]}
 
 
 # ── rollback（snapshot(action="rollback") 的实现）──────────────
@@ -284,7 +288,11 @@ def _rollback_impl(ctx, params):
     if not isinstance(dry_run, bool):
         raise BcaError("dry_run 必须是 bool（true/false）")
     snap_dir = _resolve_snapshot_dir(ctx, snapshot_name)
-    _manifest, entries = _verify_snapshot(snap_dir)
+    manifest, entries = _verify_snapshot(snap_dir)
+    missing_names = manifest.get("missing_files") or []
+    backed_names = {entry["name"] for entry in entries}
+    if backed_names.intersection(missing_names):
+        raise BcaError("快照 missing_files 与 files 重叠，拒绝回滚: {}".format(snap_dir))
 
     changes = []
     targets = []
@@ -293,20 +301,28 @@ def _rollback_impl(ctx, params):
         targets.append((entry, target))
         before = _sha256_file(target) if target.is_file() else None
         changes.append({
-            "file": entry["name"],
-            "op": "restore",
-            "before_sha256": before,
-            "after_sha256": entry["sha256"],
+            "file": entry["name"], "op": "restore",
+            "before_sha256": before, "after_sha256": entry["sha256"],
         })
+    missing_targets = []
+    for name in missing_names:
+        target = _workdir_target(ctx, name)
+        missing_targets.append((name, target))
+        if target.is_file():
+            changes.append({
+                "file": name, "op": "remove_if_created",
+                "before_sha256": _sha256_file(target), "after_sha256": None,
+            })
     restored = [entry["name"] for entry in entries]
+    removed = [name for name, target in missing_targets if target.is_file()]
 
     if dry_run:
         return {"dry_run": True, "snapshot": snap_dir.name,
-                "restored": restored, "pre_rollback_snapshot": None,
-                "changes": changes}
+                "restored": restored, "removed": removed,
+                "pre_rollback_snapshot": None, "changes": changes}
 
-    # 真撤回滚前先给当前状态拍快照（存在的文件才进快照；全都不存在则不拍）
     existing_names = [entry["name"] for entry, target in targets if target.is_file()]
+    existing_names.extend(removed)
     pre_snapshot = None
     if existing_names:
         pre_snapshot = create_snapshot(
@@ -324,14 +340,24 @@ def _rollback_impl(ctx, params):
             raise BcaError(
                 "回滚写回失败 {}: {}（已拍 pre-rollback 快照: {}）".format(
                     target, exc, pre_name))
+    for name, target in missing_targets:
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError as exc:
+            raise BcaError(
+                "回滚删除快照后新建文件失败 {}: {}（已拍 pre-rollback 快照: {}）".format(
+                    target, exc, pre_name))
     ctx.invalidate()
     ctx.record_action(
         "rollback", {"snapshot": snap_dir.name},
-        "回滚到快照 {}（{} 个文件）".format(snap_dir.name, len(entries)),
-        extra={"pre_rollback_snapshot": pre_name, "restored": restored})
+        "回滚到快照 {}（恢复 {} 个文件，删除后建 {} 个文件）".format(
+            snap_dir.name, len(entries), len(removed)),
+        extra={"pre_rollback_snapshot": pre_name, "restored": restored,
+               "removed": removed})
     return {"dry_run": False, "snapshot": snap_dir.name,
-            "restored": restored, "pre_rollback_snapshot": pre_name,
-            "changes": changes}
+            "restored": restored, "removed": removed,
+            "pre_rollback_snapshot": pre_name, "changes": changes}
 
 
 # ── diff_report（snapshot(action="diff") 的实现）─────────────
@@ -535,6 +561,11 @@ def _diff_report_impl(ctx, params):
 
     changes = []
     truncated = False
+    for name in _manifest.get("missing_files") or []:
+        target = _workdir_target(ctx, name)
+        if target.is_file():
+            changes.append({"file": name, "path": "", "op": "added",
+                            "before": None, "after": None})
     for entry in entries:
         name = entry["name"]
         snap_file = snap_dir / Path(name).name
@@ -631,22 +662,27 @@ def _action_of(params):
         "label": {"type": "str", "required": False,
                   "desc": "仅 create：快照标签（写 manifest，便于 diff/审计辨识）"},
         "files": {"type": "list[str]", "required": False,
-                  "desc": "仅 create：相对 workdir 的文件列表，默认 "
-                          "structure.json + popo_blocks.json"},
+                  "desc": "仅 create：相对 workdir 的文件列表，默认 structure.json + "
+                          "popo_blocks.json + 可选 footnote_bindings.json；"
+                          "不存在时记 manifest.missing_files，回滚删除后建文件。"
+                          "显式 files 时只处理指定文件；旧快照没有 missing_files 时"
+                          "不推断原文件不存在"},
     },
     returns={
         "action": "str：create|diff|rollback|list（本次执行的动作）",
         "snapshot": "str|null：create/diff/rollback 的快照名（list 时为 null）",
         "dir": "str|null：快照绝对路径（create）",
-        "files": "list[{name, bytes, sha256}]|null（create）",
+        "files": "list[{name, bytes, sha256}]|null（create，存在的文件）",
+        "missing_files": "list[str]|null：拍摄时不存在、回滚需删除后建副本的文件",
         "created": "str|null：ISO 时间（create）",
         "label": "str|null：快照标签（create）",
         "count": "int|null：diff 的改动条数 / list 的快照个数",
         "changes": "list[{file, path, op, before, after}]（diff）或 "
                    "list[{file, op, before_sha256, after_sha256}]（rollback）",
         "truncated": "bool|null：diff 超过 300 条被截断",
-        "dry_run": "bool|null：rollback 的预览标志",
+        "dry_run": "bool|null：rollback 默认 true=只预览不写盘；显式 false 才实际恢复",
         "restored": "list[str]|null：rollback 将恢复/已恢复的文件（相对 workdir）",
+        "removed": "list[str]|null：rollback 将删除/已删除的快照后新建文件",
         "pre_rollback_snapshot": "str|null：rollback 真写前的 pre-rollback 快照名",
         "snapshots": "list[{snapshot, dir, created, created_ns, label, files}]（list）",
         "latest": "str|null：最新快照名（list）",

@@ -172,6 +172,13 @@ class BcaToolTestCase(unittest.TestCase):
     def assert_no_writes(self):
         self.assertFalse(self.backups_dir().exists(), "不应产生快照")
 
+    def drop_source_identity(self, ctx, source_id):
+        blocks = self.read_popo()
+        kept = [block for block in blocks if block.get("source_id") != source_id]
+        self.assertLess(len(kept), len(blocks))
+        _write_json(self.workdir / "popo_blocks.json", kept)
+        ctx.invalidate()
+
 
 # ── structure_get / structure_set ──────────────────────────────
 
@@ -663,6 +670,46 @@ class MutateToolsTest(BcaToolTestCase):
         snapshot_dir = self.backups_dir() / result["backup"]
         self.assertTrue((snapshot_dir / "manifest.json").is_file())
 
+    def test_remove_legacy_synthetic_id_archives_only_with_explicit_flag(self):
+        synthetic = {"id": 76.5, "type": "title", "content": "空白页合成部标题",
+                     "page": 8, "level": 1, "source_id": None, "source_label": None,
+                     "bbox": [0, 0, 1, 0.05], "contd": -1, "image": -1}
+        blocks = self.read_popo()
+        blocks.append(synthetic)
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        self.ctx.invalidate()
+        params = {"ids": [76.5], "reason": "空白页上的合成节点",
+                  "evidence": "原PDF p8全白，源Stage1没有该块",
+                  "allow_legacy_synthetic_ids": True, "dry_run": False}
+        before = self.popo_bytes()
+        preview = self.ok("popo_remove", dict(params, dry_run=True))
+        self.assertFalse(preview["written"])
+        self.assertEqual(self.popo_bytes(), before)
+        result = self.ok("popo_remove", params)
+        self.assertTrue(result["written"])
+        self.assertNotIn(76.5, [block["id"] for block in self.read_popo()])
+        archive = Path(result["archive_path"])
+        self.assertTrue(archive.is_file())
+        self.assertIn("76.5", archive.read_text(encoding="utf-8"))
+
+    def test_legacy_synthetic_id_rejects_real_source_identity(self):
+        synthetic = {"id": 76.5, "type": "title", "content": "真实来源标题",
+                     "page": 8, "level": 1, "source_id": "book:76.5",
+                     "source_label": "text", "bbox": [0, 0, 1, 0.05],
+                     "contd": -1, "image": -1}
+        blocks = self.read_popo()
+        blocks.append(synthetic)
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        self.ctx.invalidate()
+        before = self.popo_bytes()
+        result = self.bad("popo_remove", {
+            "ids": [76.5], "reason": "真实来源不得按旧合成块移除",
+            "evidence": "存在source_id/source_label，不能使用旧合成块豁免",
+            "allow_legacy_synthetic_ids": True, "dry_run": False})
+        self.assertIn("source_id", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
     def test_remove_same_second_archives_are_unique(self):
         """task-24：同一秒两次 remove 必须两个归档文件、内容都在（绝不覆盖）。"""
         with mock.patch("bca.context._now_tag", return_value="TESTTAG"):
@@ -745,7 +792,48 @@ class PopoInsertTest(BcaToolTestCase):
         return {"type": "text", "page_idx": 253, "text": "",
                 "bbox": [0, 0, 1, 1]}
 
+    def test_insert_rejects_existing_source_identity_without_writes(self):
+        before = self.popo_bytes()
+        result = self.bad("popo_insert", {
+            "items": [{"stage1_idx": 1, "position": {"before_id": 2}}],
+            "reason": "重复来源不得再次插回",
+            "evidence": "当前Popo已持有baci:1，重复会使归属歧义",
+            "dry_run": False,
+        })
+        self.assertIn("source_id已存在", result["error"])
+        self.assertIn("baci:1", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
+    def test_insert_allows_same_source_after_old_identity_removed(self):
+        blocks = [block for block in self.read_popo()
+                  if block.get("source_id") != "baci:1"]
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        self.ctx.invalidate()
+        result = self.ok("popo_insert", {
+            "items": [{"stage1_idx": 1, "position": {"before_id": 2}}],
+            "reason": "旧块经审查移出后恢复原来源身份",
+            "evidence": "当前Popo不再持有baci:1，允许真实来源插回",
+            "dry_run": False,
+        })
+        self.assertTrue(result["written"])
+        self.assertEqual(result["inserted"][0]["source_id"], "baci:1")
+
+    def test_insert_rejects_source_suffix_field_without_writes(self):
+        before = self.popo_bytes()
+        result = self.bad("popo_insert", {
+            "items": [{"stage1_idx": 1, "position": {"before_id": 2},
+                       "set": {"source_id_suffix": ".restored"}}],
+            "reason": "公开插回契约不支持后缀字段",
+            "evidence": "不得借内部嵌套后缀机制伪造另一来源身份",
+            "dry_run": False,
+        })
+        self.assertIn("source_id_suffix", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
     def test_insert_dry_run_no_write(self):
+        self.drop_source_identity(self.ctx, "baci:1")
         before = self.popo_bytes()
         result = self.ok("popo_insert", {
             "items": [{"stage1_idx": 1, "position": {"before_id": 2}}],
@@ -768,11 +856,12 @@ class PopoInsertTest(BcaToolTestCase):
 
     def test_insert_write_defaults_and_normalized_bbox(self):
         ctx = self._rewrite_content_list([self._header_stage1_item()])
+        self.drop_source_identity(ctx, "baci:1")
         result = self.ok("popo_insert", {
             "items": [
                 {"stage1_idx": 5, "position": {"before_id": 2}},
                 # 第二个：after_id 定位 + 默认字段（Stage1 header -> 默认 type=text）
-                {"stage1_idx": 1, "position": {"after_id": 1}},
+                {"stage1_idx": 1, "position": {"after_id": 2}},
             ],
             "reason": "插回被丢的引言块",
             "evidence": "Stage1 idx=5 是 p253 『引言』header",
@@ -784,7 +873,7 @@ class PopoInsertTest(BcaToolTestCase):
         self.assertTrue((snapshot_dir / "manifest.json").is_file())
 
         blocks = self.read_popo()
-        self.assertEqual(len(blocks), 6)
+        self.assertEqual(len(blocks), 5)
         by_id = {b["id"]: b for b in blocks}
         self.assertIn(5, by_id)
         self.assertIn(6, by_id)
@@ -809,10 +898,32 @@ class PopoInsertTest(BcaToolTestCase):
         self.assertEqual(second["source_id"], "baci:1")
         # 顺序：after_id=1 -> 紧跟 id1；before_id=2 -> 紧跟 id1 之后
         order = [b["id"] for b in blocks]
-        self.assertEqual(order, [1, 6, 5, 2, 3, 4])
+        self.assertEqual(order, [5, 2, 6, 3, 4])
 
         log = (self.base / "bca_actions.jsonl").read_text(encoding="utf-8")
         self.assertIn("popo_insert", log)
+
+    def test_insert_after_same_anchor_preserves_normalized_order(self):
+        ctx = self._rewrite_content_list([
+            {"type": "text", "page_idx": 3, "text": "TITLE"},
+            {"type": "text", "page_idx": 3, "text": "SUBTITLE"},
+            {"type": "text", "page_idx": 3, "text": "AUTHOR"},
+            {"type": "footer", "page_idx": 3, "text": "PUBLISHER"},
+        ])
+        self.ok("popo_insert", {
+            "items": [
+                {"stage1_idx": 5, "position": {"after_id": 1}},
+                {"stage1_idx": 6, "position": {"after_id": 1}},
+                {"stage1_idx": 7, "position": {"after_id": 1}},
+                {"stage1_idx": 8, "position": {"after_id": 1}},
+            ],
+            "reason": "按源顺序恢复书名页四块",
+            "evidence": "Stage1 idx4/5/6/7依次是书名、副题、作者、出版社",
+            "dry_run": False,
+        }, ctx)
+        blocks = self.read_popo()
+        self.assertEqual([block["source_id"] for block in blocks if block["page"] == 4],
+                         ["baci:5", "baci:6", "baci:7", "baci:8"])
 
     def test_insert_append_position(self):
         result = self.ok("popo_insert", {
@@ -885,8 +996,9 @@ class PopoInsertTest(BcaToolTestCase):
         self.assert_no_writes()
 
     def test_insert_content_override(self):
+        self.drop_source_identity(self.ctx, "baci:1")
         result = self.ok("popo_insert", {
-            "items": [{"stage1_idx": 1, "position": {"before_id": 1},
+            "items": [{"stage1_idx": 1, "position": {"before_id": 2},
                        "set": {"type": "title", "content": "覆盖的标题"}}],
             "reason": "覆盖 content 测试",
             "evidence": "Stage1 idx=1 原样取回并改写为标题",
@@ -897,6 +1009,157 @@ class PopoInsertTest(BcaToolTestCase):
         self.assertEqual(blocks[0]["id"], 5)
         self.assertEqual(blocks[0]["content"], "覆盖的标题")
         self.assertEqual(blocks[0]["type"], "title")
+    def _nested_fixture(self):
+        visual = [
+            {"id": 1, "type": "image", "source_id": "baci:0", "source_label": "image",
+             "content": None, "bbox": [0, 0, 1, 1], "page": 1,
+             "contd": -1, "level": -1, "image": -1},
+            {"id": 2, "type": "text", "source_id": "baci:1", "source_label": "text",
+             "content": "后段正文", "bbox": [0, 0, 1, 1], "page": 1,
+             "contd": -1, "level": -1, "image": -1},
+            {"id": 3, "type": "table", "source_id": "baci:2", "source_label": "table",
+             "content": "<table/>", "bbox": [0, 0, 1, 1], "page": 2,
+             "contd": -1, "level": -1, "image": -1},
+        ]
+        _write_json(self.workdir / "popo_blocks.json", visual)
+        source = [
+            {"type": "image", "page_idx": 0, "bbox": [10, 20, 90, 100],
+             "image_footnote": ["东武东间居赀不更睢", "瓦文"]},
+            {"type": "text", "page_idx": 0, "bbox": [10, 110, 90, 120], "text": "后段正文"},
+            {"type": "table", "page_idx": 1, "bbox": [10, 20, 90, 100],
+             "table_body": "<table/>", "table_footnote": ["数据来源"]},
+        ]
+        _write_json(self.workdir / "paddleocr" / (BOOK + "_content_list.json"), source)
+        self.ctx.invalidate()
+
+    def test_nested_insert_preserves_multiple_and_table_parent(self):
+        self._nested_fixture()
+        params = {
+            "items": [
+                {"stage1_idx": 0, "position": {"after_id": 1},
+                 "set": {"type": "image_footnote", "content": "东武东间居赀不更睢"}},
+                {"stage1_idx": 0, "position": {"after_id": 1},
+                 "set": {"type": "image_footnote", "content": "瓦文"}},
+                {"stage1_idx": 2, "position": {"after_id": 3},
+                 "set": {"type": "table_footnote", "content": "数据来源"}},
+            ],
+            "reason": "按原始嵌套字段恢复注文",
+            "evidence": "原始 image_footnote 和 table_footnote 数组",
+        }
+        preview = self.ok("popo_insert", dict(params, dry_run=True))
+        self.assertEqual([item["source_id"] for item in preview["inserted"]],
+                         ["baci:0.fn0", "baci:0.fn1", "baci:2.fn0"])
+        self.assertEqual([item["image"] for item in preview["inserted"]], [1, 1, 3])
+        self.assertFalse(preview["written"])
+        result = self.ok("popo_insert", dict(params, dry_run=False))
+        self.assertEqual(len(result["inserted"]), 3)
+        blocks = self.read_popo()
+        self.assertEqual([block["id"] for block in blocks], [1, 4, 5, 2, 3, 6])
+        self.assertEqual([block["source_id"] for block in blocks[1:3]],
+                         ["baci:0.fn0", "baci:0.fn1"])
+        self.assertEqual([block["content"] for block in blocks[1:3]],
+                         ["东武东间居赀不更睢", "瓦文"])
+        self.assertEqual([block["image"] for block in blocks[1:3]], [1, 1])
+        self.assertEqual(blocks[1]["source_label"], "image")
+        self.assertEqual(blocks[-1]["type"], "table_footnote")
+        self.assertEqual(blocks[-1]["source_id"], "baci:2.fn0")
+        self.assertEqual(blocks[-1]["source_label"], "table")
+        self.assertEqual(blocks[-1]["image"], 3)
+
+    def test_nested_insert_rejects_wrong_source_content_or_parent(self):
+        self._nested_fixture()
+        before = self.popo_bytes()
+        cases = [
+            ({"content": "伪造的注文"}, "唯一匹配"),
+            ({"content": "瓦文", "source_label": "image_footnote"}, "source_label"),
+            ({"content": "瓦文", "image": 3}, "父块"),
+            ({"content": ""}, "非空"),
+            ({"content": "数据来源", "type": "table_footnote"}, "source.type"),
+            ({"content": "瓦文", "source_id_suffix": ".fn1"}, "不允许字段"),
+        ]
+        for override, message in cases:
+            with self.subTest(override=override):
+                result = self.bad("popo_insert", {
+                    "items": [{"stage1_idx": 0, "position": {"after_id": 1},
+                               "set": dict(override, type=override.get("type", "image_footnote"))}],
+                    "reason": "错误来源应被拒绝",
+                    "evidence": "原始嵌套字段",
+                    "dry_run": False,
+                })
+                self.assertIn(message, result["error"])
+                self.assertEqual(self.popo_bytes(), before)
+        visual = self.read_popo()
+        visual[0]["source_id"] = "baci:missing"
+        _write_json(self.workdir / "popo_blocks.json", visual)
+        self.ctx.invalidate()
+        result = self.bad("popo_insert", {
+            "items": [{"stage1_idx": 0, "position": {"after_id": 1},
+                       "set": {"type": "image_footnote", "content": "瓦文"}}],
+            "reason": "缺父块应被拒绝", "evidence": "原始嵌套字段", "dry_run": False,
+        })
+        self.assertIn("父块不存在", result["error"])
+        self.assert_no_writes()
+
+    def test_nested_insert_rejects_empty_ambiguous_and_duplicate_fields(self):
+        self._nested_fixture()
+        before = self.popo_bytes()
+        source_path = self.workdir / "paddleocr" / (BOOK + "_content_list.json")
+        for field, content, message in [
+            (["", "  "], "任何文字", "非空字段"),
+            (["瓦文", "瓦文"], "瓦文", "歧义"),
+        ]:
+            with self.subTest(field=field):
+                source = _read_json(source_path)
+                source[0]["image_footnote"] = field
+                _write_json(source_path, source)
+                self.ctx.invalidate()
+                result = self.bad("popo_insert", {
+                    "items": [{"stage1_idx": 0, "position": {"after_id": 1},
+                               "set": {"type": "image_footnote", "content": content}}],
+                    "reason": "不可用字段应被拒绝", "evidence": "原始嵌套字段",
+                    "dry_run": False,
+                })
+                self.assertIn(message, result["error"])
+                self.assertEqual(self.popo_bytes(), before)
+        source = _read_json(source_path)
+        source[0]["image_footnote"] = ["东武东间居赀不更睢", "瓦文"]
+        _write_json(source_path, source)
+        self.ctx.invalidate()
+        item = {"stage1_idx": 0, "position": {"after_id": 1},
+                "set": {"type": "image_footnote", "content": "瓦文"}}
+        result = self.bad("popo_insert", {
+            "items": [item, item], "reason": "同字段重复恢复应被拒绝",
+            "evidence": "原始嵌套字段", "dry_run": False,
+        })
+        self.assertIn("fn1", result["error"])
+        self.assertIn("重复", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
+    def test_unrelated_insert_does_not_relink_existing_nested_note(self):
+        self._nested_fixture()
+        visual = self.read_popo()
+        visual.extend([
+            {"id": 4, "type": "image", "source_id": "baci:9", "source_label": "image",
+             "content": None, "bbox": [0, 0, 1, 1], "page": 1,
+             "contd": -1, "level": -1, "image": -1},
+            {"id": 5, "type": "image_footnote", "source_id": "baci:9.fn0",
+             "source_label": "image", "content": "既有注文", "bbox": [0, 0, 1, 1],
+             "page": 1, "contd": -1, "level": -1, "image": -1},
+        ])
+        _write_json(self.workdir / "popo_blocks.json", visual)
+        self.ctx.invalidate()
+        self.drop_source_identity(self.ctx, "baci:1")
+        visual = self.read_popo()
+        result = self.ok("popo_insert", {
+            "items": [{"stage1_idx": 1, "position": {"after_id": 1}}],
+            "reason": "只插入普通文本", "evidence": "不得改变既有注文归属",
+            "dry_run": False,
+        })
+        self.assertEqual([row["new_id"] for row in result["inserted"]], [6])
+        after = self.read_popo()
+        self.assertEqual([block for block in after if block["id"] != 6], visual)
+        self.assertEqual(next(block for block in after if block["id"] == 5)["image"], -1)
 
 
 # ── render_outputs / epub_inspect(mode=nav|validate) ───────────
@@ -1027,6 +1290,82 @@ class RenderToolsTest(BcaToolTestCase):
         dump = self.ok("epub_inspect", {"mode": "nav", })
         self.assertEqual(Path(dump["epub"]), epub_path)
         self.assertIn(str(copy), dump["others"])
+
+    def _translation_fixture(self):
+        structure = _structure()
+        structure["metadata"]["language"] = "en"
+        structure["metadata"]["title_zh"] = "中文书名"
+        _write_json(self.workdir / "structure.json", structure)
+        _write_json(self.workdir / "translations.json", {"translations": {
+            "baci:1": "Chapter One Start",
+            "baci:2": "This is the translated chapter body.",
+            "baci:3": "phantom header",
+            "baci:4": "This is the translated afterword.",
+        }})
+
+    def test_render_epub_auto_uses_existing_translation(self):
+        self._translation_fixture()
+        dry = self.render({"dry_run": True, "export_lang": "auto"})
+        self.assertTrue(dry["expected_output"].endswith("_cn.epub"))
+        self.assertFalse((self.workdir / "epub").exists())
+        ctx = self._render_ctx()
+        result = self.ok("render_outputs", {
+            "formats": ["epub"], "export_lang": "auto", "dry_run": False}, ctx)
+        paths = result["produced"]["epub"]
+        self.assertEqual(len(paths), 1)
+        path = Path(paths[0])
+        self.assertEqual(path.name, TITLE + "_cn.epub")
+        with zipfile.ZipFile(str(path)) as zf:
+            raw = "".join(zf.read(name).decode("utf-8") for name in zf.namelist()
+                          if name.endswith((".xhtml", ".opf")))
+        self.assertIn("This is the translated chapter body.", raw)
+        self.assertNotIn("这是第一章的正文内容。", raw)
+        self.assertIn("中文书名", raw)
+
+    def test_render_epub_both_preserves_original_and_translation(self):
+        self._translation_fixture()
+        ctx = self._render_ctx()
+        result = self.ok("render_outputs", {
+            "formats": ["epub"], "export_lang": "both", "dry_run": False}, ctx)
+        paths = [Path(path) for path in result["produced"]["epub"]]
+        self.assertEqual({path.name for path in paths},
+                         {TITLE + ".epub", TITLE + "_cn.epub"})
+        texts = {}
+        for path in paths:
+            with zipfile.ZipFile(str(path)) as zf:
+                texts[path.name] = "".join(
+                    zf.read(name).decode("utf-8") for name in zf.namelist()
+                    if name.endswith(".xhtml"))
+        self.assertIn("这是第一章的正文内容。", texts[TITLE + ".epub"])
+        self.assertNotIn("This is the translated chapter body.", texts[TITLE + ".epub"])
+        self.assertIn("This is the translated chapter body.", texts[TITLE + "_cn.epub"])
+        self.assertNotIn("这是第一章的正文内容。", texts[TITLE + "_cn.epub"])
+
+    def test_render_both_all_formats_in_one_call(self):
+        self._translation_fixture()
+        ctx = self._render_ctx()
+        result = self.ok("render_outputs", {
+            "formats": ["epub", "md", "tex"], "export_lang": "both",
+            "dry_run": False}, ctx)
+        self.assertEqual(len(result["produced"]["epub"]), 2)
+        self.assertEqual(len(result["produced"]["md"]), 2)
+        self.assertEqual(len(result["produced"]["tex"]), 2)
+        for fmt in ("md", "tex"):
+            original = next(Path(path) for path in result["produced"][fmt]
+                            if "_cn" not in Path(path).name)
+            translated = next(Path(path) for path in result["produced"][fmt]
+                              if "_cn" in Path(path).name)
+            original_text = original.read_text(encoding="utf-8") if original.is_file() \
+                else "\n".join(path.read_text(encoding="utf-8")
+                               for path in original.rglob("*") if path.is_file())
+            translated_text = translated.read_text(encoding="utf-8") \
+                if translated.is_file() else "\n".join(
+                    path.read_text(encoding="utf-8")
+                    for path in translated.rglob("*") if path.is_file())
+            self.assertIn("这是第一章的正文内容。", original_text)
+            self.assertNotIn("This is the translated chapter body.", original_text)
+            self.assertIn("This is the translated chapter body.", translated_text)
+            self.assertNotIn("这是第一章的正文内容。", translated_text)
 
     def test_render_epub_cover_in_nav(self):
         """A2：封面页必须进 nav 第 0 条（cover_not_in_nav 归零）；原条目顺序不变。"""
@@ -1388,6 +1727,603 @@ class StyleChannelWriteTest(BcaToolTestCase):
         self.assertIn("不允许修改字段", result["error"])
 
 
+# ── contd 写通道与删块守卫 ────────────────────────────────────
+
+class ContdGuardWriteTest(BcaToolTestCase):
+    """contd 写通道（update/insert 同一校验）与 popo_remove 悬空续写守卫。
+
+    contd 语义：≥0 = 本块续写到该 id；-1 = 无续写。指向不存在/被删块 = 悬空。
+    """
+
+    def _contd_blocks(self):
+        """fixture 上加两条续写：id1→id2（存活目标）、id2→id4（跨页）。"""
+        blocks = _popo_blocks()
+        by_id = {block["id"]: block for block in blocks}
+        by_id[1]["contd"] = 2
+        by_id[2]["contd"] = 4
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        return BcaContext(self.workdir, run_dir=self.base)
+
+    def _contd_map(self):
+        return {block["id"]: block.get("contd", -1) for block in self.read_popo()}
+
+    def _popo_sha(self):
+        return hashlib.sha256(self.popo_bytes()).hexdigest()
+
+    def _snapshot_names(self):
+        root = self.backups_dir()
+        if not root.exists():
+            return []
+        return sorted(path.name for path in root.iterdir() if path.is_dir())
+
+    def _archive_files(self):
+        archive = self.base / "archive"
+        if not archive.exists():
+            return []
+        return sorted(path.name for path in archive.iterdir())
+
+    def _audit_records(self, tool_name):
+        path = self.base / "bca_actions.jsonl"
+        if not path.is_file():
+            return []
+        records = [json.loads(line) for line in
+                   path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [record for record in records if record.get("tool") == tool_name]
+
+    # ── popo_update：contd 字段校验 ──
+
+    def test_update_rejects_invalid_contd_values(self):
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        before_sha = self._popo_sha()
+        for value in ("4", 4.5, True, None, -2, -100, 999, [4]):
+            with self.subTest(contd=value):
+                result = self.bad("popo_update", {
+                    "edits": [{"id": 2, "set": {"contd": value}}],
+                    "reason": "写续写引用",
+                    "dry_run": False,
+                }, ctx)
+                self.assertIn("contd", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertEqual(self._popo_sha(), before_sha)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_update_accepts_existing_id_and_minus_one(self):
+        ctx = self._contd_blocks()
+        result = self.ok("popo_update", {
+            "edits": [{"id": 3, "set": {"contd": 4}}],
+            "reason": "页尾块续写到下一页首块",
+        }, ctx)
+        self.assertEqual(result["changes"], [
+            {"id": 3, "field": "contd", "before": -1, "after": 4}])
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"contd": -1}}],
+            "reason": "断开续写",
+            "dry_run": False,
+        }, ctx)
+        self.assertTrue(result["written"])
+        self.assertEqual(self._contd_map(), {1: 2, 2: -1, 3: -1, 4: -1})
+
+    def test_update_contd_all_or_nothing(self):
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [
+                {"id": 3, "set": {"contd": 4}},
+                {"id": 2, "set": {"contd": 999}},
+            ],
+            "reason": "一条悬空应全不改",
+            "dry_run": False,
+        }, ctx)
+        self.assertIn("999", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_update_rejects_contd_over_independent_body_paragraph(self):
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"contd": 4}}],
+            "reason": "试图越过独立正文段",
+            "dry_run": False,
+        }, ctx)
+        self.assertIn("独立正文", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_update_rejects_contd_over_real_section_title(self):
+        blocks = _popo_blocks()
+        blocks[2].update(type="title", source_label="title", level=2, title_level=2,
+                         content="第四节 连续的历史，循环的怪圈")
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 2, "set": {"contd": 4}}],
+            "reason": "试图越过真实章节标题",
+            "dry_run": False,
+        })
+        self.assertIn("独立正文", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_update_contd_ignores_body_like_title(self):
+        blocks = _popo_blocks()
+        blocks[2].update(type="title", source_label="title", level=-1, title_level=0,
+                         content="正文型短句，不是章节标题")
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"contd": 4}}],
+            "reason": "正文型title不是章节边界",
+        })
+        self.assertEqual(result["changes"][0]["after"], 4)
+
+    def test_update_allows_contd_over_passive_footnote(self):
+        blocks = _popo_blocks()
+        blocks[2].update(type="page_footnote", source_label="page_footnote",
+                         content="① 页底注文。")
+        _write_json(self.workdir / "popo_blocks.json", blocks)
+        ctx = BcaContext(self.workdir, run_dir=self.base)
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"contd": 4}}],
+            "reason": "只隔页脚注的合法续写",
+        }, ctx)
+        self.assertEqual(result["changes"][0]["after"], 4)
+
+    # ── popo_insert：contd 字段校验 ──
+
+    def test_insert_rejects_contd_over_independent_body_paragraph(self):
+        self.drop_source_identity(self.ctx, "baci:1")
+        before = self.popo_bytes()
+        result = self.bad("popo_insert", {
+            "items": [{"stage1_idx": 1, "position": {"after_id": 2},
+                       "set": {"type": "text", "contd": 4}}],
+            "reason": "插回时试图越过独立正文段",
+            "evidence": "Stage1 idx=1",
+            "dry_run": False,
+        })
+        self.assertIn("独立正文", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_insert_rejects_invalid_contd_values(self):
+        ctx = self._contd_blocks()
+        self.drop_source_identity(ctx, "baci:1")
+        before = self.popo_bytes()
+        for value in ("4", 4.5, True, None, -2, 999):
+            with self.subTest(contd=value):
+                result = self.bad("popo_insert", {
+                    "items": [{"stage1_idx": 1, "position": {"append": True},
+                               "set": {"contd": value}}],
+                    "reason": "插回时写续写引用",
+                    "evidence": "Stage1 idx=1",
+                    "dry_run": False,
+                }, ctx)
+                self.assertIn("contd", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_insert_accepts_existing_and_batch_contd(self):
+        """contd 可指向既有块，也可指向同批新块（写后存在，不算悬空）。"""
+        ctx = self._contd_blocks()
+        self.drop_source_identity(ctx, "baci:1")
+        result = self.ok("popo_insert", {
+            "items": [
+                {"stage1_idx": 1, "position": {"append": True},
+                 "set": {"contd": 6}},        # 同批新块（后插入的那条）
+                {"stage1_idx": 0, "position": {"append": True},
+                 "set": {"contd": 4}},        # 既有块
+            ],
+            "reason": "插回两块并补续写引用",
+            "evidence": "Stage1 idx=1/0",
+            "dry_run": False,
+        }, ctx)
+        self.assertTrue(result["written"])
+        contd = self._contd_map()
+        self.assertEqual(contd[5], 6)
+        self.assertEqual(contd[6], 4)
+        self.assertIn(4, contd)
+        self.assertTrue(all(value == -1 or value in contd
+                            for value in contd.values()), msg=contd)
+
+    # ── popo_remove：悬空续写守卫 ──
+
+    def test_remove_dry_run_reports_dangling_contd(self):
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        result = self.ok("popo_remove", {
+            "ids": [4],
+            "reason": "删前先看会不会断链",
+            "evidence": "PDF p3 无此行",
+        }, ctx)
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["dangling_contd"], [{
+            "id": 2, "page": 2, "contd": 4, "content": "这是第一章的正文内容。",
+        }])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertEqual(self._archive_files(), [])
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_remove_dry_run_without_dangling_is_empty(self):
+        result = self.ok("popo_remove", {
+            "ids": [3], "reason": "幻影页眉", "evidence": "PDF p2 无此行"})
+        self.assertEqual(result["dangling_contd"], [])
+
+    def test_remove_apply_refuses_dangling_without_clear_contd(self):
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        before_sha = self._popo_sha()
+        for extra in ({}, {"clear_contd": False}):
+            with self.subTest(params=extra):
+                result = self.bad("popo_remove", dict({
+                    "ids": [4],
+                    "reason": "幻影块",
+                    "evidence": "PDF p3 无此行",
+                    "dry_run": False,
+                }, **extra), ctx)
+                self.assertIn("clear_contd", result["error"])
+                self.assertIn("contd", result["error"])
+        # 拒绝发生在归档/快照/写盘之前：三者都不变
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertEqual(self._popo_sha(), before_sha)
+        self.assertEqual(self._archive_files(), [])
+        self.assertFalse(self.backups_dir().exists())
+        self.assertEqual(self._audit_records("popo_remove"), [])
+
+    def test_remove_apply_without_dangling_keeps_old_behavior(self):
+        """没有悬空时不需要授权：照旧一次归档+一次快照+一次写。"""
+        ctx = self._contd_blocks()
+        result = self.ok("popo_remove", {
+            "ids": [3],
+            "reason": "幻影页眉",
+            "evidence": "PDF p2 无此行",
+            "dry_run": False,
+        }, ctx)
+        self.assertTrue(result["written"])
+        self.assertEqual(result["dangling_contd"], [])
+        self.assertEqual(result["cleared_contd"], [])
+        self.assertEqual(len(self._snapshot_names()), 1)
+        self.assertEqual(len(self._archive_files()), 1)
+        self.assertEqual(self._contd_map(), {1: 2, 2: 4, 4: -1})
+
+    def test_remove_clear_contd_clears_only_links_to_removed(self):
+        ctx = self._contd_blocks()
+        before = self._contd_map()
+        result = self.ok("popo_remove", {
+            "ids": [4],
+            "reason": "幻影块",
+            "evidence": "PDF p3 无此行",
+            "clear_contd": True,
+            "dry_run": False,
+        }, ctx)
+        self.assertTrue(result["written"])
+        self.assertEqual(result["dangling_contd"], [{
+            "id": 2, "page": 2, "contd": 4, "content": "这是第一章的正文内容。",
+        }])
+        self.assertEqual(result["cleared_contd"], [
+            {"id": 2, "field": "contd", "before": 4, "after": -1}])
+        after = self._contd_map()
+        self.assertNotIn(4, after)
+        self.assertEqual(after, {1: 2, 2: -1, 3: -1})
+        # 绝不自动重连下一块：指向存活块的 contd 原样保留，指向被删块的置 -1
+        self.assertEqual(after[1], before[1])
+        self.assertEqual(after[3], before[3])
+        self.assertEqual(after[2], -1)
+
+    def test_remove_chain_does_not_count_removed_blocks_own_contd(self):
+        """同批一起删的块的 contd 不算悬空（两条都删，引用自然消失）。"""
+        ctx = self._contd_blocks()
+        result = self.ok("popo_remove", {
+            "ids": [2, 4],
+            "reason": "整条续写链一起删",
+            "evidence": "PDF p2/p3 均为幻影",
+        }, ctx)
+        self.assertEqual(result["dangling_contd"], [{
+            "id": 1, "page": 2, "contd": 2, "content": "第一章 开始",
+        }])
+        result = self.ok("popo_remove", {
+            "ids": [2, 4],
+            "reason": "整条续写链一起删",
+            "evidence": "PDF p2/p3 均为幻影",
+            "clear_contd": True,
+            "dry_run": False,
+        }, ctx)
+        self.assertTrue(result["written"])
+        self.assertEqual(result["cleared_contd"], [
+            {"id": 1, "field": "contd", "before": 2, "after": -1}])
+        self.assertEqual(self._contd_map(), {1: -1, 3: -1})
+
+    def test_remove_clear_contd_is_single_snapshot_archive_audit(self):
+        ctx = self._contd_blocks()
+        result = self.ok("popo_remove", {
+            "ids": [4],
+            "reason": "幻影块",
+            "evidence": "PDF p3 无此行",
+            "clear_contd": True,
+            "dry_run": False,
+        }, ctx)
+        # 一次快照：删块与清引用是同一次原子写的产物
+        snapshots = self._snapshot_names()
+        self.assertEqual(snapshots, [result["backup"]])
+        snap_popo = _read_json(
+            self.backups_dir() / result["backup"] / "popo_blocks.json")
+        self.assertEqual(
+            {block["id"]: block.get("contd", -1) for block in snap_popo},
+            {1: 2, 2: 4, 3: -1, 4: -1})
+        # 一次归档：只含被删块（未清引用前的原样内容）
+        archives = self._archive_files()
+        self.assertEqual(len(archives), 1)
+        records = [json.loads(line) for line in
+                   (self.base / "archive" / archives[0])
+                   .read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([record["block"]["id"] for record in records], [4])
+        # 一次审计：同一条记录里既有删除也有清除
+        audit = self._audit_records("popo_remove")
+        self.assertEqual(len(audit), 1)
+        self.assertTrue(audit[0]["params"]["clear_contd"])
+        self.assertEqual(audit[0]["params"]["cleared_contd"],
+                         [{"id": 2, "field": "contd", "before": 4, "after": -1}])
+        self.assertEqual(audit[0]["params"]["ids"], [4])
+
+    # ── popo_insert：合法 contd 目标集必须来自"实际插入的块表"（I1）──
+
+    def test_insert_contd_target_must_exist_in_final_table(self):
+        """I1：合法目标集 = 实际写入块表的 id，不是 items 条数推算出来的 id 空间。
+
+        模拟一条"通过校验却最终没插入"的路径（静默跳过）：指向该条目的 contd
+        必须拒绝 —— 否则块表里会留下永远不存在的引用。修复前实现按
+        `range(len(items))` 白名单，会把这条幽灵 id 当成合法目标写进去。
+        """
+        import bca.mutate_tools as mutate_tools
+        ctx = self._contd_blocks()
+        self.drop_source_identity(ctx, "baci:1")
+        before = self.popo_bytes()
+        real_build = mutate_tools._insert_build_blocks
+
+        def silent_skip_last(blocks, normalized, book):
+            work, inserted = real_build(blocks, normalized, book)
+            return work[:-1], inserted[:-1]      # 最后一条静默消失
+
+        with mock.patch("bca.mutate_tools._insert_build_blocks",
+                        side_effect=silent_skip_last):
+            result = self.bad("popo_insert", {
+                "items": [
+                    {"stage1_idx": 1, "position": {"append": True},
+                     "set": {"contd": 6}},       # 6 属于将被静默跳过的那条
+                    {"stage1_idx": 0, "position": {"append": True}},
+                ],
+                "reason": "指向被静默跳过的新块",
+                "evidence": "Stage1 idx=1/0",
+                "dry_run": False,
+            }, ctx)
+        self.assertIn("contd", result["error"])
+        self.assertIn("6", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    def test_insert_contd_rejects_id_beyond_batch(self):
+        """边界用例：批次外的 id 从来不是合法目标（首版实现与修复版都拒绝）。
+
+        注：相对任务前实现为红（当时 popo_insert 完全不校验 contd）。
+        """
+        ctx = self._contd_blocks()
+        self.drop_source_identity(ctx, "baci:1")
+        before = self.popo_bytes()
+        result = self.bad("popo_insert", {
+            "items": [{"stage1_idx": 1, "position": {"append": True},
+                       "set": {"contd": 7}}],   # 本批只会有 id=5
+            "reason": "批次外 id",
+            "evidence": "Stage1 idx=1",
+            "dry_run": False,
+        }, ctx)
+        self.assertIn("7", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse(self.backups_dir().exists())
+
+    # ── popo_remove：clear_contd 参数类型与 dry_run 预览 ──
+
+    def test_remove_rejects_non_bool_clear_contd(self):
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        before_sha = self._popo_sha()
+        for value in ("true", "false", 1, 0, None, [True]):
+            with self.subTest(clear_contd=value):
+                result = self.bad("popo_remove", {
+                    "ids": [4],
+                    "reason": "类型错误",
+                    "evidence": "PDF p3 无此行",
+                    "clear_contd": value,
+                    "dry_run": False,
+                }, ctx)
+                self.assertIn("clear_contd", result["error"])
+                self.assertIn("bool", result["error"])   # 必须是类型错误，不是未知参数
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertEqual(self._popo_sha(), before_sha)
+        self.assertEqual(self._archive_files(), [])
+        self.assertFalse(self.backups_dir().exists())
+        self.assertEqual(self._audit_records("popo_remove"), [])
+
+    def test_remove_dry_run_clear_contd_preview_has_no_side_effects(self):
+        """dry_run=true + clear_contd=true：只预览，cleared_contd 恒空、零副作用。"""
+        ctx = self._contd_blocks()
+        before = self.popo_bytes()
+        before_sha = self._popo_sha()
+        result = self.ok("popo_remove", {
+            "ids": [4],
+            "reason": "预演授权后的清引用",
+            "evidence": "PDF p3 无此行",
+            "clear_contd": True,
+        }, ctx)
+        self.assertTrue(result["dry_run"])
+        self.assertFalse(result["written"])
+        self.assertTrue(result["clear_contd"])
+        self.assertEqual(result["cleared_contd"], [])
+        self.assertEqual(result["dangling_contd"], [{
+            "id": 2, "page": 2, "contd": 4, "content": "这是第一章的正文内容。",
+        }])
+        self.assertIsNone(result["archive_path"])
+        self.assertIsNone(result["backup"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertEqual(self._popo_sha(), before_sha)
+        self.assertEqual(self._archive_files(), [])
+        self.assertFalse(self.backups_dir().exists())
+        self.assertEqual(self._audit_records("popo_remove"), [])
+
+    # ── M1 现状登记：自指/环不在本任务校验范围 ──
+
+    def test_contd_self_reference_is_not_validated_here(self):
+        """M1：本任务只校验"目标块存在"，**不**校验自指/环（无证据不加语义守卫）。
+
+        自指（contd = 自身 id）与 A→B→A 环都能通过 `_checked_contd`。这类语义
+        问题留给只读巡检（Task 3 的 contd_chain）与页图复核，不在写通道猜。
+        本用例只固定现状，避免读者误以为"id 存在 ⇒ 引用语义合法"。
+        """
+        ctx = self._contd_blocks()
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"contd": 2}}],
+            "reason": "登记：自指不被写通道拦截",
+        }, ctx)
+        self.assertEqual(result["changes"], [
+            {"id": 2, "field": "contd", "before": 4, "after": 2}])
+        self.assertEqual(self._contd_map(), {1: 2, 2: 4, 3: -1, 4: -1})
+
+    # ── popo_insert_text 不接受 contd（新块恒 -1）──
+
+    def test_insert_text_still_rejects_contd_field(self):
+        ctx = self._contd_blocks()
+        result = self.bad("popo_insert_text", {
+            "items": [{"page": 2, "content": "合成区切标题", "contd": 4}],
+            "evidence": "页图 p2 有该标题",
+        }, ctx)
+        self.assertIn("未知字段", result["error"])
+
+
+if __name__ == "__main__":
+    pass
+
+
+
+class ExplicitNotesIdentityTest(BcaToolTestCase):
+    def _use_notes(self):
+        structure = self.read_structure()
+        structure["back_matter"] = [{
+            "type": "notes", "label": "NOTES",
+            "page_start": 3, "page_end": 4, "keep": True,
+        }]
+        _write_json(self.workdir / "structure.json", structure)
+
+        def block(block_id, block_type, content, page, source_id=None):
+            return {
+                "id": block_id, "type": block_type, "content": content,
+                "page": page, "level": -1, "title_level": None,
+                "source_label": "text", "source_id": source_id or f"{BOOK}:{block_id}",
+                "bbox": [0, 0, 1, 1], "contd": -1, "image": -1,
+            }
+
+        _write_json(self.workdir / "popo_blocks.json", [
+            block(10, "page_footnote", "16. The sixteenth note.", 3),
+            block(11, "page_footnote", "17. The seventeenth note.", 4),
+            block(12, "text", "continuation without a note number", 4),
+            block(13, "page_footnote", "17. The seventeenth note.", 4,
+                  source_id=f"{BOOK}:11"),
+        ])
+        self.ctx.invalidate()
+
+    def test_numbered_note_cannot_be_retyped_for_display_order(self):
+        self._use_notes()
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 11, "set": {"type": "text"}}],
+            "reason": "把注17改成正文以调整显示顺序",
+            "dry_run": False,
+        })
+        self.assertIn("编号注文", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
+    def test_numbered_note_cannot_be_folded_into_another_block(self):
+        self._use_notes()
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 10, "set": {
+                "content": "16. The sixteenth note. 17. The seventeenth note.",
+            }}],
+            "reason": "把注17完整并入注16",
+            "evidence": "PDF notes pages",
+            "dry_run": False,
+        })
+        self.assertIn("独立", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
+    def test_unique_numbered_note_cannot_be_removed(self):
+        self._use_notes()
+        _write_json(self.workdir / "popo_blocks.json", [
+            block for block in self.read_popo() if block["id"] != 13
+        ])
+        self.ctx.invalidate()
+        before = self.popo_bytes()
+        result = self.bad("popo_remove", {
+            "ids": [11], "reason": "注17已并入注16，删除独立块",
+            "evidence": "合并后的注16保留原文",
+        })
+        self.assertIn("独立", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assertFalse((self.base / "archive").exists())
+        self.assert_no_writes()
+
+    def test_numbered_note_is_protected_before_notes_structure_is_rebuilt(self):
+        self._use_notes()
+        structure = self.read_structure()
+        structure["back_matter"] = [{
+            "type": "afterword", "label": "后记",
+            "page_start": 3, "page_end": 4, "keep": True,
+        }]
+        _write_json(self.workdir / "structure.json", structure)
+        self.ctx.invalidate()
+        before = self.popo_bytes()
+        result = self.bad("popo_update", {
+            "edits": [{"id": 11, "set": {"type": "text"}}],
+            "reason": "notes结构尚未重建时尝试改型",
+            "dry_run": False,
+        })
+        self.assertIn("编号注文", result["error"])
+        self.assertEqual(self.popo_bytes(), before)
+        self.assert_no_writes()
+
+    def test_unnumbered_continuation_can_still_be_merged(self):
+        self._use_notes()
+        before = self.popo_bytes()
+        result = self.ok("popo_update", {
+            "edits": [{"id": 10, "set": {
+                "content": "16. The sixteenth note. continuation without a note number",
+            }}],
+            "reason": "合并无号续段",
+            "evidence": "PDF notes pages",
+        })
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(self.popo_bytes(), before)
+
+    def test_exact_same_source_duplicate_can_be_removed(self):
+        self._use_notes()
+        result = self.ok("popo_remove", {
+            "ids": [13], "reason": "移除同源同文的重复注文",
+            "evidence": "id11保留相同source_id和全文",
+            "dry_run": False,
+        })
+        self.assertTrue(result["written"])
+        remaining = {block["id"]: block for block in self.read_popo()}
+        self.assertNotIn(13, remaining)
+        self.assertEqual(remaining[11]["content"], "17. The seventeenth note.")
+
+    def test_non_notes_back_matter_keeps_existing_retype_behavior(self):
+        before = self.popo_bytes()
+        result = self.ok("popo_update", {
+            "edits": [{"id": 2, "set": {"type": "page_footnote"}}],
+            "reason": "普通后页块角色修正",
+        })
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(self.popo_bytes(), before)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

@@ -135,6 +135,13 @@ class ApplyTest(AgentLoopTestBase):
         self.assertTrue(out["result"]["needs_human"])
         self.assertIn("已回滚", out["result"]["reason"])
         self.assertTrue(out["result"]["rollback"]["ok"])
+        self.assertTrue(out["products_stale"])
+        self.assertTrue(out["result"]["products_stale"])
+        self.assertTrue(out["result"]["rollback"]["products_stale"])
+        self.assertIn("重渲", out["result"]["reason"])
+        events = [json.loads(line)["event"] for line in
+                  Path(out["journal"]).read_text(encoding="utf-8").splitlines()]
+        self.assertIn("products_stale", events)
 
     def test_no_strategy_escalates(self):
         work, pdf = self.make_promote_book()
@@ -246,6 +253,9 @@ class FormatCheckInvariantTest(AgentLoopTestBase):
         self.assertTrue(out["result"]["needs_human"])
         self.assertIn("三格式关键一致性", out["result"]["reason"])
         self.assertTrue(out["result"]["rollback"]["ok"])
+        self.assertTrue(out["result"]["products_stale"])
+        self.assertTrue(out["result"]["rollback"]["products_stale"])
+        self.assertIn("重渲", out["result"]["reason"])
         self.assertFalse(out["result"]["format_check"]["critical_ok"])
         blocks = json.loads((work / "popo_blocks.json").read_text(encoding="utf-8"))
         self.assertEqual(blocks[0]["type"], "text")  # 已回滚
@@ -331,6 +341,276 @@ class LoopToolMigrationTest(AgentLoopTestBase):
         self.assertFalse(renders[0]["dry_run"])
         self.assertEqual(out["result"]["render"]["formats"],
                          ["epub", "md", "tex"])
+
+
+class FootnoteHighConfidenceStrategyTest(AgentLoopTestBase):
+    def make_footnote_book(self, include_weak=True):
+        popo = [
+            {"id": 1, "page": 1, "type": "text", "level": -1,
+             "content": "正文 $^{①}$，第二个引用 $^{②}$。"},
+            {"id": 10, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "① 第一条注文"},
+            {"id": 11, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "② 第二条注文"},
+        ]
+        if include_weak:
+            popo.extend([
+                {"id": 2, "page": 2, "type": "text", "level": -1,
+                 "content": "需要页图的弱候选 $^{9}$。"},
+                {"id": 12, "page": 2, "type": "page_footnote", "level": -1,
+                 "content": "没有编号的注文"},
+            ])
+        return _make_book(self.root, popo, [], ["第一页", "第二页"], [])
+
+    def case_footnotes(self):
+        return {"case_id": "footnote-high", "kind": "footnote_high_confidence_bind",
+                "params": {"batch_size": 1}, "render": False,
+                "content_check": False, "refresh_exports": False}
+
+    def test_preview_is_readonly_and_only_plans_unique_high_candidates(self):
+        work, pdf = self.make_footnote_book()
+        ctx = self.ctx_for(work, pdf)
+        out = run_case(ctx, self.case_footnotes(), apply=False)
+        self.assertEqual(out["status"], "preview_ready", out)
+        bindings = out["result"]["plan"][0]["params"]["bindings"]
+        self.assertEqual(len(bindings), 2)
+        self.assertEqual({item["note_block_id"] for item in bindings}, {10, 11})
+        self.assertTrue(all(item["confidence"] == "high" for item in bindings))
+        self.assertFalse((work / "footnote_bindings.json").exists())
+        self.assertFalse((self.root / "run" / "backups").exists())
+
+    def test_apply_binds_high_atomically_and_preserves_weak_marker(self):
+        from bca.registry import call_tool
+        work, pdf = self.make_footnote_book()
+        ctx = self.ctx_for(work, pdf)
+        before = (work / "popo_blocks.json").read_bytes()
+        out = run_case(ctx, self.case_footnotes(), apply=True)
+        self.assertEqual(out["status"], "applied", out)
+        audit = call_tool("footnote_audit", {"report_unbound": "all"}, ctx)
+        self.assertEqual(audit["counts"]["markers_bound"], 2)
+        self.assertEqual(audit["counts"]["unbound_markers_total"], 1)
+        self.assertEqual((work / "popo_blocks.json").read_bytes(), before)
+        document = json.loads((work / "footnote_bindings.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(document["bindings"]), 2)
+        self.assertTrue(all(item["confidence"] == "high"
+                            for item in document["bindings"]))
+
+    def test_ambiguous_or_unrenderable_high_targets_do_not_bind(self):
+        from bca_agent import strategies
+        from bca_agent.strategies import get_strategy
+        work, pdf = self.make_footnote_book(include_weak=False)
+        ctx = self.ctx_for(work, pdf)
+        real_call = strategies.call_tool
+
+        def candidates(note_id, note_kind):
+            return [{"note_block_id": note_id, "note_kind": note_kind,
+                     "confidence": "high",
+                     "evidence": [{"kind": "endnote", "detail": "测试"}]}]
+
+        def fake_call(tool, params, call_ctx):
+            if tool == "footnote_candidates":
+                return {"ok": True, "truncated": False, "markers": [
+                    {"marker_block_id": 1, "page": 1, "marker": "①",
+                     "candidates": candidates(20, "text")},
+                    {"marker_block_id": 1, "page": 1, "marker": "②",
+                     "candidates": candidates(11, "page_footnote")
+                     + candidates(21, "text")},
+                ]}
+            return real_call(tool, params, call_ctx)
+
+        with mock.patch.object(strategies, "call_tool", side_effect=fake_call):
+            detection = get_strategy("footnote_high_confidence_bind").detect(
+                ctx, self.case_footnotes(), {})
+        self.assertEqual(detection["status"], "escalate")
+        self.assertFalse((work / "footnote_bindings.json").exists())
+
+    def rollback_after_format_failure(self, existing):
+        work, pdf = self.make_footnote_book()
+        (work / "md").mkdir()
+        binding_path = work / "footnote_bindings.json"
+        if existing:
+            _write_json(binding_path, {"version": 1, "bindings": [],
+                                       "unbound": [], "notes_unreferenced": []})
+        before = binding_path.read_bytes() if binding_path.exists() else None
+        ctx = self.ctx_for(work, pdf)
+        real_call = loop_module.call_tool
+
+        def fake_call(tool, params, call_ctx):
+            if tool == "check_format_consistency":
+                return {"ok": True, "consistent": False,
+                        "formats": {}, "cover": {"consistent": True},
+                        "footnotes": {"md": {"missing_total": 1}}}
+            return real_call(tool, params, call_ctx)
+
+        with mock.patch.object(loop_module, "call_tool", side_effect=fake_call):
+            out = run_case(ctx, self.case_footnotes(), apply=True)
+        self.assertEqual(out["status"], "escalate", out)
+        rollback = out["result"]["rollback"]
+        self.assertTrue(rollback["ok"], rollback)
+        if existing:
+            self.assertEqual(binding_path.read_bytes(), before)
+            self.assertIn("footnote_bindings.json", rollback["restored"])
+        else:
+            self.assertFalse(binding_path.exists())
+            self.assertIn("footnote_bindings.json", rollback["removed"])
+        pre = self.root / "run" / "backups" / rollback["pre_rollback_snapshot"]
+        self.assertTrue((pre / "footnote_bindings.json").is_file())
+        self.assertTrue(any(change.get("file") == "footnote_bindings.json"
+                            for change in out["result"]["diff"]["changes"]))
+
+    def test_rollback_removes_binding_created_after_snapshot(self):
+        self.rollback_after_format_failure(existing=False)
+
+    def test_rollback_restores_existing_binding_file(self):
+        self.rollback_after_format_failure(existing=True)
+
+
+class FootnoteRebuildStrategyTest(AgentLoopTestBase):
+    """footnote_high_confidence_bind 只有在旧文件存在结构硬失效时才规划 rebuild。"""
+
+    def make_drift_book(self):
+        popo = [
+            {"id": 1, "page": 1, "type": "text", "level": -1,
+             "content": "正文 $^{①}$，第二个引用 $^{②}$。"},
+            {"id": 10, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "① 第一条注文"},
+            {"id": 11, "page": 1, "type": "page_footnote", "level": -1,
+             "content": "② 第二条注文"},
+            {"id": 2, "page": 2, "type": "text", "level": -1,
+             "content": "漂移后的块 $^{③}$。"},
+            {"id": 12, "page": 2, "type": "page_footnote", "level": -1,
+             "content": "③ 第三条注文"},
+        ]
+        return _make_book(self.root, popo, [], ["第一页", "第二页"], [])
+
+    def _row(self, block_id, marker, note_id, confidence, detail):
+        return {"marker_block_id": block_id, "page": 1, "marker": marker,
+                "note_block_id": note_id, "confidence": confidence,
+                "evidence": {"kind": "same_page", "detail": detail}}
+
+    def legacy_with_drift(self):
+        """块 2 旧行是 ① → 12，块内容漂移后只剩 ③：marker_not_in_block。"""
+        return {"version": 1, "book": "book",
+                "bindings": [
+                    self._row(1, "①", 10, "high", "同页 p1"),
+                    self._row(1, "②", 11, "medium", "编号对应"),
+                    self._row(2, "①", 12, "medium", "已漂移的旧行"),
+                ],
+                "unbound": [], "notes_unreferenced": []}
+
+    def legacy_all_valid(self):
+        return {"version": 1, "book": "book",
+                "bindings": [self._row(1, "①", 10, "high", "同页 p1")],
+                "unbound": [], "notes_unreferenced": []}
+
+    def case_footnotes(self):
+        return {"case_id": "footnote-rebuild", "kind": "footnote_high_confidence_bind",
+                "params": {"batch_size": 10}, "render": False,
+                "content_check": False, "refresh_exports": False}
+
+    def test_preview_plans_rebuild_only_when_structural_invalid(self):
+        work, pdf = self.make_drift_book()
+        _write_json(work / "footnote_bindings.json", self.legacy_with_drift())
+        before = (work / "footnote_bindings.json").read_bytes()
+        ctx = self.ctx_for(work, pdf)
+        out = run_case(ctx, self.case_footnotes(), apply=False)
+        self.assertEqual(out["status"], "preview_ready", out)
+        plan = out["result"]["plan"][0]
+        self.assertEqual(plan["tool"], "footnote_bind")
+        self.assertTrue(plan["params"].get("rebuild_invalid"))
+        self.assertEqual(out["result"]["previews"][0]["params"]["dry_run"], True)
+        bindings = plan["params"]["bindings"]
+        self.assertEqual([(item["marker_block_id"], item["marker"])
+                          for item in bindings], [(2, "③")])
+        self.assertTrue(all(item["confidence"] == "high" for item in bindings))
+        self.assertEqual((work / "footnote_bindings.json").read_bytes(), before)
+        self.assertFalse((self.root / "run" / "backups").exists())
+
+    def test_no_structural_invalid_plans_plain_append(self):
+        work, pdf = self.make_drift_book()
+        _write_json(work / "footnote_bindings.json", self.legacy_all_valid())
+        before = (work / "footnote_bindings.json").read_bytes()
+        ctx = self.ctx_for(work, pdf)
+        out = run_case(ctx, self.case_footnotes(), apply=False)
+        self.assertEqual(out["status"], "preview_ready", out)
+        params = out["result"]["plan"][0]["params"]
+        self.assertFalse(params.get("rebuild_invalid"))
+        self.assertEqual(len(params["bindings"]), 2)  # ② / ③ 各自唯一 high
+        self.assertEqual((work / "footnote_bindings.json").read_bytes(), before)
+
+    def test_apply_archives_drift_and_preserves_valid_rows(self):
+        work, pdf = self.make_drift_book()
+        _write_json(work / "footnote_bindings.json", self.legacy_with_drift())
+        ctx = self.ctx_for(work, pdf)
+        out = run_case(ctx, self.case_footnotes(), apply=True)
+        self.assertEqual(out["status"], "applied", out)
+        document = json.loads(
+            (work / "footnote_bindings.json").read_text(encoding="utf-8"))
+        keys = {(item["marker_block_id"], item["marker"])
+                for item in document["bindings"]}
+        self.assertEqual(keys, {(1, "①"), (1, "②"), (2, "③")})
+        log = document["rebuild_log"]
+        self.assertEqual(len(log), 1)
+        archived = log[0]["removed"]
+        self.assertEqual([(item["binding"]["marker_block_id"],
+                           item["binding"]["marker"]) for item in archived],
+                         [(2, "①")])
+        self.assertEqual(archived[0]["invalid_reason"],
+                         "binding_marker_not_in_block")
+        self.assertEqual(archived[0]["status"], "pending")
+        backups = self.root / "run" / "backups"
+        self.assertTrue(backups.is_dir())
+        self.assertTrue(any((path / "footnote_bindings.json").is_file()
+                            for path in backups.iterdir() if path.is_dir()))
+
+    def test_weak_candidates_do_not_touch_stale_rows(self):
+        from bca_agent import strategies
+        from bca_agent.strategies import get_strategy
+        work, pdf = self.make_drift_book()
+        _write_json(work / "footnote_bindings.json", self.legacy_with_drift())
+        before = (work / "footnote_bindings.json").read_bytes()
+        ctx = self.ctx_for(work, pdf)
+        real_call = strategies.call_tool
+
+        def fake_call(tool, params, call_ctx):
+            if tool == "footnote_candidates":
+                return {"ok": True, "truncated": False, "markers": [
+                    {"marker_block_id": 2, "page": 2, "marker": "③",
+                     "candidates": [{"note_block_id": 12, "note_kind": "page_footnote",
+                                     "confidence": "low",
+                                     "evidence": [{"kind": "same_page",
+                                                   "detail": "需页图"}]}]}]}
+            return real_call(tool, params, call_ctx)
+
+        with mock.patch.object(strategies, "call_tool", side_effect=fake_call):
+            detection = get_strategy("footnote_high_confidence_bind").detect(
+                ctx, self.case_footnotes(), {})
+        self.assertEqual(detection["status"], "escalate")
+        self.assertEqual((work / "footnote_bindings.json").read_bytes(), before)
+        self.assertFalse((self.root / "run" / "backups").exists())
+
+    def test_loop_rollback_restores_legacy_bindings_after_failure(self):
+        work, pdf = self.make_drift_book()
+        (work / "md").mkdir()
+        _write_json(work / "footnote_bindings.json", self.legacy_with_drift())
+        before = (work / "footnote_bindings.json").read_bytes()
+        ctx = self.ctx_for(work, pdf)
+        real_call = loop_module.call_tool
+
+        def fake_call(tool, params, call_ctx):
+            if tool == "check_format_consistency":
+                return {"ok": True, "consistent": False,
+                        "formats": {}, "cover": {"consistent": True},
+                        "footnotes": {"md": {"missing_total": 1}}}
+            return real_call(tool, params, call_ctx)
+
+        with mock.patch.object(loop_module, "call_tool", side_effect=fake_call):
+            out = run_case(ctx, self.case_footnotes(), apply=True)
+        self.assertEqual(out["status"], "escalate", out)
+        rollback = out["result"]["rollback"]
+        self.assertTrue(rollback["ok"], rollback)
+        self.assertIn("footnote_bindings.json", rollback["restored"])
+        self.assertEqual((work / "footnote_bindings.json").read_bytes(), before)
 
 
 if __name__ == "__main__":

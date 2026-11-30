@@ -136,6 +136,8 @@ close_chars = {
 }
 
 termination_pattern = "[" + re.escape("".join(termination_chars)) + "]"
+_TERMINAL_NOTE_SUP_END = re.compile(
+    r'[。！？!?．.]\s*(?:\$\^\{\d{1,3}\}\$|<sup>\d{1,3}</sup>)\s*$')
 
 
 def get_tail_sentence(text):
@@ -208,6 +210,8 @@ def merge_rules(str1, str2):
         return False
 
     str1_trimmed = str1.strip()
+    if _TERMINAL_NOTE_SUP_END.search(str1_trimmed):
+        return False
     if str1_trimmed and str1_trimmed[-1] in termination_chars:
         return False
     if len(str1_trimmed) > 1 and str1_trimmed[-1] in close_chars and str1_trimmed[-2] in termination_chars:
@@ -228,10 +232,54 @@ def merge_rules(str1, str2):
     return True
 
 
-def filter_contd(blocks):
-    """Filter input for Text Truncation Analysis"""
+def independent_text_between(blocks, source_index, target_index, contd_targets=None):
+    """返回正向 contd 区间内未并入同一续写链的独立正文或真实标题块 id。"""
+    if not isinstance(source_index, int) or isinstance(source_index, bool):
+        return []
+    if not isinstance(target_index, int) or isinstance(target_index, bool):
+        return []
+    if source_index < 0 or target_index >= len(blocks) or source_index >= target_index:
+        return []
+    if contd_targets is None:
+        contd_targets = {
+            block.get("contd") for block in blocks
+            if isinstance(block, dict)
+            and isinstance(block.get("contd"), int)
+            and not isinstance(block.get("contd"), bool)
+            and block.get("contd") >= 0
+        }
+    blockers = []
+    for block in blocks[source_index + 1:target_index]:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type", "text")
+        if block_type not in ("text", "list_item", "title"):
+            continue
+        content = block.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if block.get("id") in contd_targets:
+            continue
+        if block_type == "title":
+            level = block.get("level")
+            level_known = isinstance(level, int) and not isinstance(level, bool) and level > 0
+            if not level_known:
+                level = block.get("title_level")
+                if not isinstance(level, int) or isinstance(level, bool) or level <= 0:
+                    continue
+                if block.get("source_label") not in ("title", "text"):
+                    continue
+                if not any(
+                    character.isalpha() or (character.isascii() and character.isdigit())
+                    for character in content
+                ):
+                    continue
+        blockers.append(block.get("id"))
+    return blockers
+
+
+def _contd_candidate_pairs(blocks):
     potential_idx = []
-    judge_blocks = []
     valid_pairs = {}
     for i, block in enumerate(blocks):
         if block["type"] in ["text", "list_item"]:
@@ -245,6 +293,13 @@ def filter_contd(blocks):
                         potential_idx.append(pos)
                     valid_pairs[i] = pos
                     break
+    return potential_idx, valid_pairs
+
+
+def filter_contd(blocks):
+    """Filter input for Text Truncation Analysis"""
+    potential_idx, _valid_pairs = _contd_candidate_pairs(blocks)
+    judge_blocks = []
 
     for i in potential_idx:
         text = blocks[i]['content']

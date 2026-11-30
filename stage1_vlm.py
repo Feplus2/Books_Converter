@@ -4,6 +4,9 @@
 - 转写/结构/脚注主力模型 GLM-5.3-Flash @ thinking low（脚注 A 案 JSON 直接配对）；
 - 图片提取：转写模型出粗框（同 key，零额外配置）+ raster_snap 连通域
   光栅重裁收边（T4b 实测 meanIoU 0.883、IoU≥0.8 比例 95.2%）；
+  空框且唯一整页原生图像的下半页有手稿题注、题注上方无正文时按 PDF 原生图裁切，
+  题注下方正文未覆盖，另列挂账；
+  `plate_evidence.crop_source=pdf_native_manuscript`；其余失败仍不动作；
 - 上页尾部 300 字符 <context_only> 注入（零续写污染实测）；
 - 目录页就地提取、简目详目去重、层级提示注入后续页（形状栈：同级同类同 level）；
 - SQLite 状态库逐页事务提交，断点续跑；页失败方向=不动作（留空+记录，
@@ -197,6 +200,33 @@ def _needs_image_extract(pj: dict, images_dir) -> bool:
         if not ip or not (_P(images_dir) / _P(str(ip)).name).exists():
             return True
     return False
+
+
+def _box_iou(left, right):
+    def normalize(box):
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            return None
+        try:
+            vals = [float(value) for value in box]
+        except (TypeError, ValueError):
+            return None
+        if any(value < 0 or value > 1200 for value in vals):
+            return None
+        if all(abs(value) <= 1.001 for value in vals):
+            vals = [value * 1000 for value in vals]
+        if vals[2] <= vals[0] or vals[3] <= vals[1]:
+            return None
+        return vals
+
+    left, right = normalize(left), normalize(right)
+    if left is None or right is None:
+        return 1.0
+    x1, y1 = max(left[0], right[0]), max(left[1], right[1])
+    x2, y2 = min(left[2], right[2]), min(left[3], right[3])
+    intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    left_area = (left[2] - left[0]) * (left[3] - left[1])
+    right_area = (right[2] - right[0]) * (right[3] - right[1])
+    return intersection / max(left_area + right_area - intersection, 1e-9)
 
 
 def _head_candidates(pages_json: dict[int, dict], toc_entries: list) -> set:
@@ -776,7 +806,13 @@ class VlmProvider:
         if bbox_client:
             for p in sorted(pages_json):
                 pj = pages_json[p]
-                if not pj.get("has_image") or not _needs_image_extract(pj, images_dir):
+                if not _needs_image_extract(pj, images_dir):
+                    if not pj.get("plate_evidence"):
+                        pj["plate_evidence"] = self._cached_plate_evidence(
+                            pdf_path, p, pj, images_dir)
+                    db.save_page(p, "ok", pj, len(pj.get("blocks", [])),
+                                 len(pj.get("footnotes", [])),
+                                 bool(pj.get("has_image")), "", None)
                     continue
                 _report(f"图片定位 第 {p} 页", None)
                 n_images += self._extract_images(pdf_path, p, pj,
@@ -784,9 +820,11 @@ class VlmProvider:
                 # img_path/bbox/降级结果回写 db：续跑回填与 content_list 重建都
                 # 以 db 为唯一事实源，只进内存会让 image 块在重建时全丢
                 # （2026-09-17 五书重放事故，图块归零）
-                db.save_page(p, "ok", pj, len(pj.get("blocks", [])),
+                status = "error" if pj.get("image_error") else "ok"
+                db.save_page(p, status, pj, len(pj.get("blocks", [])),
                              len(pj.get("footnotes", [])),
-                             bool(pj.get("has_image")), "", None)
+                             bool(pj.get("has_image")),
+                             str(pj.get("image_error") or ""), None)
 
         # ---- 汇总为 content_list 契约 ----
         toc_pages = _toc_region_pages(pages_json)
@@ -795,12 +833,23 @@ class VlmProvider:
         if n_dropped:
             logger.info(f"  章首 mini-TOC 丢弃 {n_dropped} 行（下游有真标题，零信息损失）")
         content_list = self._to_content_list(pages_json, toc_entries, toc_pages)
+        if bbox_client:
+            referenced = set()
+            for pj in pages_json.values():
+                for block in pj.get("blocks", []):
+                    if block.get("t") != "image" or not block.get("img_path"):
+                        continue
+                    if (images_dir / Path(str(block["img_path"])).name).is_file():
+                        referenced.add(str(block["img_path"]))
+            n_images = len(referenced)
         md = self._to_markdown(pages_json)
         (out_dir / f"{stem}_content_list.json").write_text(
             json.dumps(content_list, ensure_ascii=False, indent=2), encoding="utf-8")
         (out_dir / f"{stem}.md").write_text(md, encoding="utf-8")
 
         failed = db.failed_pages()
+        evidence = [item for pj in pages_json.values()
+                    for item in pj.get("plate_evidence") or []]
         meta = {
             "provider": self.name,
             "model": text_client.model, "reasoning": text_client.reasoning,
@@ -810,6 +859,11 @@ class VlmProvider:
             "failed_pages": failed,
             "toc_entries": len(json.loads(db.get("toc_entries") or "[]")),
             "images": n_images,
+            "images_pending_review": sum(
+                item.get("status") == "pending_review" for item in evidence),
+            "images_pending_evidence": sum(
+                item.get("status") == "pending_evidence" for item in evidence),
+            "plate_evidence": evidence,
             "content_blocks": len(content_list),
             "wall_s": round(time.time() - t_start, 1),
             "images_dir": str(images_dir),
@@ -848,21 +902,109 @@ class VlmProvider:
                 boxes.append([float(v) for v in b])
         return boxes
 
+    @staticmethod
+    def _native_manuscript_box(page, img_blocks):
+        if len(img_blocks) != 1:
+            return None
+        caption = img_blocks[0][1].get("caption") or ""
+        terms = ("manuscript", "书页", "書頁")
+        if not any(term in caption.lower() for term in terms):
+            return None
+        caption_lines = []
+        body_lines = []
+        for block in page.get_text("dict")["blocks"]:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                text = "".join(span.get("text", "") for span in line.get("spans", []))
+                if any(term in text.lower() for term in terms):
+                    caption_lines.append(line)
+        if not caption_lines:
+            return None
+        caption_top = min(line["bbox"][1] for line in caption_lines)
+        for block in page.get_text("dict")["blocks"]:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                text = "".join(span.get("text", "") for span in line.get("spans", []))
+                if line["bbox"][1] < caption_top - 1 and text.strip():
+                    body_lines.append(line)
+        if body_lines:
+            return None
+        images = page.get_image_info(xrefs=True)
+        if len(images) != 1 or images[0]["bbox"] != tuple(page.rect):
+            return None
+        ratio = caption_top / page.rect.height
+        if not 0.5 <= ratio < 0.98:
+            return None
+        return [0.0, 0.0, 1000.0, ratio * 1000]
+
+    def _cached_plate_evidence(self, pdf_path, p, pj, images_dir):
+        existing = pj.get("plate_evidence")
+        if existing is not None:
+            return existing
+        import hashlib
+        evidence = []
+        for index, block in enumerate(pj.get("blocks", [])):
+            if block.get("t") != "image" or not block.get("img_path"):
+                continue
+            path = Path(images_dir) / Path(str(block["img_path"])).name
+            if not path.is_file():
+                continue
+            evidence.append({
+                "status": "pending_review", "reason": "cached_pairing_unverified",
+                "page": p + 1, "source_pdf": str(Path(pdf_path).resolve()),
+                "source_model": None,
+                "source_blocks": [{"block_index": index,
+                                   "caption": block.get("caption") or "",
+                                   "bbox": block.get("bbox")}],
+                "img_path": block["img_path"], "bbox": block.get("bbox"),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "review": {"human": False, "model": False},
+            })
+        return evidence or None
+
     def _extract_images(self, pdf_path: str, p: int, pj: dict,
                         bbox_client: VlmClient, images_dir: Path,
                         crop_dpi: int) -> int:
         import fitz
+        import hashlib
+        import copy
 
-        img_blocks = [b for b in pj.get("blocks", []) if b.get("t") == "image"]
+        img_blocks = [(index, block) for index, block in enumerate(pj.get("blocks", []))
+                      if block.get("t") == "image"]
+        source_boxes = {index: copy.deepcopy(block.get("bbox"))
+                        for index, block in img_blocks}
+        source_model = getattr(bbox_client, "model", None)
+        evidence = []
+
+        def source_record(members):
+            return [{"block_index": index,
+                     "caption": block.get("caption") or "",
+                     "bbox": source_boxes.get(index)} for index, block in members]
+
+        def pending(members, reason, box=None):
+            evidence.append({
+                "status": "pending_evidence", "reason": reason,
+                "page": p + 1, "source_pdf": str(Path(pdf_path).resolve()),
+                "source_model": source_model, "source_blocks": source_record(members),
+                "img_path": None, "bbox": list(box) if box else None, "sha256": None,
+            })
+
         try:
             with fitz.open(pdf_path) as doc:
                 page = doc[p]
                 low_png = page.get_pixmap(dpi=150).tobytes("png")
+                crop_source = "model_bbox"
                 boxes = self._detect_boxes(bbox_client, low_png)
+                if not boxes:
+                    native_box = self._native_manuscript_box(page, img_blocks)
+                    if native_box is not None:
+                        boxes = [native_box]
+                        crop_source = "pdf_native_manuscript"
                 if not boxes:
                     raise ValueError("bbox 定位失败/为空")
 
-                # 光栅重裁：多图重叠合并 → 连通域吸附（粗框为种子，纯规则，失败回退原框）
                 from io import BytesIO
                 from PIL import Image
                 from raster_snap import merge_overlaps, snap_box_cc
@@ -873,40 +1015,108 @@ class VlmProvider:
                     raise ValueError("bbox 全部退化")
                 boxes = merge_overlaps(boxes)
                 boxes = [snap_box_cc(page_img, b) for b in boxes]
-                boxes = _reading_order(boxes)  # 行感知阅读序（同行多图防 y 噪声翻转）
+                boxes = _reading_order(boxes)
+
+                # 吸附后可能得到相同框：合并同一图像的 caption，但不合并不同区域。
+                groups = []
+                by_box = {}
+                for index, box in enumerate(boxes):
+                    key = tuple(round(value, 4) for value in box)
+                    if key not in by_box:
+                        by_box[key] = len(groups)
+                        groups.append({"bbox": list(box), "sources": []})
+                    groups[by_box[key]]["sources"].append(index)
 
                 images_dir.mkdir(parents=True, exist_ok=True)
-                rect = page.rect  # PDF points
+                rect = page.rect
                 n_saved = 0
-                for i, b in enumerate(boxes):
+                assigned = set()
+                merged_block_ids = set()
+                used_names = set()
+                for i, group in enumerate(groups):
+                    b = group["bbox"]
+                    members = [img_blocks[source] for source in group["sources"]
+                               if source < len(img_blocks)]
+                    if not members:
+                        pending([], "image_without_source_block", b)
+                        continue
                     pad = 0.01
                     x1 = max(0.0, (b[0] / 1000 - pad)) * rect.width
                     y1 = max(0.0, (b[1] / 1000 - pad)) * rect.height
                     x2 = min(1.0, (b[2] / 1000 + pad)) * rect.width
                     y2 = min(1.0, (b[3] / 1000 + pad)) * rect.height
                     if x2 - x1 < 10 or y2 - y1 < 10:
+                        pending(members, "degenerate_crop", b)
                         continue
                     clip = fitz.Rect(x1, y1, x2, y2)
                     pix = page.get_pixmap(dpi=crop_dpi, clip=clip)
                     name = f"p{p:04d}_{i}.png"
-                    (images_dir / name).write_bytes(pix.tobytes("png"))
-                    # 与 caption 块按序配对
-                    blk = img_blocks[i] if i < len(img_blocks) else None
-                    if blk is not None:
-                        blk["img_path"] = f"images/{name}"
-                        blk["bbox"] = [round(v, 1) for v in b]
+                    png = pix.tobytes("png")
+                    (images_dir / name).write_bytes(png)
+                    primary = members[0][1]
+                    captions = []
+                    for _index, block in members:
+                        caption = (block.get("caption") or "").strip()
+                        if caption and caption not in captions:
+                            captions.append(caption)
+                    primary["img_path"] = f"images/{name}"
+                    primary.pop("image_error", None)
+                    primary.pop("stale_img_path", None)
+                    primary["bbox"] = [round(v, 1) for v in b]
+                    primary["crop_bbox"] = [round(v, 1) for v in b]
+                    if captions:
+                        primary["captions"] = captions
+                    else:
+                        primary.pop("captions", None)
+                    assigned.update(index for index, _block in members)
+                    merged_block_ids.update(index for index, _block in members[1:])
+                    used_names.add(name)
+                    status, reason = "pending_review", None
+                    if any(_box_iou(source_boxes[index], b) <= 0.0
+                           for index, _block in members):
+                        status, reason = "pending_evidence", "pairing_geometry_mismatch"
+                    evidence.append({
+                        "status": status, "reason": reason, "page": p + 1,
+                        "source_pdf": str(Path(pdf_path).resolve()),
+                        "source_model": source_model,
+                        "crop_source": crop_source,
+                        "source_blocks": source_record(members),
+                        "img_path": f"images/{name}",
+                        "bbox": [round(v, 1) for v in b],
+                        "sha256": hashlib.sha256(png).hexdigest(),
+                        "review": {"human": False, "model": False},
+                    })
                     n_saved += 1
-                # caption 块多于实际图：多余的降级为文字占位
-                for b in img_blocks[n_saved:]:
-                    b["t"] = "text"
-                    b["text"] = f"[插图{('：' + b['caption']) if b.get('caption') else ''}]"
+                for block_index, block in img_blocks:
+                    if block_index not in assigned:
+                        pending([(block_index, block)], "caption_without_box")
+                pj["blocks"] = [block for index, block in enumerate(pj["blocks"])
+                                if index not in merged_block_ids]
+                pj["plate_evidence"] = evidence
+                if n_saved:
+                    removed = []
+                    for path in images_dir.glob(f"p{p:04d}_*.png"):
+                        if path.name not in used_names:
+                            path.unlink()
+                            removed.append(path.name)
+                    pj["image_artifact_cleanup"] = {
+                        "referenced": sorted(used_names), "removed": removed,
+                    }
+                pj["has_image"] = bool(n_saved)
+                if n_saved and not any(block.get("image_error")
+                                       for block in pj["blocks"]):
+                    pj.pop("image_error", None)
                 return n_saved
         except Exception as e:
             logger.warning(f"  第 {p} 页图片提取失败，降级为文字占位（不丢内容）: {e}")
-            for b in pj.get("blocks", []):
-                if b.get("t") == "image":
-                    b["t"] = "text"
-                    b["text"] = f"[插图{('：' + b['caption']) if b.get('caption') else ''}]"
+            for _index, block in img_blocks:
+                block["stale_img_path"] = block.pop("img_path", None)
+                block["t"] = "image"
+                block["text"] = f"[插图{('：' + block['caption']) if block.get('caption') else ''}]"
+                block["image_error"] = str(e)
+            pending(img_blocks, "image_extraction_failed")
+            pj["plate_evidence"] = evidence
+            pj["image_error"] = str(e)
             pj["has_image"] = False
             return 0
 
@@ -978,8 +1188,13 @@ class VlmProvider:
                                         "bbox": bbox, "page_idx": p})
                 elif t == "image" and b.get("img_path"):
                     cap = (b.get("caption") or "").strip()
+                    captions = b.get("captions")
+                    if not isinstance(captions, list):
+                        captions = [cap] if cap else []
+                    captions = [item.strip() for item in captions
+                                if isinstance(item, str) and item.strip()]
                     out.append({"type": "image", "img_path": b["img_path"],
-                                "image_caption": [cap] if cap else [],
+                                "image_caption": captions or ([cap] if cap else []),
                                 "image_footnote": [],
                                 "bbox": bbox, "page_idx": p})
                 elif t == "table":
@@ -1050,7 +1265,10 @@ class VlmProvider:
                     page = b.get("page")
                     parts.append(f"- {b['text'].strip()}{f' … {page}' if page is not None else ''}")
                 elif t == "image" and b.get("img_path"):
-                    parts.append(f"\n![{b.get('caption') or ''}]({b['img_path']})\n")
+                    captions = b.get("captions")
+                    if not isinstance(captions, list):
+                        captions = [b.get("caption") or ""]
+                    parts.append(f"\n![{' / '.join(captions)}]({b['img_path']})\n")
                 else:
                     parts.append(b.get("text", "").strip())
             for f in pj.get("footnotes", []):

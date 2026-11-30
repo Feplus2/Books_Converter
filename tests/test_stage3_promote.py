@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from stage3_epub import promote_lone_display_math
+from stage3_epub import promote_lone_display_math, _mathmlify
 
 _MATH = '<math alttext="{alt}" display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi>x</mi></mrow></math>'
 _LONG = r"\int \mathrm{e}^{ax}\sin^n bx\mathrm{d}x = \frac{1}{a^2 + b^2n^2}\mathrm{e}^{ax}\sin^{n-1}bx"
@@ -83,6 +83,41 @@ class PromoteLoneDisplayMathTest(unittest.TestCase):
         self.assertIn('display="block"', out)
         # 前段短公式不得被升格
         self.assertIn('alttext="f(x)" display="inline"', out)
+
+
+class CurrencyMathBoundaryTest(unittest.TestCase):
+    def test_two_money_amounts_with_prose_remain_literal(self):
+        for text in ["over $150,000 in income, or households of more than $350,000 in wealth",
+                     "$89.8 billion in 2011, compared to the $7.5 billion net worth",
+                     "U.S.A. $23.00 Canada $28.95",
+                     "HK$138 / NT$620",
+                     "from $1.2 million to $2.5 million to $3 million"]:
+            with self.subTest(text=text):
+                self.assertEqual(_mathmlify(text), text)
+
+    def test_real_math_next_to_digits_still_converts(self):
+        for text in ["$2x+3$4", "$2 x$3", r"$2\text{ dollars}$3", "$1$2", "$$2 and 3$$4", "US$2+HK$3",
+                     "$2 &lt; x$3", "$2 &amp; x$3"]:
+            with self.subTest(text=text):
+                self.assertIn('<math', _mathmlify(text))
+
+    def test_standalone_currency_before_note_marker_stays_literal(self):
+        text = "$130 million. $^{59}$"
+        out = _mathmlify(text)
+        self.assertIn("$130 million.", out)
+        self.assertNotIn('alttext="130 million."', out)
+
+    def test_currency_followed_by_note_marker_stays_literal(self):
+        text = "an official salary of $1,600 a month but his family owned assets valued at $130 million. $^{59}$"
+        out = _mathmlify(text)
+        self.assertIn("$1,600 a month", out)
+        self.assertIn("$130 million", out)
+        self.assertNotIn('alttext="1,600', out)
+
+    def test_currency_does_not_disable_other_formulas(self):
+        out = _mathmlify("$5 and $10, then $x+1$ and $$y^2$$")
+        self.assertTrue(out.startswith('$5 and $10,'))
+        self.assertEqual(out.count('<math '), 2)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,59 @@ class TestNoteMathChannel(unittest.TestCase):
         self.assertNotIn("x0x_0", md)
 
 
+class TestHeadingMathChannel(unittest.TestCase):
+    """两本真实书的数学标题不得同时取出可见文本和 annotation 源码。"""
+
+    def test_md_real_book_math_headings_not_duplicated(self):
+        html = (
+            "<h2>第一章 测试</h2>"
+            "<h3>2. 正传动 " + _math("x_{1} + x_{2} > 0", inner="x1+x2&gt;0") + "</h3>"
+            "<h4>5.2 减数分裂将染色体数由 " + _math("2n", inner="2n")
+            + " 减为 " + _math("n", inner="n") + "</h4>"
+        )
+        md = render_unit_md(_unit([html]))
+        self.assertIn("### 2. 正传动 $x_{1} + x_{2} > 0$", md)
+        self.assertIn("#### 5.2 减数分裂将染色体数由 $2n$ 减为 $n$", md)
+        self.assertNotIn("(x1+x2>0)(x_{1}", md)
+        self.assertNotIn("2n2n", md)
+
+    def test_tex_real_book_math_headings_not_duplicated(self):
+        html = (
+            "<h2>第一章 测试</h2>"
+            "<h3>2. 正传动 " + _math("x_{1} + x_{2} > 0", inner="x1+x2&gt;0") + "</h3>"
+            "<h4>5.2 减数分裂将染色体数由 " + _math("2n", inner="2n")
+            + " 减为 " + _math("n", inner="n") + "</h4>"
+        )
+        tex = render_unit_tex(_unit([html]))
+        self.assertIn("2. 正传动 $x_{1} + x_{2} > 0$", tex)
+        self.assertIn("5.2 减数分裂将染色体数由 $2n$ 减为 $n$", tex)
+        self.assertNotIn("(x1+x2>0)(x", tex)
+        self.assertNotIn("2n2n", tex)
+
+    def test_tex_math_heading_keeps_chapter_number_spacing(self):
+        html = "<h2>第一章 测试</h2><h3>第3章 " + _math(r"\Gamma", inner="Γ") + " 函数</h3>"
+        tex = render_unit_tex(_unit([html]))
+        self.assertIn(r"\subsection*{第3章\hspace{0.45em}$\Gamma$ 函数}", tex)
+        self.assertNotIn("Γ\\Gamma", tex)
+
+    def test_plain_heading_event_unchanged(self):
+        from bs4 import BeautifulSoup
+        from stage3_export import _walk
+        events = []
+        _walk(BeautifulSoup("<h3>1.1 纯文本</h3>", "html.parser").h3, events)
+        self.assertEqual(events, [("h", 3, "1.1 纯文本")])
+
+    def test_noteref_heading_event_unchanged(self):
+        from bs4 import BeautifulSoup
+        from stage3_export import _walk
+        events = []
+        html = ('<h3>含注 ' + _math("x_0")
+                + '<a epub:type="noteref" href="#fn_1">①</a></h3>')
+        _walk(BeautifulSoup(html, "html.parser").h3, events)
+        self.assertEqual(events[0][0], "h_inline")
+        self.assertEqual(events[0][1], 3)
+
+
 class TestPureTextNoteByteIdentical(unittest.TestCase):
     """A 的失败方向：纯文本注文输出逐字节不变。"""
 

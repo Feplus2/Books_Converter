@@ -249,6 +249,91 @@ class TestMarkdownLayout(unittest.TestCase):
             self.assertTrue(out[0].read_text(encoding="utf-8").startswith("---\ntitle: 我的书"))
 
 
+class TestParagraphImages(unittest.TestCase):
+    def test_continuation_images_survive_md_and_tex(self):
+        from PIL import Image
+        from stage3_epub import _render_popo_body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Image.new("RGB", (4, 4), "white").save(Path(tmp) / "left.png")
+            Image.new("RGB", (4, 4), "white").save(Path(tmp) / "right.png")
+            blocks = [
+                {"id": 62, "type": "text", "page": 22, "level": -1, "contd": 66,
+                 "content": "因此，秦汉史研究的史料基本上不太依靠所谓的珍本、善本、孤本、稿本这一类的文献，除非专门做版本校勘，而且版本目录学和史学根"},
+                {"id": 63, "type": "image", "asset": "left.png", "content": "",
+                 "page": 23, "level": -1, "contd": -1},
+                {"id": 64, "type": "image", "asset": "right.png", "content": "",
+                 "page": 23, "level": -1, "contd": -1},
+                {"id": 65, "type": "image_caption", "image": 63,
+                 "content": "睡虎地秦简", "page": 23, "level": -1, "contd": -1},
+                {"id": 66, "type": "text", "page": 23, "level": -1, "contd": -1,
+                 "content": "本就是两种学问。秦汉史的新材料主要在于地下的材料。应该说这些年来地下的考古挖掘屡次有很惊人的发现，而且往往是一次发现就相当于以前所有发现的总和。"},
+            ]
+            unit = _render_popo_body(blocks, [], 1, 999, False, "T",
+                                     images_dir=tmp, workdir=tmp)[0]
+        md = render_unit_md(unit)
+        tex = render_unit_tex(unit)
+        for rendered, caption in ((md, "*睡虎地秦简*"),
+                                  (tex, "\\caption*{睡虎地秦简}")):
+            self.assertEqual(rendered.count("left.png"), 1)
+            self.assertEqual(rendered.count("right.png"), 1)
+            self.assertLess(rendered.index("史学根"), rendered.index("left.png"))
+            self.assertLess(rendered.index("left.png"), rendered.index(caption))
+            self.assertLess(rendered.index(caption), rendered.index("right.png"))
+            self.assertLess(rendered.index("right.png"), rendered.index("本就是两种学问"))
+        self.assertEqual(tex.count("睡虎地秦简"), 1)
+
+    def test_inline_image_without_caption_keeps_alt(self):
+        unit = {"kind": "chapter", "title": "章", "subs": [], "parts": [
+            '<p>前文<img src="images/inline.png" alt="替代图题"/>后文</p>',
+            '<img src="images/standalone.png" alt="同文"/>',
+            '<p>其他段落</p><p class="caption"><small>同文</small></p>']}
+        tex = render_unit_tex(unit)
+        self.assertIn("\\caption*{替代图题}", tex)
+        self.assertIn("\\caption*{同文}", tex)
+        self.assertIn("\\begin{center}\\small 同文\\end{center}", tex)
+
+    def test_inline_caption_keeps_noteref_next_to_image(self):
+        unit = {"kind": "chapter", "title": "章", "subs": [], "parts": [
+            '<p>前文<img src="images/inline.png" alt="图①"/>'
+            '<span class="caption"><small>图<a epub:type="noteref" href="#fn_1">'
+            '<sup>①</sup></a></small></span>续文</p>'
+            '<aside class="footnotes"><hr/><p class="footnote" id="fn_1">'
+            '<a href="#fnref_1">①</a> 注文</p></aside>']}
+        md = render_unit_md(unit)
+        tex = render_unit_tex(unit)
+        self.assertIn("*图[^1]*", md)
+        self.assertLess(md.index("inline.png"), md.index("*图[^1]*"))
+        self.assertLess(md.index("*图[^1]*"), md.index("续文"))
+        self.assertNotIn("\\caption*{图①}", tex)
+        caption = "\\begin{center}\\small 图\\footnote{注文}\\end{center}"
+        self.assertIn(caption, tex)
+        self.assertLess(tex.index("inline.png"), tex.index(caption))
+        self.assertLess(tex.index(caption), tex.index("续文"))
+        self.assertEqual(tex.count("\\footnote{注文}"), 1)
+
+    def test_image_split_keeps_inline_math_and_footnote(self):
+        unit = {"kind": "chapter", "title": "章", "subs": [], "parts": [
+            '<p>前文 <math alttext="x^2" display="inline"></math> '
+            '<a epub:type="noteref" href="#fn_1">①</a>'
+            '<img src="images/inline.png" alt="图"/> 后文</p>'
+            '<img src="images/standalone.png" alt="独立图"/>'
+            '<aside class="footnotes"><hr/><p class="footnote" id="fn_1">'
+            '<a href="#fnref_1">①</a> 注文</p></aside>']}
+        md = render_unit_md(unit)
+        tex = render_unit_tex(unit)
+        self.assertEqual(md.count("standalone.png"), 1)
+        self.assertEqual(tex.count("standalone.png"), 1)
+        self.assertIn("$x^2$", md)
+        self.assertIn("$x^2$", tex)
+        self.assertIn("[^1]", md)
+        self.assertIn("[^1]: 注文", md)
+        self.assertIn("\\footnote{注文}", tex)
+        for rendered in (md, tex):
+            self.assertIn("inline.png", rendered)
+            self.assertLess(rendered.index("inline.png"), rendered.index("后文"))
+
+
 _TABLE_MATH_HTML = """
 <h2>第二章 微分</h2>
 <table><thead><tr><th>导数公式</th></tr></thead>
@@ -317,6 +402,13 @@ class TestExportBookLang(unittest.TestCase):
         self.assertEqual([p.name for p in r3["md"]], ["测试书.md"])
         self.assertIn("正文。", r3["md"][0].read_text(encoding="utf-8"))
 
+    def test_en_cjk_fallback_prefers_simplified_chinese_font(self):
+        from stage3_export import _TEX_PREAMBLE_EN, _TEX_PREAMBLE_JA
+        self.assertLess(_TEX_PREAMBLE_EN.index("\\setCJKmainfont{SimSun}"),
+                        _TEX_PREAMBLE_EN.index("\\setCJKmainfont{Yu Gothic}"))
+        self.assertLess(_TEX_PREAMBLE_JA.index("\\setCJKmainfont{Yu Gothic}"),
+                        _TEX_PREAMBLE_JA.index("\\setCJKmainfont{MS Gothic}"))
+
     def test_nested_translations_shape(self):
         # stage4 真实落盘 {"translations": {key: 译文}, "glossary": {...}}；
         # build_units 曾按平铺直读 → 译文导出静默退回原文（病例 061）
@@ -360,6 +452,65 @@ class TestExportBookLang(unittest.TestCase):
         self.assertTrue((Path(td) / "images" / "p0001_0.png").is_file())
         self.assertTrue(all(p.is_file() for f in ("md", "tex") for p in r[f]))
 
+    def test_small_popo_asset_keeps_normalized_width_in_tex(self):
+        from stage3_epub import _render_popo_body
+        td = self._mk_workdir(with_trans=False)
+        (td / "assets").mkdir()
+        (td / "assets" / "logo.png").write_bytes(b"\x89PNG")
+        block = {"id": 10, "type": "image", "asset": "assets/logo.png",
+                 "bbox": [0.486, 0.840, 0.560, 0.880], "page": 3,
+                 "source_id": "t:10", "contd": -1, "level": -1, "image": -1}
+        units = _render_popo_body([block], [], 3, 3, False, "测试书", workdir=str(td))
+        self.assertIn('data-popo-width-frac="0.074000"', units[0]["parts"][0])
+        tex = render_unit_tex(units[0], lang="en")
+        self.assertIn("width=0.074000\\linewidth", tex)
+        self.assertNotIn("width=\\linewidth", tex)
+        self.assertIn("height=0.92\\textheight", tex)
+
+    def test_small_popo_asset_width_survives_caption_deduplication(self):
+        from stage3_epub import _render_popo_body
+        td = self._mk_workdir(with_trans=False)
+        (td / "assets").mkdir()
+        (td / "assets" / "logo.png").write_bytes(b"\x89PNG")
+        blocks = [
+            {"id": 10, "type": "image", "asset": "assets/logo.png",
+             "bbox": [0.486, 0.840, 0.560, 0.880], "page": 3,
+             "source_id": "t:10", "contd": -1, "level": -1, "image": -1},
+            {"id": 11, "type": "image_caption", "content": "社标",
+             "bbox": [0.486, 0.840, 0.560, 0.880], "page": 3,
+             "source_id": "t:11", "contd": -1, "level": -1, "image": 10},
+        ]
+        units = _render_popo_body(blocks, [], 3, 3, False, "测试书", workdir=str(td))
+        tex = render_unit_tex(units[0], lang="en")
+        self.assertIn("width=0.074000\\linewidth", tex)
+        self.assertNotIn("width=\\linewidth", tex)
+
+    def test_large_popo_asset_keeps_full_width_in_tex(self):
+        from stage3_epub import _render_popo_body
+        td = self._mk_workdir(with_trans=False)
+        (td / "assets").mkdir()
+        (td / "assets" / "large.png").write_bytes(b"\x89PNG")
+        block = {"id": 10, "type": "image", "asset": "assets/large.png",
+                 "bbox": [0.1, 0.1, 0.9, 0.9], "page": 3,
+                 "source_id": "t:10", "contd": -1, "level": -1, "image": -1}
+        units = _render_popo_body([block], [], 3, 3, False, "测试书", workdir=str(td))
+        self.assertNotIn("data-popo-width-frac", units[0]["parts"][0])
+        self.assertIn("width=\\linewidth", render_unit_tex(units[0], lang="en"))
+
+    def test_popo_asset_width_ignores_invalid_bbox(self):
+        from stage3_epub import _render_popo_body
+        td = self._mk_workdir(with_trans=False)
+        (td / "assets").mkdir()
+        (td / "assets" / "logo.png").write_bytes(b"\x89PNG")
+        for bbox in ([0.1, 0.1, "bad", 0.2], None, [0.1, 0.1, 0.1, 0.2]):
+            with self.subTest(bbox=bbox):
+                block = {"id": 10, "type": "image", "asset": "assets/logo.png",
+                         "bbox": bbox, "page": 3, "source_id": "t:10",
+                         "contd": -1, "level": -1, "image": -1}
+                units = _render_popo_body([block], [], 3, 3, False, "测试书", workdir=str(td))
+                self.assertNotIn("data-popo-width-frac", units[0]["parts"][0])
+                self.assertIn("width=\\linewidth", render_unit_tex(units[0], lang="en"))
+
     def test_front_back_matter_included(self):
         # 前页（前言 p1 keep）与后页（附录 p3 keep）不丢：md/tex 导出包含
         td = self._mk_workdir(with_trans=False)
@@ -384,6 +535,408 @@ class TestExportBookLang(unittest.TestCase):
         self.assertEqual(titles[-1], "附录")
         self.assertIn("第一章 测试", titles)
         self.assertIn("前言正文。", units[0]["parts"][0])
+
+    def test_english_front_matter_ascii_source_title_survives_md_and_tex(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["front_matter"] = [{"type": "toc", "label": "目录",
+                               "page_start": 1, "page_end": 1, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.append({"id": 90, "type": "text", "content": "CONTENTS",
+                   "level": -1, "title_level": 2, "source_label": "text",
+                   "page": 1, "source_id": "t:90", "contd": -1})
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        unit = build_units(td, use_translations=False, footnote_bindings={})[0]
+        self.assertEqual(unit["title"], "CONTENTS")
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("## CONTENTS", md)
+        self.assertIn("\\chapter*{CONTENTS}", tex)
+        self.assertNotIn("目录", md + tex)
+
+    def test_explicit_index_and_toc_preserve_physical_lines_in_md_and_tex(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["front_matter"] = [{"type": "toc", "label": "目录",
+                               "page_start": 1, "page_end": 1, "keep": True}]
+        st["back_matter"] = [{"type": "index", "label": "索引",
+                              "page_start": 3, "page_end": 3, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.extend([
+            {"id": 90, "type": "title", "content": "CONTENTS", "level": 1,
+             "page": 1, "source_id": "t:90", "contd": -1},
+            {"id": 91, "type": "text", "content": "Acknowledgments\nix",
+             "level": -1, "page": 1, "source_id": "t:91", "contd": -1},
+            {"id": 92, "type": "title", "content": "INDEX", "level": 1,
+             "page": 3, "source_id": "t:92", "contd": -1},
+            {"id": 93, "type": "text", "content": "Acemoglu, Daron, 39\nAdams, John, 66",
+             "level": -1, "page": 3, "source_id": "t:93", "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        units = build_units(td, use_translations=False, footnote_bindings={})
+        for unit, first, second in ((units[0], "Acknowledgments", "ix"),
+                                    (units[-1], "Acemoglu, Daron, 39", "Adams, John, 66")):
+            self.assertTrue(any('class="index-lines"' in part for part in unit["parts"]))
+            md = render_unit_md(unit, lang="en")
+            tex = render_unit_tex(unit, lang="en")
+            self.assertIn(first + "  \n" + second, md)
+            self.assertIn(first + " \\\\\n" + second, tex)
+
+    def test_regular_paragraph_newlines_are_not_promoted(self):
+        unit = {"kind": "chapter", "title": "Chapter",
+                "parts": ["<p>first\nsecond</p>"], "subs": []}
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("first\nsecond", md)
+        self.assertNotIn("first  \nsecond", md)
+        self.assertIn("first\nsecond", tex)
+        self.assertNotIn("first \\\\\nsecond", tex)
+
+    def test_toc_contd_and_preface_merge_behavior_unchanged(self):
+        for matter_type, contd, expected in (("toc", 26, 1), ("toc", 99, 2),
+                                             ("preface", -1, 1)):
+            with self.subTest(matter_type=matter_type, contd=contd):
+                td = self._mk_workdir(with_trans=False)
+                st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+                st["metadata"]["language"] = "en"
+                st["front_matter"] = [{"type": matter_type, "label": "前页",
+                                       "page_start": 1, "page_end": 1, "keep": True}]
+                (Path(td) / "structure.json").write_text(
+                    json.dumps(st, ensure_ascii=False), encoding="utf-8")
+                pb = [
+                    {"id": 25, "type": "text",
+                     "content": "This is a longer unfinished sentence ",
+                     "level": -1, "page": 1, "source_id": "t:25", "contd": contd},
+                    {"id": 26, "type": "text", "content": "continuation",
+                     "level": -1, "page": 1, "source_id": "t:26", "contd": -1},
+                ]
+                (Path(td) / "popo_blocks.json").write_text(
+                    json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+                unit = build_units(td, use_translations=False, footnote_bindings={})[0]
+                paragraphs = [part for part in unit["parts"] if part.startswith("<p")]
+                self.assertEqual(len(paragraphs), expected)
+
+    def test_restored_footer_preserves_boundary_and_contd(self):
+        for source_label, contd, expected in (("footer", -1, 2), ("footer", 21, 1),
+                                             ("text", -1, 1)):
+            with self.subTest(source_label=source_label, contd=contd):
+                td = self._mk_workdir(with_trans=False)
+                st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+                st["metadata"]["language"] = "en"
+                st["front_matter"] = [{"type": "copyright", "label": "Copyright",
+                                       "page_start": 1, "page_end": 2, "keep": True}]
+                (Path(td) / "structure.json").write_text(
+                    json.dumps(st, ensure_ascii=False), encoding="utf-8")
+                pb = [
+                    {"id": 20, "type": "text",
+                     "content": "Princeton University Press ↘ Princeton and Oxford",
+                     "source_label": source_label, "source_id": "t:20", "page": 1,
+                     "level": -1, "contd": contd},
+                    {"id": 21, "type": "text", "content": "Copyright © 2015 by Princeton University Press",
+                     "source_label": "text", "source_id": "t:21", "page": 2,
+                     "level": -1, "contd": -1},
+                ]
+                (Path(td) / "popo_blocks.json").write_text(
+                    json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+                unit = build_units(td, use_translations=False, footnote_bindings={})[0]
+                self.assertEqual(len(unit["parts"]), expected)
+
+    def _back_cover_units(self, matter_type="back_cover", contd=-1):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [{"type": matter_type, "label": "Back Cover",
+                              "page_start": 263, "page_end": 264, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb.extend([
+            {"id": 1889, "type": "text",
+             "content": "FARRAR, STRAUS AND GIROUX\nwww.fsgbooks.com",
+             "bbox": [0.411, 0.867, 0.896, 0.926],
+             "source_label": "text", "source_id": "cover:1885", "page": 263,
+             "level": -1, "contd": contd},
+            {"id": 1890, "type": "text", "content": "praise for call me by your name",
+             "bbox": [0.029, 0.071, 0.516, 0.106],
+             "source_label": "text", "source_id": "cover:2486", "page": 264,
+             "level": -1, "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        return build_units(td, use_translations=False, footnote_bindings={})[-1]
+
+    def test_back_cover_preserves_distinct_text_blocks(self):
+        unit = self._back_cover_units()
+        paragraphs = [part for part in unit["parts"] if part.startswith("<p>")]
+        self.assertEqual(paragraphs, [
+            "<p>FARRAR, STRAUS AND GIROUX\nwww.fsgbooks.com</p>",
+            "<p>praise for call me by your name</p>",
+        ])
+        self.assertIn("www.fsgbooks.com\n\npraise for call me by your name",
+                      render_unit_md(unit, lang="en"))
+        self.assertIn("www.fsgbooks.com\n\npraise for call me by your name",
+                      render_unit_tex(unit, lang="en"))
+
+    def test_back_cover_explicit_contd_still_merges(self):
+        unit = self._back_cover_units(contd=1890)
+        paragraphs = [part for part in unit["parts"] if part.startswith("<p>")]
+        self.assertEqual(len(paragraphs), 1)
+        self.assertIn("praise for call me by your name", paragraphs[0])
+
+    def test_other_back_matter_keeps_cross_page_rule_merge(self):
+        unit = self._back_cover_units(matter_type="afterword")
+        paragraphs = [part for part in unit["parts"] if part.startswith("<p>")]
+        self.assertEqual(len(paragraphs), 1)
+        self.assertIn("www.fsgbooks.com praise for call me by your name", paragraphs[0])
+
+    def test_bibliography_preserves_independent_ref_text_blocks(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [{"type": "bibliography", "label": "参考文献",
+                              "page_start": 318, "page_end": 319, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        source = [
+            ("SELECTED BIBLIOGRAPHY", "text", "title", 1, 318, -1),
+            ("Zeng, Jinghan. “Institutionalization of the Authoritarian Leadership in China: A", "ref_text", "text", -1, 318, 1590),
+            ("Power Succession System with Chinese Characteristics?\" Contemporary Politics 20, no. 3 (2014).", "ref_text", "text", -1, 319, -1),
+            ("——. “What Matters Most in Selecting Top Chinese Leaders.” Journal of Chinese Political Science 18 (2013).", "ref_text", "text", -1, 319, -1),
+            ("Zhang, Jingyi. “Practice-Based Risk Detection.” Mimeo, Shanghai Jiaotong University, 2012.", "ref_text", "text", -1, 319, -1),
+            ("Zhang, Joy Y., and Michael Barr. Green Politics in China: Environmental Governance and State–Society Relations. London: Pluto Press, 2013.", "ref_text", "text", -1, 319, -1),
+            ("Zhang, Lawrence Lok Cheung. “Power for a Price: Office Purchase, Elite Families, and Status Maintenance in Qing China.” Ph.D. dissertation, Harvard University, 2010.", "ref_text", "text", -1, 319, -1),
+            ("Zhang, Lu. “Shichang zhuangui yu fubai moshi de bianqian” [Market Transition and the Changing Forms of Corruption]. Wenhua zongheng, June 2013.", "ref_text", "text", -1, 319, -1),
+            ("Zhang, Shai. “Qiangli kongzhi yu jingshen yueshu: Zhengzhi lunli jiaodu de zhongguo fangfu kunjing yu fangfu lujing” [Controlling by Power and Restraining by Spirit: The Predicament of Preventing Corruption in China and the Way of Preventing Corruption Considered from the Perspective of Political Ethics]. Lilun yu gaige 3 (2013).", "ref_text", "text", -1, 319, -1),
+        ]
+        for offset, (content, source_label, block_type, level, page, contd) in enumerate(source):
+            block = {"id": 1588 + offset, "type": block_type, "content": content,
+                     "level": level, "title_level": 2 if block_type == "text" else None,
+                     "source_label": source_label, "source_id": f"t:{1588 + offset}",
+                     "page": page, "contd": contd}
+            if block_type == "title":
+                block.pop("title_level")
+            pb.append(block)
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        unit = build_units(td, use_translations=False, footnote_bindings={})[-1]
+        paragraphs = [part for part in unit["parts"] if part.startswith("<p>")]
+        self.assertEqual(len(paragraphs), 7)
+        self.assertIn("Zeng, Jinghan", paragraphs[0])
+        self.assertIn("Power Succession System", paragraphs[0])
+        self.assertTrue(paragraphs[1].startswith("<p>——."))
+        self.assertIn("Zhang, Shai", paragraphs[-1])
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("(2014).\n\n——.", md)
+        self.assertIn("(2014).\n\n——.", tex)
+
+    def test_english_front_role_labels_without_source_heading(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["front_matter"] = [
+            {"type": "copyright", "label": "版权页", "page_start": 1, "page_end": 1, "keep": True},
+            {"type": "dedication", "label": "献词", "page_start": 2, "page_end": 2, "keep": True},
+            {"type": "custom", "label": "自定义", "page_start": 3, "page_end": 3, "keep": True},
+        ]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 4, 4
+        for block_id, page, content in ((90, 1, "THE CHINA MODEL"),
+                                        (91, 2, "To my mother"),
+                                        (92, 3, "Unstructured text")):
+            pb.append({"id": block_id, "type": "text", "content": content,
+                       "level": -1, "page": page, "source_id": f"t:{block_id}", "contd": -1})
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        units = build_units(td, use_translations=False, footnote_bindings={})
+        self.assertEqual([u["title"] for u in units[:3]],
+                         ["Copyright", "Dedication", "自定义"])
+        for unit, expected in zip(units[:3], ("Copyright", "Dedication", "自定义")):
+            self.assertIn(f"## {expected}", render_unit_md(unit, lang="en"))
+            self.assertIn(f"\\chapter*{{{expected}}}", render_unit_tex(unit, lang="en"))
+
+    def test_back_matter_source_titles_survive_md_and_tex(self):
+        """后页首个真实标题进入单元后，不得被展示分类 label 覆盖。"""
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [
+            {"type": "bibliography", "label": "参考文献",
+             "page_start": 3, "page_end": 3, "keep": True},
+            {"type": "index", "label": "索引",
+             "page_start": 4, "page_end": 4, "keep": True},
+        ]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.extend([
+            {"id": 90, "type": "title", "content": "SELECTED BIBLIOGRAPHY",
+             "level": 1, "page": 3, "source_id": "t:90", "contd": -1},
+            {"id": 91, "type": "text", "content": "Albritton, Robert B.",
+             "level": -1, "page": 3, "source_id": "t:91", "contd": -1},
+            {"id": 92, "type": "title", "content": "INDEX", "level": 1,
+             "page": 4, "source_id": "t:92", "contd": -1},
+            {"id": 93, "type": "text", "content": "Acemoglu, Daron, 39",
+             "level": -1, "page": 4, "source_id": "t:93", "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        units = build_units(td, use_translations=False, footnote_bindings={})
+        for unit, title, body in zip(units[-2:],
+                                     ("SELECTED BIBLIOGRAPHY", "INDEX"),
+                                     ("Albritton, Robert B.", "Acemoglu, Daron, 39")):
+            self.assertEqual(unit["title"], title)
+            self.assertEqual(unit["title_display"], title)
+            md = render_unit_md(unit, lang="en")
+            tex = render_unit_tex(unit, lang="en")
+            self.assertEqual(md.count(title), 1)
+            self.assertIn(f"## {title}", md)
+            self.assertIn(f"\\chapter*{{{title}}}", tex)
+            self.assertNotIn("参考文献", md + tex)
+            self.assertNotIn("索引", md + tex)
+            self.assertIn(body, md + tex)
+
+    def test_notes_empty_outer_title_survives_md_and_tex(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [{"type": "notes", "label": "注释",
+                              "page_start": 3, "page_end": 4, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.extend([
+            {"id": 90, "type": "title", "content": "NOTES", "level": 1,
+             "page": 3, "source_id": "t:90", "contd": -1},
+            {"id": 91, "type": "title", "content": "Introduction", "level": 1,
+             "page": 3, "source_id": "t:91", "contd": -1},
+            {"id": 92, "type": "page_footnote", "content": "1. Intro note.",
+             "level": -1, "page": 3, "source_id": "t:92", "contd": -1},
+            {"id": 93, "type": "title", "content": "CHAPTER 1", "level": 1,
+             "page": 4, "source_id": "t:93", "contd": -1},
+            {"id": 94, "type": "page_footnote", "content": "1. Chapter note.",
+             "level": -1, "page": 4, "source_id": "t:94", "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        unit = build_units(td, use_translations=False, footnote_bindings={})[-1]
+        self.assertEqual(unit["title"], "NOTES")
+        self.assertEqual(unit["title_display"], "NOTES")
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertEqual(md.count("## NOTES"), 1)
+        self.assertIn("### Introduction", md)
+        self.assertIn("\\chapter*{NOTES}", tex)
+        self.assertNotIn("注释", md + tex)
+        self.assertLess(md.index("Introduction"), md.index("Intro note."))
+        self.assertLess(md.index("Intro note."), md.index("CHAPTER 1"))
+
+    def test_notes_nonempty_outer_title_survives_child_level2(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [{"type": "notes", "label": "注释",
+                              "page_start": 3, "page_end": 4, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.extend([
+            {"id": 90, "type": "title", "content": "NOTES", "level": 1,
+             "page": 3, "source_id": "t:90", "contd": -1},
+            {"id": 91, "type": "title", "content": "Introduction", "level": 2,
+             "page": 3, "source_id": "t:91", "contd": -1},
+            {"id": 92, "type": "page_footnote", "content": "1. Intro note.",
+             "level": -1, "page": 3, "source_id": "t:92", "contd": -1},
+            {"id": 93, "type": "title", "content": "CHAPTER 1", "level": 2,
+             "page": 4, "source_id": "t:93", "contd": -1},
+            {"id": 94, "type": "page_footnote", "content": "1. Chapter note.",
+             "level": -1, "page": 4, "source_id": "t:94", "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        unit = build_units(td, use_translations=False, footnote_bindings={})[-1]
+        self.assertEqual(unit["title"], "NOTES")
+        self.assertEqual(unit["title_display"], "NOTES")
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertEqual(md.count("## NOTES"), 1)
+        self.assertIn("### Introduction", md)
+        self.assertIn("### CHAPTER 1", md)
+        self.assertIn("\\chapter*{NOTES}", tex)
+        self.assertIn("\\subsection*{Introduction}", tex)
+        self.assertNotIn("注释", md + tex)
+        self.assertLess(md.index("Intro note."), md.index("CHAPTER 1"))
+
+    def test_notes_child_level2_without_outer_title_keeps_label(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [{"type": "notes", "label": "注释",
+                              "page_start": 3, "page_end": 3, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.extend([
+            {"id": 90, "type": "title", "content": "Introduction", "level": 2,
+             "page": 3, "source_id": "t:90", "contd": -1},
+            {"id": 91, "type": "page_footnote", "content": "1. Intro note.",
+             "level": -1, "page": 3, "source_id": "t:91", "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        unit = build_units(td, use_translations=False, footnote_bindings={})[-1]
+        self.assertEqual(unit["title"], "注释")
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("## 注释", md)
+        self.assertIn("### Introduction", md)
+        self.assertIn("\\chapter*{注释}", tex)
+        self.assertNotIn("## NOTES", md)
+
+    def test_notes_first_subsection_does_not_replace_label(self):
+        td = self._mk_workdir(with_trans=False)
+        st = json.loads((Path(td) / "structure.json").read_text(encoding="utf-8"))
+        st["metadata"]["language"] = "en"
+        st["back_matter"] = [{"type": "notes", "label": "注释",
+                              "page_start": 3, "page_end": 3, "keep": True}]
+        (Path(td) / "structure.json").write_text(
+            json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        pb = json.loads((Path(td) / "popo_blocks.json").read_text(encoding="utf-8"))
+        pb[0]["page"], pb[1]["page"] = 2, 2
+        pb.extend([
+            {"id": 90, "type": "title", "content": "Introduction", "level": 1,
+             "page": 3, "source_id": "t:90", "contd": -1},
+            {"id": 91, "type": "page_footnote", "content": "1. Intro note.",
+             "level": -1, "page": 3, "source_id": "t:91", "contd": -1},
+        ])
+        (Path(td) / "popo_blocks.json").write_text(
+            json.dumps(pb, ensure_ascii=False), encoding="utf-8")
+        unit = build_units(td, use_translations=False, footnote_bindings={})[-1]
+        self.assertEqual(unit["title"], "注释")
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("## 注释", md)
+        self.assertIn("### Introduction", md)
+        self.assertIn("\\chapter*{注释}", tex)
+        self.assertNotIn("\\chapter*{Introduction}", tex)
 
     def test_no_trans_falls_back_orig(self):
         td = self._mk_workdir(with_trans=False)
@@ -531,8 +1084,8 @@ class TestTexUserReportedFixes(unittest.TestCase):
 class TestTexQuotes(unittest.TestCase):
     """病例 071：TeX 导出英文成对 ASCII 双引号方向（显示层窄守卫）。
 
-    规则：偶数个 ASCII 双引号 → LaTeX 开/闭引号；落单/奇数 → 整串不动作；
-    已存在弯引号、数学区不动；md/EPUB 发射器不受影响。失败方向 = 不动作。
+    规则：纯函数保持旧契约；正文偶数引号交替转换，奇数按明确语境确定方向；
+    英寸等歧义、已存在弯引号、数学区不动；md/EPUB 发射器不受影响。
     """
 
     @staticmethod
@@ -571,15 +1124,15 @@ class TestTexQuotes(unittest.TestCase):
         self.assertIn("``Society Must Be Defended'': lectures", tex)
         self.assertNotIn('"Society', tex)
 
-    def test_body_odd_untouched(self):
+    def test_body_odd_open_quote_uses_open_glyph(self):
         tex = render_unit_tex(self._unit('<p>He said "hello</p>'))
-        self.assertIn('He said "hello', tex)
-        self.assertNotIn("``hello", tex)
+        self.assertIn('He said ``hello', tex)
+        self.assertNotIn('He said "hello', tex)
 
-    def test_body_three_quotes_untouched(self):
+    def test_body_three_quotes_use_context_direction(self):
         tex = render_unit_tex(self._unit('<p>"a" "b</p>'))
-        self.assertIn('"a" "b', tex)
-        self.assertNotIn("``a", tex)
+        self.assertIn("``a'' ``b", tex)
+        self.assertNotIn('"a" "b', tex)
 
     def test_pair_across_math(self):
         # 开口/闭口分属两个文本段、中间是数学占位符 → 跨段共享状态配对
@@ -588,11 +1141,11 @@ class TestTexQuotes(unittest.TestCase):
         self.assertIn("``the value $x$''", tex)
         self.assertNotIn('"the value', tex)
 
-    def test_odd_across_math_untouched(self):
+    def test_odd_across_math_uses_open_glyph(self):
         html = '<p>"the value <math alttext="x" display="inline"></math></p>'
         tex = render_unit_tex(self._unit(html))
-        self.assertIn('"the value $x$', tex)
-        self.assertNotIn("``the", tex)
+        self.assertIn("``the value $x$", tex)
+        self.assertNotIn('"the value', tex)
 
     def test_math_quotes_untouched(self):
         # math 占位符内部不经过文本引号转换
@@ -601,6 +1154,26 @@ class TestTexQuotes(unittest.TestCase):
         tex = render_unit_tex(self._unit(html))
         self.assertIn('$a "b" c$', tex)
         self.assertNotIn("``a", tex)
+
+    def test_real_cross_paragraph_quote_roles_without_merging(self):
+        source = ('Afterward, my father had said, "A very witty man—damn clever too." '
+                  '"Do you really think so, Pro?" Oliver interrupted. "Well, I\'m not sure I agree.')
+        tex = render_unit_tex(self._unit('<p>' + source + '</p><p>hearsed while you were speaking."</p>'))
+        self.assertIn('``A very witty man—damn clever too.\'\'', tex)
+        self.assertIn('``Do you really think so, Pro?\'\'', tex)
+        self.assertIn('``Well, I\'m not sure I agree.', tex)
+        self.assertIn('hearsed while you were speaking.\'\'', tex)
+        self.assertLess(tex.index('``Well,'), tex.index('hearsed while'))
+
+    def test_hyphenated_ocr_fragment_is_not_guessed(self):
+        tex = render_unit_tex(self._unit('<p>"If you look, he\'s re-"hearsed while you were speaking."</p>'))
+        self.assertIn('``If you look, he\'s re-"hearsed while you were speaking.\'\'', tex)
+        self.assertNotIn('re-``hearsed', tex)
+
+    def test_inchlike_odd_quote_untouched(self):
+        tex = render_unit_tex(self._unit('<p>The board is 5" long.</p>'))
+        self.assertIn('The board is 5" long.', tex)
+        self.assertNotIn('5``', tex)
 
     def test_curly_quotes_untouched_in_body(self):
         tex = render_unit_tex(self._unit('<p>“弯引号” 与直引号 "直"</p>'))
@@ -660,6 +1233,25 @@ class TestTexQuotes(unittest.TestCase):
         md = render_unit_md(self._unit('<p>"Society Must Be Defended"</p>'))
         self.assertIn('"Society Must Be Defended"', md)
         self.assertNotIn("`", md)
+
+
+class InlineOrdinalSupExportTest(unittest.TestCase):
+    def test_ordinal_sup_is_preserved_in_md_and_tex(self):
+        unit = {"kind": "chapter", "title": "References",
+                "parts": ["<p>History to 21 <sup>st</sup> Century.</p>"], "subs": []}
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("21<sup>st</sup> Century", md)
+        self.assertIn("21\\textsuperscript{st} Century", tex)
+
+    def test_numeric_sup_display_is_unchanged(self):
+        unit = {"kind": "chapter", "title": "Chapter",
+                "parts": ["<p>A sentence <sup>7</sup> continues.</p>"], "subs": []}
+        md = render_unit_md(unit, lang="en")
+        tex = render_unit_tex(unit, lang="en")
+        self.assertIn("A sentence 7 continues.", md)
+        self.assertIn("A sentence 7 continues.", tex)
+        self.assertNotIn("textsuperscript", md + tex)
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +1354,288 @@ class TestMarkdownHeadingHierarchy(unittest.TestCase):
         self.assertEqual([t for lv, t in _headings(md) if lv == 1], ["同名书"])
         self.assertIn("## 同名书", md)
         self.assertIn("正文。", md)
+
+
+class TestChapterTitleSimilarity(unittest.TestCase):
+    def _units(self, titles):
+        from stage3_epub import _render_popo_body
+        blocks = []
+        for index, title in enumerate(titles):
+            blocks.extend([
+                {"id": index * 2 + 1, "page": index + 1, "type": "title", "level": 1,
+                 "title_level": 1, "content": title, "source_label": "text",
+                 "source_id": f"book:{index * 2}", "bbox": [0.4, 0.1, 0.6, 0.2],
+                 "contd": -1, "image": -1},
+                {"id": index * 2 + 2, "page": index + 1, "type": "text", "level": -1,
+                 "content": f"正文{index + 1}。", "source_label": "text",
+                 "source_id": f"book:{index * 2 + 1}", "bbox": [0.1, 0.3, 0.9, 0.4],
+                 "contd": -1, "image": -1},
+            ])
+        return _render_popo_body(blocks, [], 1, len(titles), False, "Book")
+
+    def test_single_character_title_is_not_absorbed_by_next_chapter(self):
+        units = self._units(["九", "十", "十一"])
+        self.assertEqual([unit["title"] for unit in units], ["九", "十", "十一"])
+        self.assertEqual(units[1]["parts"], ["<p>正文2。</p>"])
+
+    def test_same_single_character_title_still_dedups(self):
+        units = self._units(["十", "十。"])
+        self.assertEqual([unit["title"] for unit in units], ["十。"])
+        self.assertEqual(units[0]["parts"], ["<p>正文1。</p>", "<p>正文2。</p>"])
+
+    def test_longer_near_duplicate_titles_still_dedup(self):
+        units = self._units(["4 Karen's Story", "4. Karen's Story"])
+        self.assertEqual([unit["title"] for unit in units], ["4. Karen's Story"])
+        self.assertEqual(units[0]["parts"], ["<p>正文1。</p>", "<p>正文2。</p>"])
+
+
+class TestChineseTocTitle(unittest.TestCase):
+    def test_build_units_preserves_single_source_heading(self):
+        temporary = tempfile.TemporaryDirectory(prefix="chinese-toc-")
+        self.addCleanup(temporary.cleanup)
+        work = Path(temporary.name)
+        (work / "vlm").mkdir()
+        (work / "structure.json").write_text(json.dumps({
+            "engine": "vlm",
+            "metadata": {"title": "测试书", "language": "zh"},
+            "front_matter": [{"type": "toc", "label": "目录",
+                              "page_start": 1, "page_end": 1, "keep": True}],
+            "body": [], "back_matter": [], "noise_ranges": [],
+            "popo_blocks_file": "popo_blocks.json",
+        }, ensure_ascii=False), encoding="utf-8")
+        (work / "popo_blocks.json").write_text(json.dumps([
+            {"id": 4, "type": "text", "content": "目 录", "title_level": 2,
+             "level": -1, "page": 1, "contd": -1, "source_label": "text",
+             "source_id": "t:0", "bbox": [0.4, 0.1, 0.6, 0.13], "image": -1},
+            {"id": 5, "type": "text", "content": "第一章....1",
+             "level": -1, "page": 1, "contd": -1, "source_label": "text",
+             "source_id": "t:1", "bbox": [0.08, 0.2, 0.9, 0.3], "image": -1},
+        ], ensure_ascii=False), encoding="utf-8")
+        (work / "vlm/x_content_list.json").write_text(json.dumps([
+            {"type": "text", "text": "目 录", "page_idx": 0,
+             "bbox": [0.4, 0.1, 0.6, 0.13]},
+            {"type": "text", "text": "第一章....1", "page_idx": 0,
+             "bbox": [0.08, 0.2, 0.9, 0.3]},
+        ], ensure_ascii=False), encoding="utf-8")
+        units = build_units(work)
+        self.assertEqual(len(units), 1)
+        self.assertEqual(units[0]["title"], "目 录")
+        self.assertTrue(units[0]["parts"][0].startswith("<h2>目 录</h2>"))
+        markdown = render_unit_md(units[0])
+        self.assertIn("## 目 录", markdown)
+        self.assertNotIn("## 目录", markdown)
+        self.assertEqual(markdown.count("目 录"), 1)
+        tex = render_unit_tex(units[0])
+        self.assertNotIn("\\chapter*{目录}", tex)
+        self.assertEqual(tex.count("\\chapter*{"), 1)
+
+
+class TestBodySourceHeaderFilter(unittest.TestCase):
+    def test_original_running_headers_are_not_body_or_chapter_titles(self):
+        from stage3_epub import _render_popo_body
+        blocks = [
+            {"id": 1, "type": "text", "content": "正文上半", "page": 1, "level": -1,
+             "source_label": "text", "source_id": "book:1", "contd": -1, "image": -1},
+            {"id": 2, "type": "text", "content": "规训与惩罚——监狱的诞生", "page": 1, "level": -1,
+             "source_label": "header", "source_id": "book:2", "contd": -1, "image": -1},
+            {"id": 3, "type": "title", "content": "第一部分 | 第一章 犯人的肉体", "page": 1, "level": 2,
+             "source_label": "header", "source_id": "book:3", "contd": -1, "image": -1},
+            {"id": 4, "type": "text", "content": "正文下半", "page": 1, "level": -1,
+             "source_label": "text", "source_id": "book:4", "contd": -1, "image": -1},
+            {"id": 5, "type": "title", "content": "第二章 惩罚的温和方式", "page": 2, "level": 2,
+             "source_label": "title", "source_id": "book:5", "contd": -1, "image": -1},
+            {"id": 6, "type": "text", "content": "后文", "page": 2, "level": -1,
+             "source_label": "text", "source_id": "book:6", "contd": -1, "image": -1},
+        ]
+        units = _render_popo_body(blocks, [], 1, 3, False, "测试书")
+        rendered = repr(units)
+        self.assertNotIn("规训与惩罚——监狱的诞生", rendered)
+        self.assertNotIn("第一部分 | 第一章 犯人的肉体", rendered)
+        self.assertIn("正文上半", rendered)
+        self.assertIn("正文下半", rendered)
+        self.assertIn("第二章 惩罚的温和方式", rendered)
+        self.assertIn("后文", rendered)
+        self.assertFalse(any(unit.get("title") == "第一部分 | 第一章 犯人的肉体" for unit in units))
+
+    def test_anchored_header_titles_are_preserved_in_all_formats(self):
+        from stage3_epub import _render_popo_body
+        from stage3_export import render_unit_md, render_unit_tex
+        examples = [
+            {"id": 281, "page": 36, "type": "title", "level": 1, "level_raw": 1,
+             "content": "第二章 细胞的基本功能", "source_label": "header",
+             "source_id": "shengli:342", "bbox": [0.344, 0.114, 0.599, 0.145],
+             "contd": -1, "image": -1, "_anchored": True},
+            {"id": 2528, "page": 219, "type": "title", "level": 2, "level_raw": 2,
+             "content": "第十六章 猪巨吻棘头虫", "source_label": "header",
+             "source_id": "parasite:3005", "bbox": [0.374, 0.107, 0.601, 0.139],
+             "contd": -1, "image": -1, "_anchored": True},
+        ]
+        for block in examples:
+            with self.subTest(source_id=block["source_id"]):
+                units = _render_popo_body([block], [], block["page"], block["page"],
+                                          False, "测试书")
+                self.assertEqual(len(units), 1)
+                self.assertEqual(units[0]["title"], block["content"])
+                self.assertIn(block["content"], render_unit_md(units[0], lang="zh"))
+                tex = render_unit_tex(units[0], lang="zh")
+                expected_tex = {
+                    "shengli:342": "\\chapter*{第二章\\hspace{0.45em}细胞的基本功能}",
+                    "parasite:3005": "\\chapter*{第十六章\\hspace{0.45em}猪巨吻棘头虫}",
+                }[block["source_id"]]
+                self.assertIn(expected_tex, tex)
+
+    def test_unanchored_header_titles_remain_excluded(self):
+        from stage3_epub import _render_popo_body
+        for anchored in (None, False, 1, "true"):
+            with self.subTest(anchored=anchored):
+                block = {"id": 281, "page": 36, "type": "title", "level": 1,
+                         "level_raw": 1, "content": "第二章 细胞的基本功能",
+                         "source_label": "header", "source_id": "shengli:342",
+                         "bbox": [0.344, 0.114, 0.599, 0.145],
+                         "contd": -1, "image": -1}
+                if anchored is not None:
+                    block["_anchored"] = anchored
+                units = _render_popo_body([block], [], 36, 36, False, "测试书")
+                self.assertNotIn(block["content"], repr(units))
+
+    def test_anchored_header_non_titles_remain_excluded(self):
+        from stage3_epub import _render_popo_body
+        block = {"id": 1, "page": 1, "type": "text", "level": -1,
+                 "content": "普通运行页眉", "source_label": "header",
+                 "source_id": "book:1", "contd": -1, "image": -1,
+                 "_anchored": True}
+        units = _render_popo_body([block], [], 1, 1, False, "测试书")
+        self.assertNotIn("普通运行页眉", repr(units))
+
+
+class TestChapterOrdinalSimilarity(unittest.TestCase):
+    def _render_units(self, titles):
+        from stage3_epub import _render_popo_body
+        blocks = []
+        for index, title in enumerate(titles, 1):
+            blocks.append({"id": index * 2 - 1, "type": "title", "content": title,
+                           "page": index, "level": 1, "source_label": "text",
+                           "source_id": f"book:{index * 2 - 1}", "contd": -1, "image": -1})
+            blocks.append({"id": index * 2, "type": "text", "content": f"正文：{title}",
+                           "page": index, "level": -1, "source_label": "text",
+                           "source_id": f"book:{index * 2}", "contd": -1, "image": -1})
+        with tempfile.TemporaryDirectory() as tmp:
+            return _render_popo_body(blocks, [], 1, 99, False, "测试书", workdir=tmp)
+
+    def test_chinese_round_chapter_numbers_do_not_merge(self):
+        units = self._render_units(["十九", "二十", "二十一", "二十二"])
+        self.assertEqual([unit["title"] for unit in units], ["十九", "二十", "二十一", "二十二"])
+        self.assertIn("正文：二十", units[1]["parts"][0])
+
+    def test_english_round_chapter_numbers_do_not_merge(self):
+        titles = ["CHAPTER NINETEEN", "CHAPTER TWENTY", "CHAPTER TWENTY-ONE", "CHAPTER TWENTY-TWO"]
+        units = self._render_units(titles)
+        self.assertEqual([unit["title"] for unit in units], titles)
+        self.assertIn("正文：CHAPTER TWENTY", units[1]["parts"][0])
+
+    def test_same_chapter_number_duplicates_still_merge(self):
+        for first, second in [("二十", "二十"), ("CHAPTER TWENTY", "CHAPTER TWENTY")]:
+            with self.subTest(first=first, second=second):
+                units = self._render_units([first, second])
+                self.assertEqual([unit["title"] for unit in units], [first])
+                self.assertIn(f"正文：{second}", units[0]["parts"][-1])
+
+    def test_non_chapter_punctuation_duplicate_behavior_unchanged(self):
+        units = self._render_units(["4 Karen's Story", "4. Karen's Story"])
+        self.assertEqual([unit["title"] for unit in units], ["4. Karen's Story"])
+
+
+class TestPopoXmlEscaping(unittest.TestCase):
+    def _render(self, blocks):
+        from stage3_epub import _render_popo_body
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "figure.png").write_bytes(b"placeholder")
+            return _render_popo_body(blocks, [], 1, 999, False, "测试书",
+                                     images_dir=tmp, workdir=tmp)
+
+    def _strict_xml(self, fragment):
+        import xml.etree.ElementTree as ET
+        return ET.fromstring(f'<root xmlns:epub="http://www.idpf.org/2007/ops">{fragment}</root>')
+
+    def test_source_less_than_does_not_break_popo_xml(self):
+        units = self._render([
+            {"id": 1, "type": "title", "content": "Chapter 15", "level": 1,
+             "page": 321, "source_label": "text", "source_id": "openlogic:1",
+             "contd": -1, "image": -1},
+            {"id": 2, "type": "text", "level": -1, "page": 321,
+             "content": "Our induction hypothesis is length m<n is in the set; j,k<n such that one case holds.",
+             "source_label": "text", "source_id": "openlogic:2", "contd": -1, "image": -1},
+        ])
+        fragment = "".join(units[0]["parts"])
+        root = self._strict_xml(fragment)
+        self.assertIn("m<n is in the set; j,k<n", "".join(root.itertext()))
+        self.assertIn("m&lt;n", fragment)
+
+    def test_caption_quotes_do_not_break_popo_xml(self):
+        units = self._render([
+            {"id": 1, "type": "title", "content": "Chapter 16", "level": 1,
+             "page": 873, "source_label": "text", "source_id": "chemistry:1",
+             "contd": -1, "image": -1},
+            {"id": 2, "type": "image", "content": None, "asset": "figure.png",
+             "level": -1, "page": 873, "source_label": "image",
+             "source_id": "chemistry:2", "contd": -1, "image": -1},
+            {"id": 3, "type": "image_caption", "image": 2, "level": -1,
+             "content": '(credit "diamond" photo: modification of work by "Fancy Diamonds"/Flickr)',
+             "page": 873, "source_label": "image", "source_id": "chemistry:3",
+             "contd": -1},
+        ])
+        fragment = "".join(units[0]["parts"])
+        root = self._strict_xml(fragment)
+        image = root.find("img")
+        self.assertIsNotNone(image)
+        self.assertIn('"diamond"', image.attrib["alt"])
+        self.assertIn("&quot;diamond&quot;", fragment)
+
+    def test_legal_inline_markup_and_math_survive_popo_xml_escaping(self):
+        units = self._render([
+            {"id": 1, "type": "title", "content": "Chapter 1", "level": 1,
+             "page": 1, "source_label": "text", "source_id": "book:1",
+             "contd": -1, "image": -1},
+            {"id": 2, "type": "text", "level": -1, "page": 1,
+             "content": "For m<n, H<sub>2</sub>O and 21<sup>st</sup> use $^{st}$ and $x<2$.",
+             "source_label": "text", "source_id": "book:2", "contd": -1, "image": -1},
+        ])
+        fragment = "".join(units[0]["parts"])
+        root = self._strict_xml(fragment)
+        self.assertEqual(fragment.count("<sup>st</sup>"), 2)
+        self.assertEqual(fragment.count("<sub>2</sub>"), 1)
+        self.assertEqual(len(root.findall(".//{http://www.w3.org/1998/Math/MathML}math")), 1)
+        self.assertNotIn("&lt;sup&gt;", fragment)
+        self.assertIn("m&lt;n", fragment)
+
+
+class TestPopoMineruAlgorithmXml(unittest.TestCase):
+    def test_exact_algorithm_container_survives_source_escaping(self):
+        from stage3_epub import _render_popo_body
+        content = ('<div class="mineru-algorithm" style="white-space: pre-wrap; font-family:monospace;">\n'
+                   '1.  $\\varphi \\rightarrow \\psi$  HYP\n'
+                   '2.  $\\psi \\rightarrow \\chi$  HYP\n'
+                   '3.  $\\psi$ 1,2,MP\n'
+                   '</div>')
+        with tempfile.TemporaryDirectory() as tmp:
+            units = _render_popo_body([
+                {"id": 1, "type": "title", "content": "Chapter 12", "level": 1,
+                 "page": 182, "source_label": "text", "source_id": "openlogic:1",
+                 "contd": -1, "image": -1},
+                {"id": 2, "type": "text", "content": content, "source_label": "code",
+                 "source_id": "openlogic:2445", "page": 182, "level": -1,
+                 "contd": -1, "image": -1},
+            ], [], 1, 999, False, "测试书", workdir=tmp)
+        fragment = "".join(units[0]["parts"])
+        root = self._strict_xml(fragment)
+        algorithms = root.findall('.//div[@class="mineru-algorithm"]')
+        self.assertEqual(len(algorithms), 1)
+        self.assertIn("HYP", "".join(algorithms[0].itertext()))
+        self.assertNotIn("&lt;div", fragment)
+
+    def _strict_xml(self, fragment):
+        import xml.etree.ElementTree as ET
+        return ET.fromstring(f'<root xmlns:epub="http://www.idpf.org/2007/ops">{fragment}</root>')
 
 
 if __name__ == "__main__":

@@ -1139,6 +1139,7 @@ class _NavReferenceMatcher:
                     "joined/joined_from 等（按 kind）",
         "counts": "dict{high,medium,low,total}：截断前全量计数",
         "truncated": "bool：findings 是否被 max_findings 截断",
+        "heading_attachments": "{active_sources:[block_id],pending:list}：有效源标签不承担独立nav义务，失效关系不豁免",
         "note": "str：匹配口径 + nav 软失败原因（若有）",
     },
     tags=("structure", "epub", "read"),
@@ -1162,6 +1163,35 @@ def structure_popo_nav_audit(ctx, params):
         nav_entries, nav_note = _collect_nav(ctx, epub_path)
         if nav_note:
             notes.append("nav 软失败（其余来源照常审计）: " + nav_note)
+
+    # A verified lead is represented by its target heading, not an independent
+    # nav obligation. Filter by exact source block identity, never title text or
+    # page alone; mixed/unknown tree nodes retain the original audit behavior.
+    from .heading_attachments import heading_state
+    attachments = heading_state(ctx)
+    attached_ids = attachments["source_ids"]
+    if attached_ids:
+        lead_by_id = {lead["id"]: lead for lead in attachments["by_target"].values()}
+        def attached_node(node):
+            ids = node.get("block_ids")
+            if not isinstance(ids, list) or not ids:
+                return False
+            if all(isinstance(i, int) and not isinstance(i, bool)
+                   and i in attached_ids for i in ids):
+                return True
+            # popo.tree starts a title node with block_ids=[title.id], then
+            # appends its body blocks. Recognize only that exact leading title
+            # identity + page + normalized content; arbitrary mixed nodes stay.
+            lead = lead_by_id.get(ids[0]) if isinstance(ids[0], int) and not isinstance(ids[0], bool) else None
+            return bool(lead and node.get("page") == lead["page"]
+                        and node.get("norm") == normalize_title(lead["content"]))
+        popo_titles = [entry for entry in popo_titles if entry["block_id"] not in attached_ids]
+        tree_nodes = [node for node in tree_nodes if not attached_node(node)]
+        tree_headings = [node for node in tree_headings if not attached_node(node)]
+        tree_phantoms = [(node, why) for node, why in tree_phantoms if not attached_node(node)]
+        notes.append("有效heading_attachments的源标签由目标部/章承载，源块身份/来源字段原样保留")
+    for pending in attachments["pending"]:
+        notes.append("heading_attachment pending: " + pending["reason"])
 
     bag = _FindingBag()
     if "tree" in sources:
@@ -1211,6 +1241,8 @@ def structure_popo_nav_audit(ctx, params):
     if notes:
         note = note + "；" + "；".join(notes)
     return {
+        "heading_attachments": {"active_sources": sorted(attached_ids),
+                                "pending": attachments["pending"]},
         "sources": {
             "tree_nodes": len(tree_nodes),
             "popo_titles": len(popo_titles),

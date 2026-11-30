@@ -6,7 +6,8 @@
 - heading_coverage：印刷目次 ↔ Stage1 text_level ↔ popo title 三方覆盖；竖排/振り仮名/
   拆字合并；toc_entry_without_heading / stage1_heading_lost / title_page_mismatch /
   level_mismatch；page_tolerance；整书页码偏移推断（印刷目录页 vs 扫描页）；cap；
-  软失败（无 structure/toc/popo/Stage1）。
+  heading_label_ocr_suspect：有效附属标签中的字母I/l与阿拉伯数字混排须核源，
+  统一罗马数字序列不误报；软失败（无 structure/toc/popo/Stage1）。
 - latex_glyph：tex/*.log 缺字形按字符聚合；tex/md/epub 文本 U+FFFD/U+FFFF/NUL；
   include_text_formats=false；cap；软失败（无产物）。
 - cover_guard：三格式全缺必须报（check_format "全都没有=一致" 假绿的检查项侧）；
@@ -26,6 +27,7 @@
 
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -536,6 +538,66 @@ class HeadingCoverageSoftFailureTest(unittest.TestCase):
         self.assertIn("popo_blocks 不可读", result["note"])
 
 
+class HeadingLabelOCRTest(unittest.TestCase):
+    source = (REPO_ROOT / "_regress/agent-runs/kimi-generalization-loop-20261112-001"
+              / "default-case299/callme/book/work"
+              / "Call me by your name (Aciman, André) (z-library.sk, 1lib.sk, z-lib.sk)")
+
+    def setUp(self):
+        if not self.source.is_dir():
+            self.skipTest("真实部标题附属样本不存在")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.book = Path(self._tmp.name) / self.source.name
+        self.book.mkdir()
+        for name in ("structure.json", "popo_blocks.json", "stage1_engine.json"):
+            shutil.copy2(self.source / name, self.book / name)
+        shutil.copytree(self.source / "heading_evidence", self.book / "heading_evidence")
+        content_lists = list((self.source / "mineru").glob("*_content_list.json"))
+        self.assertEqual(len(content_lists), 1)
+        (self.book / "mineru").mkdir()
+        shutil.copy2(content_lists[0], self.book / "mineru" / content_lists[0].name)
+        self.ctx = BcaContext(self.book)
+
+    def test_mixed_letter_and_arabic_part_labels_require_source_review(self):
+        before = sha256_of(self.book / "popo_blocks.json")
+        result = call_scan(self.ctx, "heading_coverage")
+        self.assertEqual(sha256_of(self.book / "popo_blocks.json"), before)
+        hits = [candidate for candidate in result["candidates"]
+                if candidate["kind"] == "heading_label_ocr_suspect"]
+        self.assertEqual(len(hits), 1, result["candidates"])
+        self.assertEqual(hits[0]["block_id"], 34)
+        self.assertEqual(hits[0]["text"], "PART I")
+        self.assertEqual(hits[0]["page"], 13)
+        self.assertEqual(hits[0]["severity"], "medium")
+        self.assertEqual(hits[0]["evidence"]["peer_ids"], [454, 1242, 1582])
+        self.assertEqual(hits[0]["evidence"]["peer_labels"], ["PART 2", "PART 3", "PART 4"])
+
+    def test_consistent_roman_part_labels_do_not_create_candidate(self):
+        blocks = json.loads((self.book / "popo_blocks.json").read_text(encoding="utf-8"))
+        for block in blocks:
+            if block["id"] == 454:
+                block["content"] = "PART II"
+            elif block["id"] == 1242:
+                block["content"] = "PART III"
+            elif block["id"] == 1582:
+                block["content"] = "PART IV"
+        write_json(self.book / "popo_blocks.json", blocks)
+        listed = call_tool("popo_list", {"ids": [454, 1242, 1582]}, self.ctx)
+        sha_by_source = {block["source_id"]: block["block_sha256"] for block in listed["blocks"]}
+        structure = json.loads((self.book / "structure.json").read_text(encoding="utf-8"))
+        for attachment in structure["heading_attachments"]:
+            if attachment["source_id"] in sha_by_source:
+                attachment["source_sha256"] = sha_by_source[attachment["source_id"]]
+        write_json(self.book / "structure.json", structure)
+        self.ctx = BcaContext(self.book)
+        from bca.heading_attachments import heading_state
+        self.assertEqual(heading_state(self.ctx)["pending"], [])
+        result = call_scan(self.ctx, "heading_coverage")
+        self.assertFalse([candidate for candidate in result["candidates"]
+                          if candidate["kind"] == "heading_label_ocr_suspect"], result["candidates"])
+
+
 # ---------------------------------------------------------------------------
 # 2. latex_glyph
 # ---------------------------------------------------------------------------
@@ -1000,8 +1062,14 @@ class IzunoCapsAndRealDataTest(unittest.TestCase):
 
     def test_paragraph_continuation_default_cap_covers_book(self):
         result = call_scan(self.ctx, "paragraph_continuation")
-        self.assertGreater(result["total"], 60, "旧默认 cap 60 会截断")
+        self.assertGreater(result["counts"]["paragraph_continuation_signals_total"], 60)
+        self.assertGreater(result["counts"]["paragraph_continuation_signals_total"], result["total"])
         self.assertFalse(result["truncated"])
+        self.assertEqual(len(result["candidates"]), result["total"])
+        for entry in result["candidates"]:
+            for key in ("next_block", "between", "blocked_by", "page_gap", "classification"):
+                self.assertIn(key, entry)
+            self.assertIn(entry["classification"], ("real_break_suspect", "review"))
 
     def test_readability_sample_default_spans_back_matter(self):
         result = call_scan(self.ctx, "readability_sample")
@@ -1071,6 +1139,323 @@ class IzunoCapsAndRealDataTest(unittest.TestCase):
         call_scan(self.ctx, "readability_sample")
         after = {str(path): sha256_of(path) for path in targets}
         self.assertEqual(before, after)
+
+
+#: qinhan 1733/1734/1735 的真实块文本（真书页码 379/379/380；中间块是同页 OCR 页）
+QINHAN_1733_TEXT = "为什么那个时代会出现货币衰退和自然经济发展？大家可以看看东汉年间崔寔的《四民月令》，《四民月令》就已经体现出东汉经济发生了变化。大家知道，五口百亩之家的小农很难自给自足，他们往往需要交换，因此秦汉时代交换是比较活跃的。东汉开始到魏晋南北朝有很多是一个经济单元，“百室合户”“千丁共籍”，是一个比五口之家大得多的小共同体。这个小共同体就完全有可能或者有更多可能是自给自足的。小共同体“百室合户”“千丁共籍”，其中可以生产各种各"
+QINHAN_1734_TEXT = "漢\n涿郡崔寔撰\n金谿刷莫濤校\n比立春日食生菜不過多取迎新之意而已乃進漿\n弼以導和氣聚類 正月之朔是謂正且躬率妻孥潔祀祖禰及祀日進\n酒降神畢室宋尊卑無大無小以次列于先祖之前\n子婦曾孫各上椒酒于家長稱觴舉壽頗聚作欣欣\n如也初學記。御覽引此文云元日進椒柏酒椒是\n次第當從小起\n以年少者爲先"
+QINHAN_1735_TEXT = "样的产品，因此与外界交往就不那么需要了。"
+
+
+class ContinuationContextTest(unittest.TestCase):
+    """`paragraph_continuation` 的分类面（Task 8 起用真实产物上下文）。
+
+    渲染段落归属只来自正文渲染范围（`_contd_body_scope`）：Stage 1 content_list 与
+    structure.json 都必须像真实产物一样在盘上，才能拿到 owner。早先的
+    `SimpleNamespace(popo_blocks=...)` 没有 Stage 1，等于"范围不可确定"，
+    owner 派生结论一律 review——用它测 normal/real_break 会把不可用当正常。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._books = 0
+
+    def scan(self, blocks):
+        from bca.scan_tools import _paragraph_continuation_impl
+        self._books += 1
+        pages = sorted({block["page"] for block in blocks
+                        if isinstance(block.get("page"), int)
+                        and block["page"] > 0})
+        book = build_heading_book(
+            Path(self._tmp.name) / "ctx-{}".format(self._books),
+            structure={"engine": "hybrid",
+                       "metadata": {"title": "段落续写夹具", "language": "zh"},
+                       "front_matter": [], "body": [], "back_matter": [],
+                       "noise_ranges": [], "toc_entries": [],
+                       "popo_blocks_file": "popo_blocks.json"},
+            popo=blocks,
+            content_list=[{"page_idx": page - 1, "type": "text",
+                           "text": "page {}".format(page)} for page in pages])
+        return _paragraph_continuation_impl(BcaContext(book), {})
+
+    def block(self, block_id, page, content, kind="text", **extra):
+        return {"id": block_id, "page": page, "type": kind,
+                "content": content, "level": -1, "contd": -1, **extra}
+
+    def test_declared_link_and_page_edge_are_suspects_not_automatic_merges(self):
+        declared = self.block(49, 19, "如果是埋在地里，两", contd=52,
+                              bbox=[.1, .8, .9, .91])
+        image = self.block(50, 20, None, "image")
+        caption = self.block(51, 20, "《史记》书页", "image_caption", image=50)
+        next_text = self.block(52, 20, "影印页转录")
+        result = self.scan([declared, image, caption, next_text])
+        self.assertEqual(result["total"], 1)
+        item = result["candidates"][0]
+        self.assertEqual(item["classification"], "real_break_suspect")
+        self.assertEqual(item["marker"], "declared_contd")
+        self.assertEqual(item["next_block"]["id"], 50)
+        self.assertEqual([entry["id"] for entry in item["between"]], [50, 51])
+        self.assertEqual(item["blocked_by"]["id"], 50)
+        self.assertEqual(item["page_gap"], 1)
+        self.assertEqual(item["next_text"]["id"], 52)
+
+        edge = self.block(62, 22, "因此，秦汉史研究的史料基本上不太依靠所谓的珍本、善本、孤本、稿本这一类的文献，除非专门做版本校勘，而且版本目录学和史学根", bbox=[.1, .8, .9, .911])
+        result = self.scan([edge, self.block(63, 23, None, "image"),
+                            self.block(64, 23, None, "image"),
+                            self.block(65, 23, "睡虎地秦简")])
+        item = result["candidates"][0]
+        self.assertEqual(item["classification"], "real_break_suspect")
+        self.assertEqual(item["marker"], "page_edge_unterminated")
+        self.assertEqual(item["confidence"], "medium")
+        self.assertEqual(item["next_text"]["id"], 65)
+
+        result = self.scan([
+            self.block(1733, 379, QINHAN_1733_TEXT, contd=1735),
+            self.block(1734, 379, QINHAN_1734_TEXT),
+            self.block(1735, 380, QINHAN_1735_TEXT),
+        ])
+        item = result["candidates"][0]
+        # 真实成品（qinhan EPUB）：源段与声明目标分属两个 `<p>`，Popo 生产路径没有
+        # 第二遍 `<p>` 归并可回捞 → 这是真断段，不是 review（Task 9 纠正旧模型）
+        self.assertEqual(item["classification"], "real_break_suspect")
+        self.assertEqual(item["next_text"]["id"], 1734)
+        self.assertFalse(item["declared_target_matches_next_text"])
+        result = self.scan([self.block(1, 1, "未完", contd=999),
+                            self.block(2, 2, "相邻正文")])
+        self.assertEqual(result["candidates"][0]["classification"], "review")
+
+    def test_only_page_footnote_gap_is_layout_normal(self):
+        result = self.scan([
+            self.block(1, 10, "尚未说完，", contd=3),
+            self.block(2, 10, "① 页脚注", "page_footnote"),
+            self.block(3, 11, "下一段继续。"),
+        ])
+        self.assertEqual(result["total"], 0)
+        self.assertEqual(result["counts"]["paragraph_continuation_layout_normal"], 1)
+
+    def test_title_is_chapter_boundary_but_short_text_subheading_is_review(self):
+        title = self.block(2, 11, "下一章", "title", level=1)
+        result = self.scan([self.block(1, 10, "尚未说完，"), title,
+                            self.block(3, 11, "正文")])
+        self.assertEqual(result["total"], 0)
+        self.assertEqual(result["counts"]["paragraph_continuation_chapter_boundary"], 1)
+        result = self.scan([
+            self.block(2333, 485, "经济运行机制赋予了——", contd=2340),
+            self.block(2334, 485, "⑪ 注文", "page_footnote"),
+            self.block(2339, 486, "（3）信贷资本向经营资本转化的趋势。"),
+            self.block(2340, 486, "后续正文"),
+        ])
+        self.assertEqual(result["candidates"][0]["classification"], "review")
+        self.assertEqual(result["candidates"][0]["next_text"]["id"], 2339)
+
+    def test_page_edge_title_continuation_stays_review(self):
+        source = self.block(
+            117, 20, "因此我们必须继续追问这些国家是否已经建立了社",
+            bbox=[.078, .73, .919, .915])
+        title = self.block(118, 21, "会和政治稳定？", "title", level=2,
+                           bbox=[.08, .09, .205, .105])
+        result = self.scan([source, title, self.block(119, 21, "下一段正文。")])
+        self.assertEqual(result["total"], 1)
+        item = result["candidates"][0]
+        self.assertEqual(item["marker"], "page_edge_unterminated")
+        self.assertEqual(item["classification"], "review")
+        self.assertEqual(item["next_block"]["id"], 118)
+        self.assertEqual(item["confidence"], "medium")
+
+        for label, text, title_page, bbox in (
+                ("complete_english", "This sentence is complete.", 21,
+                 [.08, .09, .205, .105]),
+                ("mid_page_title", "因此我们必须继续追问这些国家是否已经建立了社", 21,
+                 [.08, .30, .205, .315]),
+                ("non_adjacent_page", "因此我们必须继续追问这些国家是否已经建立了社", 22,
+                 [.08, .09, .205, .105]),
+                ("missing_title_bbox", "因此我们必须继续追问这些国家是否已经建立了社", 21,
+                 None),
+        ):
+            with self.subTest(negative=label):
+                negative_title = self.block(118, title_page, "合法标题", "title", level=2)
+                if bbox is not None:
+                    negative_title["bbox"] = bbox
+                negative = self.scan([
+                    self.block(117, 20, text, bbox=[.078, .73, .919, .915]),
+                    negative_title, self.block(119, title_page, "下一段正文。"),
+                ])
+                self.assertEqual(negative["total"], 0)
+                self.assertEqual(
+                    negative["counts"]["paragraph_continuation_chapter_boundary"], 1)
+
+    def test_decimal_data_is_not_a_section_boundary(self):
+        for text in ("668.72亿元，比上年增长。", "22.9%，出口增长。", "3.2 倍，数据可能低估。"):
+            result = self.scan([
+                self.block(1, 1, "全国国有单位固定资产投资为", contd=2),
+                self.block(2, 2, text),
+            ])
+            self.assertEqual(result["total"], 0, (text, result["candidates"]))
+        result = self.scan([
+            self.block(1, 1, "尚未说完", contd=2),
+            self.block(2, 2, "3.1 The action principle"),
+        ])
+        self.assertEqual(result["candidates"][0]["classification"], "review")
+
+    def test_table_lead_in_poetry_and_terminal_page_end_are_not_real_breaks(self):
+        result = self.scan([
+            self.block(1, 8, "见下表："),
+            self.block(2, 8, "<tr><td>1</td></tr>", "table"),
+            self.block(3, 8, "表后正文。"),
+            self.block(4, 8, "细雨，"),
+            self.block(5, 8, "微风。"),
+            self.block(6, 8, "段落已经结束。", bbox=[.1, .8, .9, .91]),
+            self.block(7, 9, None, "image"),
+            self.block(8, 9, "下一页正文"),
+        ])
+        self.assertFalse([entry for entry in result["candidates"]
+                          if entry["classification"] == "real_break_suspect"])
+        self.assertGreaterEqual(result["counts"]["paragraph_continuation_layout_normal"], 1)
+
+
+    def test_declared_mismatch_requires_an_actual_render_break(self):
+        from bca.scan_tools import _continuation_context
+        blocks = [self.block(1, 1, "未结束", contd=3),
+                  self.block(2, 2, "中间正文"), self.block(3, 3, "声明目标")]
+        same = _continuation_context(blocks, 0, render_state={
+            "owners": {1: "p:1", 3: "p:1"}, "available": True,
+            "body_ids": frozenset({1, 2, 3})})
+        self.assertEqual(same["classification"], "review")
+        different = _continuation_context(blocks, 0, render_state={
+            "owners": {1: "p:1", 3: "p:3"}, "available": True,
+            "body_ids": frozenset({1, 2, 3})})
+        self.assertEqual(different["classification"], "real_break_suspect")
+        unavailable = _continuation_context(blocks, 0, render_state={
+            "owners": {}, "available": False})
+        self.assertEqual(unavailable["classification"], "review")
+
+    def test_visual_lead_in_stays_normal_when_following_text_is_on_next_page(self):
+        for kind, content in (("table", "<tr><td>1</td></tr>"), ("image", None)):
+            with self.subTest(kind=kind):
+                result = self.scan([
+                    self.block(1, 8, "见下图：" if kind == "image" else "可得下表："),
+                    self.block(2, 8, content, kind),
+                    self.block(3, 9, "下一页正文。"),
+                ])
+                self.assertEqual(result["total"], 0)
+                self.assertEqual(result["counts"]["paragraph_continuation_layout_normal"], 1)
+
+    def test_terminal_declaration_short_caption_and_raw_bbox_are_conservative(self):
+        for source in (
+                self.block(1, 1, "已经结束。", contd=3),
+                self.block(1, 1, "《韩非子》书页", bbox=[.1, .8, .9, .91]),
+                self.block(1, 1, "像素单位不能猜", bbox=[10, 600, 500, 750]),
+        ):
+            with self.subTest(source=source["content"]):
+                result = self.scan([source, self.block(2, 2, None, "image"),
+                                    self.block(3, 2, "下页正文")])
+                self.assertTrue(all(entry["classification"] != "real_break_suspect"
+                                    for entry in result["candidates"]))
+
+    def test_text_with_heading_level_is_chapter_boundary(self):
+        result = self.scan([self.block(1, 1, "尚未说完，"),
+                            self.block(2, 2, "小节标题", level=2),
+                            self.block(3, 2, "正文")])
+        self.assertEqual(result["total"], 0)
+        self.assertEqual(result["counts"]["paragraph_continuation_chapter_boundary"], 1)
+
+    def test_default_cap_limits_actionable_candidates_not_normal_layouts(self):
+        blocks = []
+        for index in range(401):
+            blocks.extend([
+                self.block(index * 3, 1, "尚未说完，"),
+                self.block(index * 3 + 1, 2, None, "image"),
+                self.block(index * 3 + 2, 2, "后续正文"),
+            ])
+        blocks.extend([
+            self.block(1200, 1, "正常续写，", contd=1202),
+            self.block(1201, 1, "① 页脚注", "page_footnote"),
+            self.block(1202, 2, "下段继续"),
+        ])
+        result = self.scan(blocks)
+        self.assertEqual(result["total"], 401)
+        self.assertEqual(len(result["candidates"]), 400)
+        self.assertTrue(result["truncated"])
+        self.assertGreaterEqual(result["counts"]["paragraph_continuation_layout_normal"], 1)
+
+
+    def test_render_groups_real_qinhan_pages_keep_two_paragraphs(self):
+        """真书页码（379/379/380）：中间块另起一段，声明目标进入后者——不能声称三块同段。
+
+        同一组文本在**合成**页码 1/2/3 下才走 `rule_join` 合成一段（见下一条用例）；
+        真书页码下 `_rule_merge_ok` 因同页保守不回捞，这正是兄弟用例判
+        `real_break_suspect` 的真书形态。旧模型（第二遍 `<p>` 合并）会把 p:1734 并回
+        p:1733，本断言即用于证明那一步是虚构的。
+        """
+        from bca.scan_tools import _contd_render_groups, _contd_render_helpers
+        helpers = _contd_render_helpers()
+        blocks = [self.block(1733, 379, QINHAN_1733_TEXT, contd=1735),
+                  self.block(1734, 379, QINHAN_1734_TEXT),
+                  self.block(1735, 380, QINHAN_1735_TEXT)]
+        owner, transitions, nodes, groups = _contd_render_groups(
+            blocks, helpers, (None, 1))
+        self.assertEqual(transitions[1734], "start")
+        self.assertEqual(groups, {token: token for token in nodes})
+        effective = {key: groups.get(token, token) for key, token in owner.items()}
+        self.assertNotEqual(effective[1733], effective[1734])
+        self.assertEqual(effective[1735], effective[1734])
+
+    def test_render_groups_synthetic_cross_page_rule_join(self):
+        """纯合成跨页样本（页码 1/2/3 是合成设定，不是真书页码）：中间块被规则回捞成同段。"""
+        from bca.scan_tools import _contd_render_groups, _contd_render_helpers
+        helpers = _contd_render_helpers()
+        blocks = [self.block(1, 1, "窗外的雨一直没停，他站在那儿听着，", contd=3),
+                  self.block(2, 2, "屋里只剩下钟摆的声音。"),
+                  self.block(3, 3, "直到天亮他才离开。")]
+        owner, transitions, nodes, groups = _contd_render_groups(
+            blocks, helpers, (None, 1))
+        # 段末延续标点 + 跨页 → `_rule_merge_ok` 回捞，三块在第一遍就同段
+        self.assertEqual(owner, {1: "p:1", 2: "p:1", 3: "p:1"})
+        self.assertEqual(transitions[2], "rule_join")
+        self.assertEqual(groups, {token: token for token in nodes})
+
+    def test_render_groups_image_hard_boundary_is_two_paragraphs(self):
+        """图版仍是 `flush_para` 的段落硬边界：源块与声明目标分属两段。"""
+        from bca.scan_tools import _contd_render_groups, _contd_render_helpers
+        helpers = _contd_render_helpers()
+        blocks = [self.block(1, 1, "未结束", contd=3),
+                  self.block(2, 2, None, "image"),
+                  self.block(3, 3, "声明目标")]
+        owner, transitions, _nodes, groups = _contd_render_groups(
+            blocks, helpers, (None, 1))
+        self.assertEqual(transitions[2], "element")
+        self.assertEqual((owner[1], owner[3]), ("p:1", "p:3"))
+        self.assertNotEqual(groups.get(owner[1], owner[1]),
+                            groups.get(owner[3], owner[3]))
+
+    def test_visual_lead_in_behind_page_footnote_is_not_suspect(self):
+        result = self.scan([
+            self.block(356, 20, "请看图四："),
+            self.block(357, 20, "① 页脚注", "page_footnote"),
+            self.block(358, 21, "<tr><td>1</td></tr>", "table"),
+            self.block(359, 22, "后续正文"),
+        ])
+        self.assertEqual(result["total"], 0)
+        self.assertEqual(result["counts"]["paragraph_continuation_layout_normal"], 1)
+
+    def test_terminal_declared_target_in_same_final_paragraph_is_normal(self):
+        from bca.scan_tools import _continuation_context
+        blocks = [self.block(1, 1, "已经结束。", contd=3),
+                  self.block(3, 3, "声明目标")]
+        context = _continuation_context(blocks, 0, render_state={
+            "available": True, "owners": {1: "p:1", 3: "p:1"},
+            "body_ids": frozenset({1, 3})})
+        self.assertEqual(context["classification"], "layout_normal")
+        # 正文范围不可知（缺 body_ids）时不得凭邻接关系声称同段
+        unknown = _continuation_context(blocks, 0, render_state={
+            "available": True, "owners": {1: "p:1", 3: "p:1"}})
+        self.assertEqual(unknown["classification"], "review")
+        # 目标在正文范围外：owner 为空 → 只 review，不自动重连
+        outside = _continuation_context(blocks, 0, render_state={
+            "available": True, "owners": {1: "p:1"}, "body_ids": frozenset({1})})
+        self.assertEqual(outside["classification"], "review")
+        self.assertFalse(outside["render_target_in_body"])
 
 
 if __name__ == "__main__":

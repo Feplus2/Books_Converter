@@ -23,6 +23,7 @@ from .pdf_tools import (
     squash_text,
 )
 from .registry import tool
+from heading_attachments import block_sha256
 
 _DIFF_NOTE = (
     "匹配口径=子串近似，不是严格 diff：stage1 块文本压白（去掉全部空白）后取前 30 字"
@@ -66,7 +67,9 @@ def _id_of(block):
     },
     returns={
         "matched": "int：过滤后命中的块总数（截断前）",
-        "blocks": "list[{id, page, type, level, title_level, source_label, content, truncated}]",
+        "blocks": "list[{id, page, type, level, title_level, source_label, source_id, bbox, "
+                  "block_sha256, content, truncated}]；block_sha256是完整源块JSON哈希，"
+                  "可用于heading_attachments，不受content截断影响",
         "truncated": "bool：matched 超过 limit",
     },
     tags=("popo", "read"),
@@ -115,6 +118,9 @@ def popo_list(ctx, params):
             "level": block.get("level"),
             "title_level": block.get("title_level"),
             "source_label": block.get("source_label"),
+            "source_id": block.get("source_id"),
+            "bbox": block.get("bbox"),
+            "block_sha256": block_sha256(block),
             "content": content[:max_chars],
             "truncated": len(content) > max_chars,
         })

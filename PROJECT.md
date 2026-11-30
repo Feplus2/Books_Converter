@@ -1,4 +1,6 @@
-# Books_Converter 改造计划 v4（已落地）
+# Books_Converter 改造计划 v4（历史设计记录）
+
+> **2026-11-05 标注**：本文记录 Popo／Hybrid 管线形成时的设计与实测，不是当前 BCA 路线或待办总账。当前架构入口为 `README.md` + `wiki/00-index.md`，BCA 当前状态见根 `HANDOFF.md`。
 
 > v4：放弃"全书塞给 DeepSeek"的 v3 构想，改用 MinerU-Popo 本地 4B 模型做文档结构重建。
 > 基于：Popo 论文(arXiv:2605.24973) + 官方仓库源码分析 + 真实推理验证。
